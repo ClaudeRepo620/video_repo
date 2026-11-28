@@ -12,7 +12,7 @@ usage:
     The word starting with * is painted yellow (exactly one).
 outputs:
   OUT_PREFIX_cover.jpg  1080x1920  (Instagram Reels cover_url + YouTube Shorts)
-  OUT_PREFIX_thumb.jpg  1280x720   (YouTube upload `thumbnail` param - same design, landscape)
+  OUT_PREFIX_thumb.jpg  1280x720   (YouTube upload `thumbnail` param - the cover centred, Shorts-tile safe; see shorts_thumb.py)
 Channel glow defaults: Kokpit 360 orange #E2551B (engines/heat) or teal #2BB3C0; Rota 360 teal #2AA7C8 / sand #C7782E;
 AyetBilim deep blue #1E4E8C. Pick the colour that matches the subject.
 """
@@ -110,14 +110,12 @@ def main():
     paste_subject(img, sub, 505, cy, glow)
     headline(img, a.headline, 505, 1208, 790, 112)
     img.convert('RGB').save(a.out + '_cover.jpg', quality=93)
-    # 16:9 YouTube thumbnail, same design
-    W, H = 1280, 720; cy = 300
-    img = background(W, H, 640, cy, 430, glow, 0.6)
-    s = 380 / max(a.subject_w, a.subject_h)
-    sub = load_subject(a.subject, round(a.subject_w * s * 1.15), round(a.subject_h * s))
-    paste_subject(img, sub, 640, cy, glow)
-    headline(img, a.headline, 640, 606, 1120, 118)
-    img.convert('RGB').save(a.out + '_thumb.jpg', quality=93)
+    # YouTube thumbnail 1280x720 built FROM the cover (rule 2026-11-28): YouTube shows Shorts as vertical tiles and
+    # centre-crops the thumbnail to 9:16, which cut the old landscape headline. shorts_thumb puts the whole cover in the
+    # centre 405x720 column (what the tile keeps) with a blurred extension on the sides for landscape views.
+    import sys; sys.path.insert(0, HERE)
+    from shorts_thumb import shorts_thumb
+    shorts_thumb(a.out + '_cover.jpg', a.out + '_thumb.jpg')
     print(a.out + '_cover.jpg', a.out + '_thumb.jpg')
 
 
