@@ -40,7 +40,8 @@
     "The curved, angled shape turns the passing air downward; the air pushes the wing up in return (NASA Glenn 'lift' pages).",
     "Angle of attack matters more than the curve: tilt it too far and the flow separates (stall)."
    ],
-   "visual": "stage 1: kb.airfoil_slab big teal airfoil + kb.flow_lines over/under it (paths following the upper and lower surface, then bending down behind it), kb.arrow for lift up and downwash down, airfoil tilts (hinge on X) for angle of attack"
+   "visual": "stage 1: kb.airfoil_slab big teal airfoil + kb.flow_lines over/under it (paths following the upper and lower surface, then bending down behind it), kb.arrow for lift up and downwash down, airfoil tilts (hinge on X) for angle of attack",
+   "used_by": "kokpit-sifirdan-02"
   },
   {
    "n": 3,
