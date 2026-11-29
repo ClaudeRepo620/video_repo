@@ -1,3 +1,4 @@
+**2026-11-29: NEW §4b — every video has TWO hooks (opener + mid-video re-hook) and a like/comment/subscribe stack. Read §4b before writing the script; it replaces lines, it never adds seconds.**
 **2026-11-26: META_COMPLIANCE.txt applies to every Reel (Instagram accounts were restricted before). Engagement asks must be genuine questions, never bait ("etiketle", "paylaş ki", "EVET yaz"). Thumbnails/covers: thumbkit.py template (engine/thumb_refs).**
 
 # GROWTH PLAYBOOK — Rota 360 · Kokpit 360 · Ayet ve Bilim
@@ -62,6 +63,68 @@ Why: a viewer commented on Rota 360 (2026-11-22) that the videos are too slow an
    - Also in text: YouTube description ends with the comment question + "👍 Beğen · 💬 Yorum yap · 🔔 Abone ol"; Instagram caption ends with the question + "❤️ Beğen · 💬 Yorum yap · ➕ Takip et" (plus the share line).
 Voice: friendly, confident, 160–180 words/min feel; one idea per sentence; Turkish everyday words, no jargon without a picture.
 
+## 4b. TWO-HOOK STRUCTURE + CTA STACK (the user's rule since 2026-11-29; applies to ALL three channels; overrides the older CTA wording in §4a "Asks compressed" and §4 step 5 where they differ)
+Why: Shorts are pushed on two numbers, "viewed vs swiped away" (decided in the first 1-2 s) and average % viewed. Our videos have two cliffs: the opening (Ayet first-10 % retention 0.15) and the middle (Rota drops at second 14). One hook only fixes the first. Comments, re-watches (loops) and, on Instagram, DM sends are the next strongest signals, so every video also carries a like / comment / subscribe-follow stack that is specific to the topic and never engagement bait (META_COMPLIANCE C16).
+Lengths and word budgets DO NOT change (Rota 20-30 s, Kokpit 25-35 s, Ayet 40-45 s). Hook 2 and the asks REPLACE lines; they never add seconds.
+
+### HOOK 1 — the opener (0.0-1.5 s, stops the swipe)
+- Already-moving subject on frame 1 + 3-5 big words on screen (works muted) + spoken line from 0.0 s (never silence first: the Mechanic Vision flop had 2.5 s of silence).
+- Shape (Kallaway): topic in the first words → "ama / oysa / fakat" → the snapback. Ayet: paradox first (verse + science together). Rota: a gap (contradiction / ranking / wrong assumption). Kokpit: the physical oddity with the part on screen.
+- Sharpeners (pick at least two): an odd, specific number instead of a round one ("2.813 metre", not "yaklaşık 3 km"); talk to "sen" ("Bunu her uçuşta görüyorsun ama…"); start on the verb or the moving thing, not on a place name; name the payoff that comes at the end ("…ve sonuncusu her şeyi değiştiriyor") so the open loop is explicit.
+- Title, thumbnail headline, first-frame text and Hook 1 make the SAME promise (packaging alignment).
+
+### HOOK 2 — the mid-video re-hook (pattern interrupt + new open loop)
+Placed just BEFORE the usual drop, at ~40-50 % of the runtime:
+| Channel | Hook 2 lands at | Visual interrupt (one) | Sound |
+|---|---|---|---|
+| Rota 360 (20-30 s) | 9-12 s (before the 14 s drop) | NOW→THEN paper wipe, or whip-zoom to a second spot, or red strike-through of a belief | 0.2 s hush → stamp / impact |
+| Kokpit 360 (25-35 s) | 11-15 s | crash zoom or x-ray flip (counts as one of the ~3 accents), or the A/B quiz card (`"quiz"` in script.json) | quiet → slam, or quiz tocks |
+| Ayet ve Bilim (40-45 s) | 17-21 s, right before the verse card | background dims, one word chip pops ("TEK KELİME", "AYET NE DİYOR?"), slow push-in | soft riser → single low hit |
+Rules:
+- ONE spoken line, ≤ 8 words / ≤ 2 s, that opens a NEW question the viewer cannot leave unanswered, and is paid off in the last 5-6 s (the best fact goes there). Never "bekle", "sonuna kadar izle" or any filler that promises without content.
+- Four approved shapes (rotate them; log which one):
+  1. **Twist:** "Ama asıl tuhaf olan bu değil." → next line delivers the stranger fact.
+  2. **Quiz:** "Sence kaç? Üç saniyen var." → number shown at the end; this IS the comment question.
+  3. **Wrong-assumption flip:** red strike on what most people believe → "Doğrusu şu…"
+  4. **Stakes:** "Bu olmasaydı bugün … olmazdı." (only when literally true and sourced)
+- Ayet: Hook 2 must stay inside the accuracy rules — point at a word or a fact, never at a claim the sources don't support. Approved form: "Ama dikkat çeken tek bir kelime var." / "Peki ayet tam olarak ne diyor?" Where commentators differ, the reflection line still says so.
+- Hook 2 never shows the like chip or any CTA on the same beat; the interrupt must be pure content.
+
+### CTA STACK — like, comment, subscribe/follow in EVERY video (the user's rule)
+1. **LIKE — silent, mid-video.** Right after the payoff of Hook 2's first beat (~60-70 % of runtime): an animated 👍 BEĞEN chip, 1.2 s, top-centre under the brand mark (y 260-340, never in the caption zone y 1330-1630 and never on the right rail x > 900 where the app's own buttons sit) + a soft pop. No spoken like-ask on Rota/Kokpit (it breaks flow and costs seconds). Ayet may add a spoken ≤ 1.5 s line only if the word budget allows: "Bunu bilmiyorduysan bir beğeni bırak."
+2. **COMMENT — one answerable question, planted earlier, asked at the end.** The best comment question is the one Hook 2 already opened (the quiz answer, "hangisi ve neden?"). Ask for a pick + a reason (two-sentence comments count for more than emojis). Options must be genuine; never "EVET yaz", "etiketle", "1 milyon beğeni".
+3. **SUBSCRIBE / FOLLOW — tied to the series and the NEXT episode, in the last 3-5 s** (the part of a Short that loops the most). Name what comes next so it is a reason, not a request. Spoken "abone ol" (YouTube) / "takip et" (Instagram) once; the end card shows both.
+4. **END CARD (last 2-2.5 s Rota/Kokpit, 3 s Ayet)** over the final moving shot (Rota: zoomed-out map with all labels; Kokpit: the plane still flying; Ayet: starfield) — never a black card: BEĞEN · YORUM YAP · ABONE OL / TAKİP ET + @handle, channel colours.
+5. **LOOP:** the last spoken words lead grammatically into Hook 1, the music bed runs through the cut (no fade-out at the end), and the last frame matches the first frame's framing.
+6. **Ayet only:** keep the vidIQ fix — a silent "🔔 ABONE OL" pill 2.5-4 s (text only, no voice) inside the hook window; the spoken ask is folded into the closer.
+
+Spoken end lines (one line, combine comment + follow; adapt the {…}):
+- Rota 360: "{Sence neden burada}? Yaz. Sıradaki rota {Kız Kulesi} — takip et." (≤ 2.5 s)
+- Kokpit 360: "Cevabın A mı B mi? Yaz. Sıradaki parça {kaburgalar} — abone ol." (≤ 3 s)
+- Ayet ve Bilim: "{Bu ayeti daha önce duymuş muydun}? Yaz. Kaynaklar açıklamada; abone ol, bunu bilmesi gereken birine gönder." (≤ 4.5 s)
+
+In text (unchanged formats, now required to carry the SAME question as the video):
+- YouTube description: question line + "👍 Beğen · 💬 Yorum yap · 🔔 Abone ol 👉 @handle".
+- Instagram caption: hook line, 2 value lines, the same question, "❤️ Beğen · 💬 Yorum yap · ➕ Takip et", ONE share line ("Bunu {seyahat arkadaşına / uçaktan korkan birine / bilmesi gereken birine} gönder" — DM sends are Instagram's strongest signal for reaching non-followers), max 5 hashtags, one of them the fixed series tag (#rota360 / #kokpit360 / #ayetvebilim) on every post so the series clusters.
+- Pinned comment (YouTube, when the tool allows): the same question + the next episode's name. The user replies to the first comments by hand in the first hour (no auto-replies: META C17).
+
+### Beat map (scale to the actual length)
+| Beat | Rota 25 s | Kokpit 30 s | Ayet 42 s |
+|---|---|---|---|
+| Hook 1 (+ open loop) | 0-1.5 | 0-1.5 | 0-5 (paradox) |
+| Stakes / fact 1 | 1.5-9 | 1.5-11 | 5-17 (science) |
+| **Hook 2** | **9-11** | **11-13** | **17-20** |
+| Fact 2 → 👍 chip | 11-17 | 13-21 | 20-32 (verse card + reflection) |
+| Best fact = Hook 1 + Hook 2 payoff | 17-22 | 21-27 | 32-37 |
+| Comment + follow line + end card (loops to Hook 1) | 22-25 | 27-30 | 37-42 |
+
+### Measure it (one variable per week, PLAYBOOK §7)
+- Log in videos.json: `"hook1": "<shape>"`, `"hook2": "<shape>@<second>"`, `"test": "<variable>=<value>"`.
+- Hook 1 works if "viewed vs swiped away" rises toward 70 %+ and Ayet's first-10 % relative retention climbs from 0.15 toward 0.40.
+- Hook 2 works if the retention curve is flat or bumps up at its timestamp (Rota: no cliff at 14 s any more).
+- CTA works if subscribers per 1.000 views and comments per 1.000 views rise against the channel's last 7 videos.
+- Test order: week 1 Hook 2 shape (twist vs quiz), week 2 Hook 2 timing (40 % vs 50 %), week 3 end line naming the next episode vs not.
+
 ## 5. Platform rules
 **YouTube Shorts** — signals: viewed-vs-swiped-away, average % viewed, loops, likes/comments/shares, subs per view.
 - Title: keyword-first + curiosity (≤ 60 chars) — see RUNBOOK 7b. Title, first frame text and spoken hook say the same promise (packaging alignment — Aprilynne).
@@ -102,3 +165,5 @@ No fake numbers, fake comments, fake "everyone is talking about" (social proof o
 - [ ] Distinctive assets present: palette, logo corner, caption style, sonic logo, signature closer, series tag.
 - [ ] THUMBNAIL (1280×720) and INSTAGRAM COVER (1080×1920) made, checked full size, uploaded with the video; title/thumbnail/first frame promise the same thing; no clickbait; facts sourced.
 - [ ] Instagram caption: keyword first line, 3–5 hashtags, share/save CTA.
+- [ ] **Two hooks (4b):** Hook 1 at 0.0 s with ≥ 2 sharpeners and an explicit open loop; Hook 2 (one of the 4 shapes, ≤ 8 words) at the channel's timestamp with a visual + sound interrupt; both paid off in the last 5-6 s; `hook1`/`hook2` logged.
+- [ ] **CTA stack (4b):** silent 👍 BEĞEN chip at 60-70 %; comment question = the one Hook 2 opened (pick + reason, no bait); follow/subscribe line names the next episode; end card over a moving shot; last words loop into Hook 1; same question in description, caption and pinned comment; IG caption has one share line + the series hashtag.
