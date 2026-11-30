@@ -706,7 +706,8 @@
    "id": "pulsars",
    "title": "Pulsars",
    "category": "physics",
-   "url": "https://www.miracles-of-quran.com/pulsars.html"
+   "url": "https://www.miracles-of-quran.com/pulsars.html",
+   "used_by": "ayet-tarik-pulsar"
   },
   {
    "id": "armor_piercing",
