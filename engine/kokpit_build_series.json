@@ -55,7 +55,8 @@
     "Normal-category aircraft are designed for a limit load factor of +3.8 g, utility +4.4 g (14 CFR 23 - verify current wording).",
     "The spar caps (top and bottom) take the most stress; the web between them keeps them apart."
    ],
-   "visual": "spar flies in, glows orange; wing bends upward with an exaggerated arrow, stress glow on top/bottom caps"
+   "visual": "spar flies in, glows orange; wing bends upward with an exaggerated arrow, stress glow on top/bottom caps",
+   "used_by": "kokpit-sifirdan-03"
   },
   {
    "n": 4,
