@@ -1,9 +1,10 @@
+**2026-12-01: NEW §7b — the 7 growth habits (one-viewer hooks, 3 hook versions per idea, remake the best-by-subs video, trial-reel variants, profile + 3 pins, flop lessons). Read §7b before choosing the topic and writing the hook. The posting schedule does NOT change.**
 **2026-11-29: NEW §4b — every video has TWO hooks (opener + mid-video re-hook) and a like/comment/subscribe stack. Read §4b before writing the script; it replaces lines, it never adds seconds.**
 **2026-11-26: META_COMPLIANCE.txt applies to every Reel (Instagram accounts were restricted before). Engagement asks must be genuine questions, never bait ("etiketle", "paylaş ki", "EVET yaz"). Thumbnails/covers: thumbkit.py template (engine/thumb_refs).**
 
 # GROWTH PLAYBOOK — Rota 360 · Kokpit 360 · Ayet ve Bilim
 Every daily run reads this BEFORE choosing a topic and writing the script, and checks the finished video against the checklist at the end.
-Built from the user's sources: Positioning (Ries & Trout), This Is Marketing + All Marketers Are Liars (Godin), Building a StoryBrand (Miller), Contagious (Berger), Crossing the Chasm (Moore), Hacking Growth (Ellis & Brown), How Brands Grow (Sharp), Influence (Cialdini), The Unified Laws of Marketing deck, and the creators Kallaway, Aprilynne Alter, Alex Hormozi, Dave Jeltema, Think Media, Nate Black, Nathan (bluprint), heyDominik, Millie Adrian, Jade Beason, Henbu, Steven Wommack, Allison Baek, mikirai, Alex Cattoni, Ethan Shaw, Pat Flynn, OnPointFresh, Adam Erhart.
+Built from the user's sources: Positioning (Ries & Trout), This Is Marketing + All Marketers Are Liars (Godin), Building a StoryBrand (Miller), Contagious (Berger), Crossing the Chasm (Moore), Hacking Growth (Ellis & Brown), How Brands Grow (Sharp), Influence (Cialdini), The Unified Laws of Marketing deck, and the creators Kallaway, Aprilynne Alter, Alex Hormozi, Dave Jeltema, Think Media, Nate Black, Nathan (bluprint), heyDominik, Millie Adrian, Jade Beason, Henbu, Steven Wommack, Allison Baek, mikirai, Alex Cattoni, Ethan Shaw, Pat Flynn, OnPointFresh, Adam Erhart, iamhoniakader.
 Use the IDEAS only; never copy any book's or creator's wording, script or shots.
 
 ## 0. The one-line strategy (Unified Laws: gap → story → distinctive assets → availability)
@@ -156,6 +157,37 @@ No fake numbers, fake comments, fake "everyone is talking about" (social proof o
 - **Double down**: when a video beats the channel median by 2×, make the next video in the same series/format within 3 days.
 - Read the previous 7 entries of the channel in data/videos.json before choosing a topic; if any have stats, use them.
 
+## 7b. THE 7 GROWTH HABITS (iamhoniakader, added by the user 2026-12-01; applies to ALL three channels)
+Source is a creator-coach post written for a face-on-camera Instagram creator. Adapted here for three faceless, voiced Turkish channels. Ideas only — no wording copied. Where a habit conflicts with the schedule, Ethics (§6) or Quran accuracy, those win.
+
+1. **Post more shots on goal: one main post + one trial variant.** Every post is another chance for a stranger to find the channel; a video that isn't posted can't go viral.
+   - Target cadence per channel: the main video (YouTube Short + Instagram Reel, as now) **plus one Instagram trial reel** — a variant of the same video shown only to non-followers.
+   - The trial variant is cheap: same render, different hook line / first 2 s / cover text (see habit 2). Use the Graph API trial-reel option if the connected tool supports it; if not, skip the trial reel rather than posting a duplicate to the main feed (META_COMPLIANCE: no duplicate spam).
+   - **The schedule does not change automatically.** Current cadence (UPDATE_2026-11-26) stays until the user changes the scheduled tasks. AyetBilim still waits for approval for every post, trial variants included.
+2. **Make every idea three ways.** Same topic, same core message, three deliveries. Most "flops" are the wrong version of a good idea, not a bad idea.
+   - For each script, write **3 hook versions** that differ in shape, not just words: (a) contradiction/paradox, (b) direct question to the viewer, (c) reveal-first / number-first. Ayet: all three must still put verse + science in the first 5 s.
+   - Vary one delivery layer per version: hook line, opening shot, voice energy (calm vs urgent), or cover headline.
+   - Publish version A as the main post; B (and C if cadence allows) as trial reels. Log `"variant": "A|B|C"` and `"hook_shape"` in videos.json. Winner after 48 h → becomes the default shape for that series. (This is the test bed; the main feed still follows §7's one-variable-per-week rule.)
+3. **Remake your best video.** Find the video that brought the **most subscribers/followers** (not views) on each channel — even if the number is small. Make a new version with a fresh hook, a new example or a new angle on the same topic within the same series. The audience already voted.
+   - Check every 2 weeks: sort videos.json + analytics by subs gained. Top one goes into `ideas_backlog` as `"remake_of": "<slug>"`.
+   - Never re-upload the old video; it's a new script, new visuals, same proven promise. Ayet: a new verse/finding pairing or a deeper angle, never a repeated claim.
+4. **Talk to one viewer, not everyone.** Every hook speaks to ONE person and voices the thought they've had but never said out loud — so a stranger stops and thinks "this is about me."
+   - **Ayet ve Bilim:** a believer who loves science and has quietly wondered "Bilim ile inancım çelişiyor mu?" / "Bunu paylaşsam doğru mu, kaynağı var mı?"
+   - **Rota 360:** an 18–35 dreamer who saves places for "bir gün" and wonders "Bunu neden kimse anlatmıyor?"
+   - **Kokpit 360:** a curious flyer who stared out of the window thinking "Bu parça ne işe yarıyor, neden böyle?"
+   - Write in second person singular ("sen"), one viewer, never "arkadaşlar" / "herkes". Example shape: "Uçağa binince sen de bunu merak ettin ama sormadın."
+5. **Share the channel's story — with a reason.** Not a life story; only the parts that show we've stood where the viewer stands and what we did about it. That's what turns a viewer into a subscriber.
+   - One short **"Neden bu kanal?"** video per channel (pinned, see habit 6): Ayet — why we check every claim and list sources; Rota — the places we wished someone had told us about; Kokpit — the questions we had as passengers.
+   - The story must be **true and come from the user**. Never invent a personal story, a journey or a "how I got out" arc. Ask the user for the real lines before scripting it.
+   - In regular videos, one line of "we" credibility is enough ("Kaynakları tek tek kontrol ettik").
+6. **Fix the profile before chasing views.** A stranger landing on the page must know in 3 seconds who it's for, what it talks about and why to follow.
+   - **Bio (YouTube + Instagram):** the positioning line from §1 + who it's for + the series promise. E.g. Ayet: "Ayet + bilim, kaynaklı ve dürüst. Her hafta yeni bir ayet." Keep the same wording on both platforms.
+   - **3 pinned posts on Instagram (and featured shelf / channel trailer on YouTube):** (1) best value — the most-saved/most-shared video, (2) the story — "Neden bu kanal?", (3) proof/result — the video with the most subs gained or the strongest comment reaction.
+   - Re-check pins monthly; swap when a better video appears. Profile changes are made by the user or with explicit approval.
+7. **Treat every flop as data.** The 200-view videos teach more than the viral ones. Keep posting through quiet weeks — that's where most channels quit right before it works.
+   - For every video below the channel median after 72 h, log one line in videos.json `"lesson"`: which part failed — hook (high swipe-away), middle (retention cliff), topic (low impressions), or packaging (low CTR). Compare against the nearest winner.
+   - Never delete a flop; never change the schedule because of one bad week. Change ONE thing for the next video, based on the lesson.
+
 ## 8. Final checklist (QA the script and the finished video against it)
 - [ ] Topic inside the channel's positioning gap and series; ICE+STEPPS score written in the panel entry.
 - [ ] Frame 1 is moving and striking; text hook readable muted; spoken hook = context → "ama" → snapback, all within 1.5 s.
@@ -167,3 +199,5 @@ No fake numbers, fake comments, fake "everyone is talking about" (social proof o
 - [ ] Instagram caption: keyword first line, 3–5 hashtags, share/save CTA.
 - [ ] **Two hooks (4b):** Hook 1 at 0.0 s with ≥ 2 sharpeners and an explicit open loop; Hook 2 (one of the 4 shapes, ≤ 8 words) at the channel's timestamp with a visual + sound interrupt; both paid off in the last 5-6 s; `hook1`/`hook2` logged.
 - [ ] **CTA stack (4b):** silent 👍 BEĞEN chip at 60-70 %; comment question = the one Hook 2 opened (pick + reason, no bait); follow/subscribe line names the next episode; end card over a moving shot; last words loop into Hook 1; same question in description, caption and pinned comment; IG caption has one share line + the series hashtag.
+- [ ] **§7b habits:** hook speaks to ONE viewer ("sen") and voices their unspoken thought; 3 hook versions written (A main, B/C for trial reels if cadence allows) and `variant` + `hook_shape` logged; if this is a remake, `remake_of` logged; if the last video flopped, its `lesson` is logged and this video changes ONE thing because of it.
+- [ ] **Monthly (§7b habits 3 + 6):** best-by-subs video queued for a remake; bio matches §1; 3 pinned posts = best value · "Neden bu kanal?" · proof.
