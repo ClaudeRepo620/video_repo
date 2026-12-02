@@ -5,6 +5,11 @@
                                              then run:  python3 tools/mix.py PROJECT   (-> data/mix.wav)
   python3 compose.py PROJECT ass  "SIFIRDAN UÇAK #3"   -> captions.ass (word-synced captions + series tag + end card)
   python3 compose.py PROJECT video renders/<slug>.mp4  -> frames/f_%04d.png (540x960) upscaled to 1080x1920 + ASS + mix.wav
+  python3 compose.py PROJECT ass "EBABİL · DÜNYA TURU #1" "SIRADAKİ: *KAPADOKYA"   (4th arg = end-card line, one *yellow word)
+  python3 compose.py PROJECT concat renders/<slug>.mp4 -> EBABİL format (2026-12-02): cuts library / region / new-shot clips
+        from PROJECT/edl.json, 2D re-framing per segment (push-in / punch-in / pan via zoompan on a 2x upscale),
+        PNG overlays with fades, captions.ass and data/mix.wav. edl.json = {"segments": [{"src": clip.mp4, "from": s,
+        "to": s, "at": s, "dur": s, "z": [z0, z1], "c": [cx0, cy0, cx1, cy1]}...], "overlays": [{"png", "x", "y", "t0", "t1"}...]}
 
 Captions come from script.json lines[i].caps ("Kanat *iskeleti | {on iki} *12 kaburga"): chunks split by |, exactly one
 *yellow word per chunk, {spoken words} anchors are not shown but count for timing. Caption zone y 1330-1630.
@@ -49,7 +54,7 @@ def ts(t):
     return f'{h}:{m:02d}:{s:05.2f}'
 
 
-def make_ass(P, series):
+def make_ass(P, series, end_line=None):
     lj, words, script = load(P); dur = lj['duration']
     hdr = f"""[Script Info]
 ScriptType: v4.00+
@@ -78,7 +83,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             ev.append(f'Dialogue: 1,{ts(s)},{ts(e)},Cap,,0,0,0,,{{\\pos(540,1470)\\fscx70\\fscy70\\t(0,90,\\fscx104\\fscy104)\\t(90,160,\\fscx100\\fscy100)}}{txt}')
     if series:
         ev.append(f'Dialogue: 2,{ts(0)},{ts(2.6)},Tag,,0,0,0,,{{\\pos(540,330)\\fad(0,250)}}{tr_upper(series)}')
-    ev.append(f'Dialogue: 2,{ts(end_card)},{ts(dur)},End,,0,0,0,,{{\\pos(540,1420)\\fad(150,0)}}SIRADAKİ {{\\c&H26B8FC&}}PARÇA?')
+    if end_line:
+        el = ' '.join(('{\\c&H26B8FC&}' + tr_upper(w[1:]) + '{\\c&HFFFFFF&}') if w.startswith('*') else tr_upper(w) for w in end_line.split())
+    else:
+        el = 'SIRADAKİ {\\c&H26B8FC&}PARÇA?'
+    ev.append(f'Dialogue: 2,{ts(end_card)},{ts(dur)},End,,0,0,0,,{{\\pos(540,1420)\\fad(150,0)\\fscx80\\fscy80}}{el}')
     ev.append(f'Dialogue: 2,{ts(end_card + 0.25)},{ts(dur)},Handle,,0,0,0,,{{\\pos(540,1540)\\fad(150,0)}}BEĞEN · YORUM · TAKİP ET  {HANDLE}')
     open(os.path.join(P, 'captions.ass'), 'w').write(hdr + '\n'.join(ev) + '\n')
     print('captions.ass', len(ev), 'events')
@@ -110,8 +119,43 @@ def make_video(P, out):
     subprocess.run(cmd, check=True); print(out)
 
 
+def make_concat(P, out):
+    P = os.path.abspath(P); E = json.load(open(os.path.join(P, 'edl.json'))); tmp = os.path.join(P, 'segs'); os.makedirs(tmp, exist_ok=True)
+    lst = []
+    for k, g in enumerate(E['segments']):
+        src = os.path.expanduser(g['src']); sd = g['to'] - g['from']; od = g['dur']; n = max(1, round(od * 24))
+        z0, z1 = g.get('z', [1, 1]); c = g.get('c', [0.5, 0.5, 0.5, 0.5])
+        zp = (f"zoompan=z='{z0}+({z1}-{z0})*on/{n}':x='(iw-iw/zoom)*({c[0]}+({c[2]}-{c[0]})*on/{n})':"
+              f"y='(ih-ih/zoom)*({c[1]}+({c[3]}-{c[1]})*on/{n})':d=1:s=1080x1920:fps=24")
+        vf = f"setpts=(PTS-STARTPTS)*{od / sd:.5f},fps=24,scale=2160:3840:flags=bicubic,{zp},trim=end_frame={n},setsar=1"
+        f = os.path.join(tmp, f'seg_{k:02d}.mp4')
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-ss', str(g['from']), '-t', str(sd + 0.2), '-i', src, '-vf', vf, '-an',
+                        '-c:v', 'libx264', '-preset', 'fast', '-crf', '14', '-pix_fmt', 'yuv420p', f], check=True)
+        lst.append(f"file '{f}'")
+    open(os.path.join(tmp, 'list.txt'), 'w').write('\n'.join(lst) + '\n')
+    base = os.path.join(tmp, 'base.mp4')
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', os.path.join(tmp, 'list.txt'), '-c', 'copy', base], check=True)
+    lj = json.load(open(os.path.join(P, 'data/lines.json'))); dur = lj['duration']
+    ins = ['-i', base]; fc = []; last = '0:v'
+    for j, o in enumerate(E.get('overlays', [])):
+        ins += ['-loop', '1', '-t', f'{dur:.2f}', '-i', os.path.join(P, o['png'])]; i = j + 1
+        fd = min(0.18, (o['t1'] - o['t0']) / 3)
+        fl = ['format=rgba'] + ([f"fade=in:st={o['t0']}:d={fd}:alpha=1"] if o.get('fi', 1) else []) + \
+             ([f"fade=out:st={o['t1'] - fd}:d={fd}:alpha=1"] if o.get('fo', 1) else [])
+        fc.append(f"[{i}:v]{','.join(fl)}[o{i}]")
+        fc.append(f"[{last}][o{i}]overlay={o['x']}:{o['y']}:enable='between(t,{o['t0']},{o['t1']})'[v{i}]"); last = f'v{i}'
+    ass = os.path.join(P, 'captions.ass').replace(':', r'\:')
+    fc.append(f"[{last}]ass='{ass}':fontsdir='{FONTS}'[vout]")
+    ins += ['-i', os.path.join(P, 'data/mix.wav')]; ai = len(E.get('overlays', [])) + 1
+    cmd = ['ffmpeg', '-v', 'error', '-y'] + ins + ['-filter_complex', ';'.join(fc), '-map', '[vout]', '-map', f'{ai}:a',
+           '-t', f'{dur:.3f}', '-c:v', 'libx264', '-preset', 'slow', '-crf', '18', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '192k',
+           '-movflags', '+faststart', os.path.join(P, out)]
+    subprocess.run(cmd, check=True); print(out)
+
+
 if __name__ == '__main__':
     P, what = sys.argv[1], sys.argv[2]
-    if what == 'ass': make_ass(P, sys.argv[3] if len(sys.argv) > 3 else '')
+    if what == 'ass': make_ass(P, sys.argv[3] if len(sys.argv) > 3 else '', sys.argv[4] if len(sys.argv) > 4 else None)
+    elif what == 'concat': make_concat(P, sys.argv[3])
     elif what == 'cues': make_cues(P)
     elif what == 'video': make_video(P, sys.argv[3])

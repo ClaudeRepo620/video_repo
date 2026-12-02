@@ -1,0 +1,39 @@
+{
+  "title": "Yan Rüzgarda Kalkış Nasıl Yapılır? | Ebabil'in Dünya Turu #1",
+  "channel": "Kokpit 360",
+  "lang": "tr",
+  "voice": "Fenrir",
+  "style": "[confident]",
+  "speed": 1.0,
+  "lead": 0.05,
+  "outro": 1.4,
+  "gap": 0.2,
+  "music": "none",
+  "sources": [
+    "MGM Meteoroloji Sözlüğü, 'Poyraz': kuzeydoğudan esen, Karadeniz'in kuzeydoğuya bakan kıyılarında ve İstanbul Boğazı'nda etkili soğuk rüzgar. https://mgm.gov.tr/genel/meteorolojisozlugu.aspx?k=aa55&m=P",
+    "İstanbul Valiliği / AKOM poyraz uyarıları (ör. haber7, NTV 2025-2026): İstanbul'da kuzeydoğulu (poyraz) kuvvetli rüzgar uyarıları.",
+    "FAA Airplane Flying Handbook, Ch.6 Takeoffs and Departure Climbs (crosswind takeoff): 'apply full aileron pressure into the wind while beginning the takeoff roll'; 'Since the airplane tends to weathervane into the wind while on the ground, the pilot will typically apply downwind rudder pressure'; up-aileron efficiency increases with speed, yoke relaxed as necessary. https://www.faasafety.gov/files/events/SO/SO15/2022/SO15112841/Chapter6TakeoffsAndDepartureClimbs.pdf",
+    "SKYbrary, Crosswind Takeoff Hazards and Techniques: aircraft tends to weathercock into wind; FULL aileron into wind at start of roll, then decreased; centreline kept with (downwind) rudder. https://skybrary.aero/articles/cross-wind-takeoff-hazards-and-techniques",
+    "AOPA Training Tip, Controlling crosswind takeoffs (2015): upwind aileron held fully up at start, reduced as the aircraft accelerates; weathervaning pushes the tail, nose turns. https://www.aopa.org/news-and-media/all-news/2015/august/31/training-tip-conrolling-crosswind-takeoffs",
+    "Weathervane effect (Wikipedia) and Dauntless 'Crosswind After Landing Roll': main wheels act as the pivot; most of the side area is behind it, so a crosswind yaws the nose into the wind. https://en.wikipedia.org/wiki/Weathervane_effect"
+  ],
+  "lines": [
+    {"text": "Pist tam önümde… ama Ebabil'in burnu kendi kendine rüzgara dönüyor.", "caps": "Pist tam *önümde | ama *burun | kendi kendine | *rüzgara dönüyor"},
+    {"text": "Ben Kaptan. Sıfırdan yaptığımız Ebabil'le dünya turuna çıkıyoruz.", "caps": "Ben *Kaptan | sıfırdan yaptığımız *Ebabil | *dünya turu"},
+    {"text": "İlk durak İstanbul, ve bugün poyraz esiyor.", "caps": "İlk durak *İstanbul | bugün *poyraz"},
+    {"text": "Poyraz, Karadeniz'den esen soğuk kuzeydoğu rüzgarı.", "caps": "*Karadeniz'den | soğuk *kuzeydoğu | *rüzgarı"},
+    {"text": "Bugün pisti tam yandan vuruyor.", "caps": "Pisti tam *yandan | *vuruyor"},
+    {"text": "Yerdeyken ana tekerlekler bir mil gibi çalışır.", "caps": "Ana *tekerlekler | bir *mil gibi"},
+    {"text": "Yan yüzeyin çoğu bu milin arkasında kalır.", "caps": "Yan *yüzeyin çoğu | milin *arkasında"},
+    {"text": "Rüzgar kuyruğu iter, burun rüzgara döner: rüzgar gülü etkisi.", "caps": "Rüzgar *kuyruğu iter | burun *döner | rüzgar *gülü etkisi"},
+    {"text": "Sence ilk hamle hangisi: pedal mı, lövye mi?", "caps": "İlk *hamle? | *pedal mı | *lövye mi"},
+    {"text": "İkisi birden. Pilotun üç adımı:", "caps": "İkisi *birden | {üç} *3 adım"},
+    {"text": "Bir: kalkışa başlarken lövye tam rüzgar tarafına.", "caps": "{bir} *1 | lövye *rüzgara"},
+    {"text": "Rüzgar tarafındaki kanatçık kalkar ve o kanadı aşağıda tutar.", "caps": "*Kanatçık kalkar | kanadı *aşağıda tutar"},
+    {"text": "İki: rüzgarın tersine pedal. Burun pist çizgisinde kalır.", "caps": "{iki} *2 | *ters pedal | burun *çizgide"},
+    {"text": "Üç: hızlandıkça kanatçıklar güçlenir, lövyeyi yavaş yavaş bırakırsın.", "caps": "{üç} *3 | kanatçık *güçlenir | lövyeyi *bırak"},
+    {"text": "Ve Ebabil dümdüz havalanıyor.", "caps": "*Dümdüz | *havalanıyor"},
+    {"text": "Ders: kanat rüzgara, burun piste.", "caps": "Kanat *rüzgara | burun *piste"},
+    {"text": "Sen olsan ne yapardın? Yaz. Sıradaki durak Kapadokya, abone ol.", "caps": "Sen *olsan? | Sıradaki *Kapadokya | *abone ol"}
+  ]
+}

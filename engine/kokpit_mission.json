@@ -1,0 +1,192 @@
+{
+ "saved": "2026-12-02",
+ "channel": "Kokpit 360",
+ "series": "EBABİL'İN DÜNYA TURU",
+ "how_to_use": [
+  "Take the FIRST stop without used_by.",
+  "Every number confirmed with 2 reliable sources; cut what fails.",
+  "After publishing set used_by=<slug> and commit."
+ ],
+ "safety_note": "Education only; no crashes, no fear-mongering, the fix always works. Description: 'Eğitim amaçlıdır.'",
+ "voice": "Fenrir (the Captain - keep it every episode)",
+ "stops": [
+  {
+   "n": 1,
+   "stop": "İstanbul",
+   "region": "turkiye",
+   "track": "PİLOTLUK",
+   "problem": "poyraz yan rüzgarı on takeoff",
+   "fix": "aileron into wind + opposite (downwind) rudder",
+   "engineering": "the weathervane effect: side area (fin) behind the main-wheel pivot",
+   "facts_to_verify": [
+    "poyraz = NE wind (MGM)",
+    "full aileron into wind at start, downwind rudder, relax with speed (FAA AFH ch.6, SKYbrary, AOPA)",
+    "weathervane: most side area behind the main wheels (FAA AFH, Wikipedia)"
+   ],
+   "used_by": "kokpit-ebabil-01",
+   "lesson": "DERS: Yan rüzgar kalkışı"
+  },
+  {
+   "n": 2,
+   "stop": "Kapadokya/Kayseri ~1.050 m",
+   "region": "turkiye",
+   "track": "MÜHENDİSLİK",
+   "problem": "hot + high, long takeoff roll",
+   "fix": "cool-morning takeoff, lean mixture",
+   "engineering": "density altitude",
+   "facts_to_verify": [
+    "Kayseri airport elevation",
+    "density altitude effect on takeoff roll (FAA PHAK ch.11)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 3,
+   "stop": "Erzurum ~1.750 m",
+   "region": "turkiye",
+   "track": "UÇAK YAPIMI: engine",
+   "problem": "engine won't start, thick oil",
+   "fix": "preheat",
+   "engineering": "oil viscosity, cold-start wear",
+   "facts_to_verify": [
+    "Erzurum elevation and winter lows",
+    "preheat recommendation temperature (engine manufacturer / FAA)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 4,
+   "stop": "Over Lake Van",
+   "region": "turkiye",
+   "track": "MÜHENDİSLİK",
+   "problem": "carburettor icing, RPM drops",
+   "fix": "carb heat",
+   "engineering": "venturi pressure/temperature drop",
+   "facts_to_verify": [
+    "carb icing temperature/humidity range (FAA/CAA safety sense)",
+    "Lake Van altitude"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 5,
+   "stop": "Arabian desert",
+   "region": "middle_east",
+   "track": "PİLOTLUK",
+   "problem": "dust clogs the air filter",
+   "fix": "alternate air",
+   "engineering": "air/fuel ratio",
+   "facts_to_verify": [
+    "alternate air door function (FAA AMT powerplant)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 6,
+   "stop": "Arabian Sea monsoon",
+   "region": "middle_east",
+   "track": "MÜHENDİSLİK",
+   "problem": "rain blocks pitot, airspeed 0",
+   "fix": "pitot heat",
+   "engineering": "pitot-static system",
+   "facts_to_verify": [
+    "blocked pitot behaviour (FAA PHAK ch.8)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 7,
+   "stop": "Bay of Bengal storm",
+   "region": "far_east",
+   "track": "HAVACILIK DÜNYASI",
+   "problem": "static, radio crackle",
+   "fix": "static wicks",
+   "engineering": "static wicks / precipitation static",
+   "facts_to_verify": [
+    "precipitation static and static dischargers (FAA/SKYbrary)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 8,
+   "stop": "Indonesia short grass strip",
+   "region": "far_east",
+   "track": "UÇAK YAPIMI: flap",
+   "problem": "runway too short",
+   "fix": "flaps short-field landing",
+   "engineering": "flaps: more lift, lower speed",
+   "facts_to_verify": [
+    "flap effect on stall speed (FAA AFH)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 9,
+   "stop": "Pacific long leg",
+   "region": "far_east",
+   "track": "UÇAK YAPIMI: fuel tanks",
+   "problem": "wing tank imbalance",
+   "fix": "fuel selector",
+   "engineering": "wing tanks, fuel weight",
+   "facts_to_verify": [
+    "avgas density ~0.72 kg/L",
+    "fuel selector usage (POH/FAA)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 10,
+   "stop": "Alaska",
+   "region": "alaska",
+   "track": "MÜHENDİSLİK",
+   "problem": "wing ice",
+   "fix": "descend / turn back",
+   "engineering": "ice ruins the airfoil",
+   "facts_to_verify": [
+    "ice lift/drag penalty (NASA Glenn icing, FAA AC 91-74)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 11,
+   "stop": "Northern Canada",
+   "region": "alaska",
+   "track": "PİLOTLUK",
+   "problem": "magnetic compass errors",
+   "fix": "GPS/true track, variation",
+   "engineering": "the magnetic pole",
+   "facts_to_verify": [
+    "magnetic compass errors near the pole (FAA PHAK ch.8, NOAA)"
+   ],
+   "used_by": null
+  },
+  {
+   "n": 12,
+   "stop": "USA → Atlantic/Iceland",
+   "region": "usa",
+   "track": "HAVACILIK DÜNYASI",
+   "problem": "strong headwind, range check",
+   "fix": "split the leg",
+   "engineering": "groundspeed vs airspeed",
+   "facts_to_verify": [
+    "headwind effect on range (FAA PHAK)"
+   ],
+   "used_by": null,
+   "note": "usa then europe"
+  },
+  {
+   "n": 13,
+   "stop": "Finale İstanbul via Europe",
+   "region": "europe",
+   "track": "PİLOTLUK",
+   "problem": "wet-runway landing",
+   "fix": "correct speed, aerodynamic braking",
+   "engineering": "hydroplaning",
+   "facts_to_verify": [
+    "hydroplaning speed rule ~9×√tire pressure (FAA AFH)"
+   ],
+   "used_by": null,
+   "note": "europe → turkiye, sunset preset"
+  }
+ ]
+}

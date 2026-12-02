@@ -963,7 +963,184 @@ def studio_only(objs):
     CINE['studio'] += each(objs)
 
 
+
+
+# =============================================================================================== EBABİL'İN DÜNYA TURU (2026-12-02)
+# The finished series aircraft is named EBABİL, tail number TC-EBB painted on the fuselage and the fin.
+# New pieces: tail_number(), control_surfaces() (ailerons + rudder on hinges), runway() (moving airfield for
+# takeoff / landing shots), cockpit_set() (instrument panel for the L4 cockpit POV), region_turkiye()
+# (Bosphorus region set). Library clips are rendered once (engine/kokpit_library/index.json) and reused.
+PAL['red'] = (1.0, 0.06, 0.02)
+PAL['blue'] = (0.12, 0.45, 1.0)
+
+
+def _text_obj(name, body, size, loc, rot, material):
+    cu = bpy.data.curves.new(name, 'FONT'); cu.body = body; cu.size = size; cu.align_x = 'CENTER'; cu.align_y = 'CENTER'
+    if os.path.exists(FONT): cu.font = bpy.data.fonts.load(FONT, check_existing=True)
+    cu.extrude = 0.002
+    o = bpy.data.objects.new(name, cu); bpy.context.collection.objects.link(o)
+    o.location = loc; o.rotation_euler = tuple(math.radians(a) for a in rot)
+    cu.materials.append(material); return o
+
+
+def tail_number(text='TC-EBB'):
+    """Registration painted on both fuselage sides (rear) and both sides of the fin. Dark navy paint."""
+    m = MATS.get('decal') or mat('decal', (0.012, 0.02, 0.06), rough=0.35, coat=0.4); MATS['decal'] = m
+    out = []
+    for side in (1, -1):
+        out.append(_text_obj(f'tescil_govde_{side}', text, 0.27, (side * 0.415, -1.95, 1.33), (90, 0, 90 * side), m))
+        out.append(_text_obj(f'tescil_kuyruk_{side}', 'EBB', 0.2, (side * 0.058, -4.08, 2.05), (90, 0, 90 * side), m))
+    return out
+
+
+def control_surfaces(material='glow_teal'):
+    """Ailerons (both wings) and rudder as separate hinged pieces. Returns dict with pivots
+    'ail_R', 'ail_L' (rotate X: negative = trailing edge UP) and 'rudder' (rotate Z: negative = trailing edge LEFT)."""
+    out = {}
+    for side, key in ((1, 'ail_R'), (-1, 'ail_L')):
+        x0, x1 = 2.75, 4.75; f = 0.75; z = 1.55 + math.tan(math.radians(1.5)) * (3.75) + 0.0
+        te = -1.1 + 0.3 * f; hinge_y = te + 0.34
+        pv = empty(key, (side * (x0 + x1) / 2, hinge_y, z))
+        sl = box(key + '_yuzey', (side * (x0 + x1) / 2, hinge_y - 0.19, z), (x1 - x0, 0.38, 0.045), material, 0.01)
+        parent(sl, pv); out[key] = pv; out[key + '_mesh'] = sl
+    pv = empty('rudder', (0, -4.38, 2.1))
+    sl = box('rudder_yuzey', (0, -4.58, 2.1), (0.07, 0.4, 1.15), material, 0.01)
+    parent(sl, pv); out['rudder'] = pv; out['rudder_mesh'] = sl
+    return out
+
+
+def runway(speed=10.0, duration=None, accel=0.0, width=30.0):
+    """A moving airfield at z=0: grass, asphalt runway along Y with centreline dashes + edge lines + threshold bars.
+    The plane stays still; the runway slides back at `speed` m/s (+accel m/s^2). Registered as a sky-world object
+    (call AFTER sky(), BEFORE look())."""
+    sc = bpy.context.scene; dur = duration or sc.frame_end / FPS
+    g = empty('pist_kok', (0, 0, 0))
+    bpy.ops.mesh.primitive_plane_add(size=1, location=(0, 0, -0.02)); gr = bpy.context.object; gr.name = 'cim'
+    gr.scale = (3200, 5200, 1)
+    m = bpy.data.materials.new('cim'); m.use_nodes = True; nt = m.node_tree; N, L = nt.nodes, nt.links
+    b = N['Principled BSDF']; b.inputs['Roughness'].default_value = 0.9
+    nz = N.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 0.05; nz.inputs['Detail'].default_value = 6
+    tco = N.new('ShaderNodeTexCoord'); L.new(tco.outputs['Object'], nz.inputs['Vector'])
+    ramp = N.new('ShaderNodeValToRGB'); ramp.color_ramp.elements[0].color = (0.04, 0.11, 0.02, 1)
+    ramp.color_ramp.elements[1].color = (0.16, 0.2, 0.05, 1); L.new(nz.outputs['Fac'], ramp.inputs[0])
+    cd = N.new('ShaderNodeCameraData'); hz = N.new('ShaderNodeMapRange'); hz.inputs[1].default_value = 150; hz.inputs[2].default_value = 1500
+    L.new(cd.outputs['View Distance'], hz.inputs[0])
+    c, A, B, Fc, O = _mixc(N); L.new(ramp.outputs[0], A)
+    B.default_value = (CINE['preset'] or SKY_PRESETS['day'])['horizon'] + (1,); L.new(hz.outputs[0], Fc)
+    L.new(O, b.inputs['Base Color']); gr.data.materials.append(m); parent(gr, g)
+    asph = mat('asfalt', (0.035, 0.037, 0.04), rough=0.75); paint = mat('pist_boya', (0.85, 0.85, 0.82), rough=0.5)
+    rw = box('pist', (0, 900, 0.0), (width, 2600, 0.04), asph); parent(rw, g)
+    for k in range(52):
+        d = box(f'orta_cizgi_{k}', (0, -350 + k * 50, 0.025), (0.9, 30, 0.012), paint); parent(d, g)
+    for s in (1, -1):
+        e = box(f'kenar_{s}', (s * (width / 2 - 1), 900, 0.025), (0.9, 2600, 0.012), paint); parent(e, g)
+    for k in range(8):
+        for s in (1, -1):
+            t_ = box(f'esik_{k}_{s}', (s * (3 + k * 1.6), -380, 0.025), (1.0, 30, 0.012), paint); parent(t_, g)
+    dist = speed * dur + 0.5 * accel * dur * dur
+    n = max(2, int(dur * 6))
+    for j in range(n + 1):
+        t = dur * j / n; _key(g, 'location', t, (0, -(speed * t + 0.5 * accel * t * t), 0), 'LINEAR')
+    CINE['sky'] += [g] + list(g.children); return g
+
+
+def cockpit_set():
+    """Instrument panel, glareshield, windscreen frame and nose cowling for the cockpit POV (fuselage skin + canopy
+    of the finished plane must be hidden for that shot: set o['force_hidden']=1; o.hide_render=True)."""
+    out = []
+    dark = mat('panel', (0.018, 0.02, 0.024), rough=0.55); face = mat('gosterge', (0.005, 0.005, 0.006), rough=0.3)
+    needle = mat('ibre', (1, 1, 1), emit=(1, 1, 1), emit_k=3.0)
+    out.append(box('panel', (0, 1.02, 1.6), (1.15, 0.06, 0.38), dark, 0.01))
+    out.append(box('panel_alt', (0, 0.85, 1.2), (1.2, 0.35, 0.44), dark, 0.01))
+    out.append(box('siperlik', (0, 0.93, 1.81), (1.2, 0.26, 0.05), dark, 0.02))
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=1, location=(0, 1.95, 1.38)); cw = bpy.context.object; cw.name = 'kaporta'
+    cw.scale = (0.56, 0.95, 0.32); cw.data.materials.append(M(LIVERY)); bpy.ops.object.shade_smooth(); out.append(cw)
+    for s in (1, -1):
+        out.append(box(f'yan_{s}', (s * 0.6, 0.2, 1.62), (0.06, 1.8, 0.42), M(LIVERY), 0.02))
+    k = 0
+    for row, zc in enumerate((1.69, 1.52)):
+        for col, xc in enumerate((-0.42, -0.24, -0.06)):
+            bpy.ops.mesh.primitive_cylinder_add(radius=0.072, depth=0.02, location=(xc, 0.985, zc), rotation=(math.pi / 2, 0, 0))
+            g = bpy.context.object; g.name = f'gosterge_{k}'; g.data.materials.append(face); out.append(g)
+            bpy.ops.mesh.primitive_torus_add(major_radius=0.074, minor_radius=0.007, location=(xc, 0.975, zc), rotation=(math.pi / 2, 0, 0))
+            r = bpy.context.object; r.name = f'halka_{k}'; r.data.materials.append(M('glow_teal')); out.append(r)
+            pv = empty(f'ibre_pv_{k}', (xc, 0.972, zc))
+            nd = box(f'ibre_{k}', (xc, 0.972, zc + 0.03), (0.008, 0.004, 0.06), needle); parent(nd, pv)
+            pv.rotation_euler = (0, math.radians(40 * k - 60), 0); spin(pv, 0, 30, 'Y', 0.05 * (1 + k % 3), 'LINEAR')
+            out += [nd]; k += 1
+    # yoke
+    out.append(curve_obj('lovye', [(-0.38, 0.75, 1.47), (-0.38, 0.75, 1.58), (-0.16, 0.75, 1.58), (-0.16, 0.75, 1.47)], 0.018, dark))
+    out.append(curve_obj('lovye_mil', [(-0.27, 0.75, 1.52), (-0.27, 0.99, 1.52)], 0.015, M('alu')))
+    return out
+
+
+def region_turkiye(speed=35.0, duration=None, sea_z=-120.0, seed=7):
+    """REGION SET 'turkiye' (Bosphorus look): a strait between two hilly green shores with white/terracotta houses,
+    a stylised suspension bridge ahead and a generic dome-and-minaret silhouette on the hill. Everything slides back
+    at `speed` (the plane stays still). Call after sky(..., sea_z=sea_z), before look()."""
+    import random; R = random.Random(seed)
+    from mathutils import noise
+    sc = bpy.context.scene; dur = duration or sc.frame_end / FPS
+    g = empty('bolge_turkiye', (0, 0, 0))
+    land = bpy.data.materials.new('kara'); land.use_nodes = True; nt = land.node_tree; N, L = nt.nodes, nt.links
+    b = N['Principled BSDF']; b.inputs['Roughness'].default_value = 0.85
+    tco = N.new('ShaderNodeTexCoord'); nz = N.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 0.012
+    nz.inputs['Detail'].default_value = 5; L.new(tco.outputs['Object'], nz.inputs['Vector'])
+    ramp = N.new('ShaderNodeValToRGB'); ramp.color_ramp.elements[0].color = (0.035, 0.09, 0.025, 1)
+    ramp.color_ramp.elements[1].color = (0.2, 0.17, 0.08, 1); L.new(nz.outputs['Fac'], ramp.inputs[0])
+    cd = N.new('ShaderNodeCameraData'); hz = N.new('ShaderNodeMapRange'); hz.inputs[1].default_value = 900; hz.inputs[2].default_value = 3800
+    L.new(cd.outputs['View Distance'], hz.inputs[0]); c, A, B, Fc, O = _mixc(N); L.new(ramp.outputs[0], A)
+    B.default_value = (CINE['preset'] or SKY_PRESETS['day'])['horizon'] + (1,); L.new(hz.outputs[0], Fc); L.new(O, b.inputs['Base Color'])
+    for side in (1, -1):
+        nx, ny = 46, 90; verts = []; faces = []
+        for j in range(ny):
+            y = -400 + 4400 * j / (ny - 1); shore = 110 + 40 * math.sin(y / 260.0 + side)
+            for i in range(nx):
+                x = shore + 1600 * (i / (nx - 1)) ** 1.6
+                d = x - shore
+                h = -6 + min(1.0, d / 120) * (30 + 45 * (noise.noise(Vector((x / 300, y / 300, side))) + 0.6))
+                verts.append((side * x, y, sea_z + h))
+        for j in range(ny - 1):
+            for i in range(nx - 1):
+                a = j * nx + i; faces.append((a, a + 1, a + nx + 1, a + nx) if side > 0 else (a, a + nx, a + nx + 1, a + 1))
+        o = mesh_obj(f'kiyi_{side}', verts, faces, land); parent(o, g)
+        # houses on the lower slopes
+        for k in range(110):
+            y = R.uniform(-300, 3200); shore = 110 + 40 * math.sin(y / 260.0 + side); x = shore + R.uniform(8, 170)
+            d = x - shore; h = -6 + min(1.0, d / 120) * (30 + 45 * (noise.noise(Vector((x / 300, y / 300, side))) + 0.6))
+            w = R.uniform(6, 12); col = 'ev_beyaz' if R.random() < 0.6 else 'ev_kiremit'
+            mm = MATS.get(col) or mat(col, (0.8, 0.78, 0.72) if col == 'ev_beyaz' else (0.55, 0.13, 0.05), rough=0.7); MATS[col] = mm
+            hb = box(f'ev_{side}_{k}', (side * x, y, sea_z + h + w * 0.4), (w, w * R.uniform(0.8, 1.5), w * R.uniform(0.7, 1.3)), mm); parent(hb, g)
+    # suspension bridge across the strait (stylised, generic)
+    bm = mat('kopru', (0.55, 0.57, 0.6), metal=0.6, rough=0.4); yb = 700; deck_z = sea_z + 55
+    parent(box('kopru_tabla', (0, yb, deck_z), (420, 16, 3), bm), g)
+    for s in (1, -1):
+        for dy in (-7, 7):
+            parent(box(f'kule_{s}_{dy}', (s * 150, yb + dy, sea_z + 70), (5, 4, 140), bm), g)
+        parent(box(f'kule_kiris_{s}', (s * 150, yb, sea_z + 135), (5, 18, 4), bm), g)
+    for dy in (-7, 7):
+        pts = [(-230, yb + dy, deck_z + 20)] + [(x, yb + dy, deck_z + 6 + 74 * (x / 150) ** 2) for x in range(-150, 151, 15)] + [(230, yb + dy, deck_z + 20)]
+        parent(curve_obj(f'kablo_{dy}', pts, 0.8, bm), g)
+    # dome + minarets silhouette on the left hill (generic)
+    stone = mat('tas', (0.78, 0.75, 0.68), rough=0.6); cx, cy = -230, 950
+    from mathutils import noise as _n
+    sh_ = 110 + 40 * math.sin(cy / 260.0 - 1); hz_ = -6 + min(1.0, (abs(cx) - sh_) / 120) * (30 + 45 * (_n.noise(Vector((abs(cx) / 300, cy / 300, -1))) + 0.6))
+    base = sea_z + hz_
+    parent(box('cami_govde', (cx, cy, base + 12), (60, 60, 24), stone), g)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=24, location=(cx, cy, base + 24)); dm = bpy.context.object; dm.name = 'kubbe'
+    dm.scale = (1, 1, 0.8); dm.data.materials.append(stone); bpy.ops.object.shade_smooth(); parent(dm, g)
+    for k, (dx, dy) in enumerate(((-38, -38), (38, -38), (-38, 38), (38, 38))):
+        bpy.ops.mesh.primitive_cylinder_add(radius=2.2, depth=70, location=(cx + dx, cy + dy, base + 35)); mn = bpy.context.object
+        mn.name = f'minare_{k}'; mn.data.materials.append(stone); parent(mn, g)
+        bpy.ops.mesh.primitive_cone_add(radius1=2.6, radius2=0, depth=9, location=(cx + dx, cy + dy, base + 74.5)); cn = bpy.context.object
+        cn.name = f'minare_kulah_{k}'; cn.data.materials.append(mat('kursun', (0.35, 0.38, 0.42), metal=0.5, rough=0.4)); parent(cn, g)
+    n = max(2, int(dur * 4))
+    for j in range(n + 1):
+        t = dur * j / n; _key(g, 'location', t, (0, -speed * t, 0), 'LINEAR')
+    CINE['sky'] += [g] + list(g.children_recursive); return g
+
+
 def finished_plane():
-    """The complete series aircraft for sky shots: full build + root (for fly_motion) + prop blur ready.
-    Returns (P, root). Use with sky_only(P)."""
-    P = light_aircraft(99); r = aircraft_root(P); return P, r
+    """The complete series aircraft EBABİL (TC-EBB) for sky shots: full build + registration + root (for
+    fly_motion) + prop blur ready. Returns (P, root). Use with sky_only(P)."""
+    P = light_aircraft(99); P['tescil'] = tail_number(); r = aircraft_root(P); return P, r
