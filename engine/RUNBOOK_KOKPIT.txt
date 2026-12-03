@@ -25,7 +25,7 @@ Open `~/eng/kokpit_build_series.json`; take the FIRST episode without `used_by` 
 - Line 0 = the episode hook (oddity / reveal first, PLAYBOOK Kokpit rules). Line 1 names the series: "Sıfırdan uçak yapıyoruz, bölüm <n>: <part>." (short).
 - One SORUN → ÇÖZÜM turn, max 3 facts, numbers written as spoken, `caps` with exactly one `*yellow` word per chunk and `{spoken}` anchors before digits.
 - Last line = forward reference + ask: "Sıradaki parça: <next part>. Yaz, takip et."
-- script.json keys as RUNBOOK.txt section 2 (voice Puck/Fenrir/Orus/Charon, style one tag like "[excited]", music "none" when a pool track is used).
+- script.json keys as RUNBOOK.txt section 2 (voice Puck/Fenrir/Orus/Charon, no style tag, music "none" when a pool track is used).
 Voice: `python3 tools/voice_google.py .` -> data/narration.wav, data/lines.json, data/words.json.
 
 ## 3. Build the Blender scene: `scene.py` in the project folder

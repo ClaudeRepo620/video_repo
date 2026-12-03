@@ -983,7 +983,7 @@ cat > "$P/tools/voice_google.py" <<'__EOF_WT__'
 Engines
   gemini   (default) Google AI Studio key, Gemini TTS (free tier). ONE request for the whole script (the free tier
            allows only a few requests a minute), then the audio is split back into lines at its natural pauses.
-           script.json "style" may be ONE audio tag such as "[excited]" (plain-text directions get read aloud).
+           script.json "style" is IGNORED: no tag or direction is ever sent to the voice (it gets read aloud as the first word).
            On 429 / 5xx it waits and then falls back through the other TTS models the key can use.
   cloud    Google Cloud Text-to-Speech (tr-TR voices, one request per line; needs billing on the key's project).
   estimate no voice: timing only (to preview a cut before the voice exists).
@@ -1009,7 +1009,7 @@ engine = a.engine or S.get('engine', 'gemini')
 SR = 24000
 VOWELS = set('aeıioöuüâîûAEIİOÖUÜÂÎÛ')
 STYLE = S.get('style', '').strip()
-TAG = STYLE if STYLE.startswith('[') else ''
+TAG = ''  # user's rule 2026-12-03: never send a style tag to TTS (it was read aloud as the first word, e.g. "confident")
 
 
 def key():
@@ -1422,7 +1422,6 @@ cat > "$P/examples/script.json" <<'__EOF_WT__'
   "channel": "Kokpit 360",
   "lang": "tr",
   "voice": "Fenrir",
-  "style": "[excited]",
   "speed": 1.0,
   "lead": 0.3,
   "outro": 1.3,
@@ -1731,10 +1730,10 @@ Rotate formats: countdown top-N (with #1 held to the end), quiz/tahmin ("3 saniy
 - Escalate; keep the best for last; the last line asks a question that invites comments ("Sen hangisini…? Yorumlara yaz.").
 - **Every fact checked with web search** (2 reliable sources for each number). Put them in `script.json` "sources". If a claim can't be confirmed, cut it.
 - `caps`: 1-3 words per chunk, exactly ONE `*yellow` word per chunk, `{spoken}` anchor before a digit chunk (e.g. `{üç} *3.800 yıl`). `say` overrides pronunciation (e.g. "Maçu Piçu").
-- script.json keys: title, lang "tr", voice ("Charon" deep male · "Kore" female · "Puck" bright), style = ONE audio tag such as "[excited]", "[curious]", "[warm]" (a plain-text direction gets read aloud!), music "travel" | "tension" | "bed", lines.
+- script.json keys: title, lang "tr", voice ("Charon" deep male · "Kore" female · "Puck" bright), NO style field (any tag like "[confident]" gets read aloud as the first word), music "travel" | "tension" | "bed", lines.
 
 ## 3. Voice
-`python3 tools/voice_google.py .` makes ONE Gemini TTS request for the whole script (the free tier allows only a few requests per minute and a limited number per day per model), falls back through the other TTS models on 429, and splits the audio back into lines at its pauses. It prints each line's length: every line should be ~5-6.5 syllables per second; if one is far off, re-run with `--per-line` (slow: 21 s between requests). Vary the voice between videos (Charon, Puck, Kore, Fenrir, Orus...). Style = one audio tag like "[excited]", never a sentence (it gets read aloud).
+`python3 tools/voice_google.py .` makes ONE Gemini TTS request for the whole script (the free tier allows only a few requests per minute and a limited number per day per model), falls back through the other TTS models on 429, and splits the audio back into lines at its pauses. It prints each line's length: every line should be ~5-6.5 syllables per second; if one is far off, re-run with `--per-line` (slow: 21 s between requests). Vary the voice between videos (Charon, Puck, Kore, Fenrir, Orus...). NEVER use a style tag or direction (it gets read aloud as the first word); line 0 starts with the real hook.
 
 ## 4. Build the shots (the main work)
 - 3D sets are in `src/core/world.js`: `flight, paris, giza, taj, machu, santorini, wall, cappadocia`. Reuse them, and **add new sets in the same style** for new topics with the helpers: `base()` sky+fog, `sun()`, `hemi()`, `terrain(size, seg, heightFn, colorFn)`, `inst()` (instanced boxes/cones/etc.), `cloudField()`, `trees()`, `water()`, `merge()+strut()` for lattices. Units ≈ 10 m. Low sun, warm light, fog for depth.
@@ -1806,7 +1805,7 @@ Each run makes ONE Turkish 3D short (~55-60 s, 9:16) for **Kokpit 360** (YouTube
 Everything in RUNBOOK.md (the travel runbook, engine/RUNBOOK.txt in the panel) applies: load, voice, QA, render, deliver. Differences:
 - Engine: `engine/kokpit_bundle.txt` from the panel (it adds `src/core/aero.js`: `turbofan(E)` cutaway engine with spinning fan/compressor/turbine, glowing combustor and airflow particles; `bladeScene(E)` cooled turbine blade; plus `flight(E)` airliner over clouds from world.js). Build new aviation sets in aero.js in the same style (dark blueprint studio, cyan/yellow HUD accents, clipped cutaways with `clippingPlanes`).
 - Topics: one part or one question per video, told with a hook and a reveal: wings & winglets, flaps/slats, landing gear, cockpit instruments, black box, autopilot, cabin pressure, why windows are round, contrails, lightning strikes, de-icing, APU, tyres, fuel in the wings, reverse thrust, the first jet... Never repeat a topic in data/videos.json (channel "Kokpit 360"). Prefer what viewers asked for in comments when the user passes them on.
-- Tone: playful and clear (voice "Puck" or "Fenrir", style "[excited]"), numbered steps ("1 · EMER"), one "SORUN → ÇÖZÜM" turn, end with "SIRADAKİ PARÇA?" options as comment bait and `@kokp.it360`.
+- Tone: playful and clear (voice "Puck" or "Fenrir"; no style tag), numbered steps ("1 · EMER"), one "SORUN → ÇÖZÜM" turn, end with "SIRADAKİ PARÇA?" options as comment bait and `@kokp.it360`.
 - Look: `LOOK = { bloom 0.3, bloomThreshold 0.9, exposure 0.85 }`; studio scenes overexpose easily: keep casings mid-grey, emissive ≤ 1.4, point lights ≤ 6. QA in ONE 4×4 grid (engine/RUNBOOK.txt section 5).
 - Panel entry `"channel": "Kokpit 360"`, format ending "ONAY BEKLİYOR".
 __EOF_WT__
