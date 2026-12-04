@@ -38,7 +38,14 @@
     "Kayseri airport elevation",
     "density altitude effect on takeoff roll (FAA PHAK ch.11)"
    ],
-   "used_by": null
+   "used_by": "kokpit-ebabil-02",
+   "lesson": "DERS: Yoğunluk irtifası",
+   "facts_verified": [
+    "Kayseri LTAU elev 3,463 ft (SkyVector) / 3,506 ft (Wikipedia) -> spoken as \"bin metreden yüksek\"",
+    "MGM Kayseri Temmuz ort. en yüksek 30,8 °C",
+    "DA = PA + 120 x (OAT-ISA) (AOPA ASI) -> ~6.200 ft ≈ 1.900 m",
+    "lean NA engines for max power on takeoff; fly cool hours (FAA P-8740-02)"
+   ]
   },
   {
    "n": 3,

@@ -1,0 +1,94 @@
+{
+  "title": "Yoğunluk İrtifası Nedir? Sıcakta Uçak Neden Uzun Koşar | Ebabil'in Dünya Turu #2",
+  "channel": "Kokpit 360",
+  "lang": "tr",
+  "voice": "Fenrir",
+  "speed": 1.0,
+  "lead": 0.05,
+  "outro": 1.4,
+  "gap": 0.2,
+  "music": "none",
+  "sources": [
+    "SkyVector, Kayseri Airport (LTAU): 'Elevation is 3463.0 feet MSL' (≈1.055 m). https://skyvector.com/airport/LTAU/Kayseri-Airport",
+    "Wikipedia, Erkilet International Airport: elevation 3,506 ft (1,069 m). https://en.wikipedia.org/wiki/Erkilet_International_Airport",
+    "MGM Resmi İklim İstatistikleri, Kayseri (1931-2025): Temmuz ortalama en yüksek sıcaklık 30,8 °C, Ağustos 30,9 °C. https://www.mgm.gov.tr/VERIDEGERLENDIRME/il-ve-ilceler-istatistik.aspx?m=KAYSERI",
+    "AOPA Air Safety Institute, Density Altitude: 'Density altitude in feet = pressure altitude in feet + (120 x (OAT – ISA temperature))'; thinner air → longer takeoff and landing distances; fly during the cool hours of the day. https://www.aopa.org/training-and-safety/air-safety-institute/Safety-Publications/Density-Altitude",
+    "FAA P-8740-02 Density Altitude (FAA Aviation Safety Program): high density altitude decreases engine horsepower and adversely affects aerodynamic performance, increased takeoff distance; 'it is also essential to lean normally aspirated engines for maximum power on takeoff'; schedule operations during the cool hours of the day. https://www.faasafety.gov/files/gslac/library/documents/2011/Aug/56396/FAA%20P-8740-02%20DensityAltitude%5Bhi-res%5D%20branded.pdf",
+    "Wikipedia, Density altitude: wing lift, propeller efficiency and normally-aspirated engine power fall with air density; the aircraft accelerates more slowly on takeoff. https://en.wikipedia.org/wiki/Density_altitude",
+    "Hesap: 3.463 ft saha, ISA 8,1 °C, OAT 31 °C → 3.463 + 120 × 22,9 ≈ 6.200 ft ≈ 1.890 m ('neredeyse iki bin metre')."
+  ],
+  "lines": [
+    {
+      "text": "Gaz tam açık… ama Ebabil pistte bir türlü hızlanamıyor.",
+      "caps": "Gaz tam *açık | ama *hızlanamıyor"
+    },
+    {
+      "text": "Ben Kaptan. Dünya turunda ikinci durak: Kapadokya.",
+      "caps": "Ben *Kaptan | ikinci durak *Kapadokya"
+    },
+    {
+      "text": "Kayseri'de piste çıktık. Temmuz öğleden sonrası, otuz bir derece.",
+      "caps": "*Kayseri | {otuz bir} *31 derece"
+    },
+    {
+      "text": "Havalimanı denizden bin metreden daha yüksekte.",
+      "caps": "*Denizden | {bin metreden} *1.000+ metre"
+    },
+    {
+      "text": "Yükseklerde hava zaten incedir, sıcak hava da genleşir.",
+      "caps": "Hava *ince | sıcak hava *genleşir"
+    },
+    {
+      "text": "Motorun her nefesine daha az hava girer.",
+      "caps": "Her *nefeste | daha *az hava"
+    },
+    {
+      "text": "Bugün bu pist, Ebabil'e neredeyse iki bin metredeymiş gibi gelir.",
+      "caps": "Bu *pist | {neredeyse iki bin} *~2.000 metre | gibi *gelir"
+    },
+    {
+      "text": "Mühendisler buna yoğunluk irtifası der.",
+      "caps": "*Yoğunluk | *irtifası"
+    },
+    {
+      "text": "İnce havada motor daha az güç, pervane daha az itiş üretir.",
+      "caps": "Motor *az güç | pervane *az itiş"
+    },
+    {
+      "text": "Kanat da kaldırmak için daha hızlı koşmak zorunda.",
+      "caps": "Kanat daha *hızlı | *koşmalı"
+    },
+    {
+      "text": "Sence çözüm ne: daha çok yakıt mı, daha az mı?",
+      "caps": "*Çözüm? | daha *çok mu | daha *az mı"
+    },
+    {
+      "text": "Daha az! Karışım kolunu geri çekiyorum.",
+      "caps": "Daha *az | karışım *geri"
+    },
+    {
+      "text": "İnce havaya fazla yakıt gelince karışım zenginleşir, güç düşer.",
+      "caps": "Fazla *yakıt | karışım *zengin | güç *düşer"
+    },
+    {
+      "text": "Fakirleştirince oran düzelir, motor en yüksek gücü verir.",
+      "caps": "*Fakirleştir | oran *düzelir | en yüksek *güç"
+    },
+    {
+      "text": "Sonra kalkışı serin sabaha alıyorum. Serin hava daha yoğun.",
+      "caps": "Kalkış *sabaha | serin hava *yoğun"
+    },
+    {
+      "text": "Ve Ebabil kısa bir koşuyla havalanıyor.",
+      "caps": "Kısa bir *koşu | *havalanıyor"
+    },
+    {
+      "text": "Ders: sıcak ve yüksek pist, uzun koşu demek.",
+      "caps": "Sıcak ve *yüksek | uzun *koşu"
+    },
+    {
+      "text": "Sen olsan ne yapardın? Yaz. Sıradaki durak Erzurum, abone ol.",
+      "caps": "Sen *olsan? | Sıradaki *Erzurum | *abone ol"
+    }
+  ]
+}

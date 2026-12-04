@@ -1,6 +1,6 @@
 {
  "saved": "2026-12-02",
- "note": "SHOT LIBRARY + REGION SETS for Ebabil'in Dünya Turu. 1080x1920, 24 fps, CRF 16, no text. Rebuild with engine/kokpit_blender/library.py <clip>.",
+ "note": "SHOT LIBRARY + REGION SETS for Ebabil'in Dünya Turu. 1080x1920, 24 fps, CRF 16, no text. Rebuild with engine/kokpit_blender/library.py <clip>. kb.region_kapadokya() + runway(grass=kb.DRY_GRASS) added 2026-12-04.",
  "clips": [
   {
    "name": "L1_hero_chase_low",
@@ -33,6 +33,14 @@
    "preset": "day",
    "region": "turkiye",
    "shows": "arrival flyover along a Bosphorus-like strait: green shores with houses, stylised suspension bridge ahead, generic dome + minarets on the left hill"
+  },
+  {
+   "name": "region_turkiye_low_chase",
+   "file": "region_turkiye_low_chase.mp4",
+   "seconds": 5.0,
+   "preset": "day",
+   "region": "turkiye",
+   "shows": "low chase from behind-left over a dry Cappadocia-like tuff valley full of stylised fairy chimneys (kb.region_kapadokya), plane ~25 m above the ground"
   }
  ],
  "missing": [
@@ -41,7 +49,6 @@
   "L6_engine_nose",
   "L7_sunset_flyaway",
   "L8_storm_chase",
-  "region_turkiye_low_chase",
   "region_turkiye_airport_approach"
  ]
 }

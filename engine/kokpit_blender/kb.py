@@ -1009,7 +1009,7 @@ def control_surfaces(material='glow_teal'):
     return out
 
 
-def runway(speed=10.0, duration=None, accel=0.0, width=30.0):
+def runway(speed=10.0, duration=None, accel=0.0, width=30.0, grass=((0.04, 0.11, 0.02), (0.16, 0.2, 0.05))):
     """A moving airfield at z=0: grass, asphalt runway along Y with centreline dashes + edge lines + threshold bars.
     The plane stays still; the runway slides back at `speed` m/s (+accel m/s^2). Registered as a sky-world object
     (call AFTER sky(), BEFORE look())."""
@@ -1021,8 +1021,8 @@ def runway(speed=10.0, duration=None, accel=0.0, width=30.0):
     b = N['Principled BSDF']; b.inputs['Roughness'].default_value = 0.9
     nz = N.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 0.05; nz.inputs['Detail'].default_value = 6
     tco = N.new('ShaderNodeTexCoord'); L.new(tco.outputs['Object'], nz.inputs['Vector'])
-    ramp = N.new('ShaderNodeValToRGB'); ramp.color_ramp.elements[0].color = (0.04, 0.11, 0.02, 1)
-    ramp.color_ramp.elements[1].color = (0.16, 0.2, 0.05, 1); L.new(nz.outputs['Fac'], ramp.inputs[0])
+    ramp = N.new('ShaderNodeValToRGB'); ramp.color_ramp.elements[0].color = tuple(grass[0]) + (1,)
+    ramp.color_ramp.elements[1].color = tuple(grass[1]) + (1,); L.new(nz.outputs['Fac'], ramp.inputs[0])
     cd = N.new('ShaderNodeCameraData'); hz = N.new('ShaderNodeMapRange'); hz.inputs[1].default_value = 150; hz.inputs[2].default_value = 1500
     L.new(cd.outputs['View Distance'], hz.inputs[0])
     c, A, B, Fc, O = _mixc(N); L.new(ramp.outputs[0], A)
@@ -1144,3 +1144,58 @@ def finished_plane():
     """The complete series aircraft EBABİL (TC-EBB) for sky shots: full build + registration + root (for
     fly_motion) + prop blur ready. Returns (P, root). Use with sky_only(P)."""
     P = light_aircraft(99); P['tescil'] = tail_number(); r = aircraft_root(P); return P, r
+
+
+DRY_GRASS = ((0.30, 0.19, 0.07), (0.55, 0.40, 0.17))   # Central Anatolian summer steppe (runway(grass=kb.DRY_GRASS))
+
+
+def region_kapadokya(speed=35.0, duration=None, ground_z=-25.0, clear_x=0.0, n_chim=260, seed=11, y0=-300, y1=2600):
+    """REGION SET 'turkiye' - Cappadocia look (2026-12-04, Ebabil #2): dry tan tuff valleys with clusters of stylised
+    fairy chimneys (tuff cone + dark basalt cap), generic, no real landmark. Everything slides back at `speed`.
+    ground_z = height of the valley floor (plane root is at z 1.2); clear_x > 0 keeps a flat corridor |x| < clear_x
+    (for a runway). Call after sky(), before look()."""
+    import random; R = random.Random(seed)
+    from mathutils import noise
+    sc = bpy.context.scene; dur = duration or sc.frame_end / FPS
+    g = empty('bolge_kapadokya', (0, 0, 0))
+    land = bpy.data.materials.new('tuf'); land.use_nodes = True; nt = land.node_tree; N, L = nt.nodes, nt.links
+    b = N['Principled BSDF']; b.inputs['Roughness'].default_value = 0.92
+    tco = N.new('ShaderNodeTexCoord'); nz = N.new('ShaderNodeTexNoise'); nz.inputs['Scale'].default_value = 0.02
+    nz.inputs['Detail'].default_value = 6; L.new(tco.outputs['Object'], nz.inputs['Vector'])
+    ramp = N.new('ShaderNodeValToRGB'); ramp.color_ramp.elements[0].color = (0.33, 0.21, 0.11, 1)
+    ramp.color_ramp.elements[1].color = (0.72, 0.55, 0.36, 1); L.new(nz.outputs['Fac'], ramp.inputs[0])
+    cd = N.new('ShaderNodeCameraData'); hz = N.new('ShaderNodeMapRange'); hz.inputs[1].default_value = 700; hz.inputs[2].default_value = 3200
+    L.new(cd.outputs['View Distance'], hz.inputs[0]); c, A, B, Fc, O = _mixc(N); L.new(ramp.outputs[0], A)
+    B.default_value = (CINE['preset'] or SKY_PRESETS['day'])['horizon'] + (1,); L.new(hz.outputs[0], Fc); L.new(O, b.inputs['Base Color'])
+    def H(x, y):
+        d = max(0.0, abs(x) - clear_x)
+        hill = 38 * (noise.noise(Vector((x / 420, y / 420, 0.3))) + 0.35) + 10 * noise.noise(Vector((x / 90, y / 90, 1.7)))
+        return ground_z + min(1.0, d / 160) * max(0.0, hill) + (0 if clear_x else 4 * noise.noise(Vector((x / 40, y / 40, 2.2))))
+    nx, ny = 90, 110; verts = []; faces = []
+    for j in range(ny):
+        y = y0 + (y1 + 1400 - y0) * j / (ny - 1)
+        for i in range(nx):
+            u = -1 + 2 * i / (nx - 1); x = math.copysign(abs(u) ** 1.7, u) * 2200
+            verts.append((x, y, H(x, y)))
+    for j in range(ny - 1):
+        for i in range(nx - 1):
+            a = j * nx + i; faces.append((a, a + 1, a + nx + 1, a + nx))
+    parent(mesh_obj('vadi', verts, faces, land), g)
+    tuff = mat('peri_tuf', (0.80, 0.66, 0.48), rough=0.85); cap = mat('peri_bazalt', (0.16, 0.11, 0.08), rough=0.7)
+    k = 0
+    while k < n_chim:
+        cx = R.uniform(-260, 260) if not clear_x else R.uniform(-700, 700); cy = R.uniform(y0, y1)
+        if abs(cx) < max(clear_x + 25, 18): continue
+        for m_ in range(R.randint(2, 6)):
+            x = cx + R.uniform(-30, 30); y = cy + R.uniform(-30, 30)
+            if abs(x) < max(clear_x + 20, 14): continue
+            h = R.uniform(16, 44) * (0.55 if clear_x else 1.0); rr = h * R.uniform(0.22, 0.32); z0 = H(x, y) - 2
+            bpy.ops.mesh.primitive_cone_add(vertices=14, radius1=rr, radius2=rr * 0.28, depth=h, location=(x, y, z0 + h / 2))
+            o = bpy.context.object; o.name = f'peri_{k}'; o.data.materials.append(tuff); bpy.ops.object.shade_smooth(); parent(o, g)
+            bpy.ops.mesh.primitive_cone_add(vertices=12, radius1=rr * 0.6, radius2=rr * 0.12, depth=h * 0.18, location=(x, y, z0 + h + h * 0.06))
+            o2 = bpy.context.object; o2.name = f'peri_sapka_{k}'; o2.data.materials.append(cap); bpy.ops.object.shade_smooth(); parent(o2, g)
+            k += 1
+    n = max(2, int(dur * 4))
+    for j in range(n + 1):
+        t = dur * j / n; _key(g, 'location', t, (0, -speed * t, 0), 'LINEAR')
+    CINE['sky'] += [g] + list(g.children_recursive); return g

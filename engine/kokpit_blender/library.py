@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import kb
 
 LIB = os.path.expanduser('~/eng/kokpit_library')
 CLIPS = {
-    'L1_hero_chase_low': 6.0, 'L3_behind_chase': 5.0, 'L4_cockpit_pov': 5.0, 'region_turkiye_arrival': 6.0,
+    'L1_hero_chase_low': 6.0, 'L3_behind_chase': 5.0, 'L4_cockpit_pov': 5.0, 'region_turkiye_arrival': 6.0, 'region_turkiye_low_chase': 5.0,
 }
 
 
@@ -45,6 +45,11 @@ def build(name):
         kb.region_turkiye(speed=35, duration=dur, sea_z=-120.0)
         kb.look([(0, dur, 'sky')]); kb.fly_motion(0, dur, bank=6, turb=0.4)
         kb.shot(0, (3, -24, 7), (2, -18, 5.5), (0, 60, -8), lens=26, shake=0.05)
+    elif name == 'region_turkiye_low_chase':      # Cappadocia valley, fairy chimneys (2026-12-04, Ebabil #2)
+        FP, r = base(dur, speed=38, sea_z=-200.0, n_clouds=14)
+        kb.region_kapadokya(speed=38, duration=dur, ground_z=-24.0, n_chim=420, y0=-200, y1=1200)
+        kb.look([(0, dur, 'sky')]); kb.fly_motion(0, dur, bank=9, turb=0.45)
+        kb.shot(0, (-7.5, -9.5, 0.6), (-6.2, -7.6, 0.9), (0.5, 6, -2.2), lens=22, shake=0.06)
     return dur
 
 
