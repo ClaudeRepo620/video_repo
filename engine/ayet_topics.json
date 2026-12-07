@@ -822,7 +822,8 @@
       "id": "camels",
       "title": "Camels",
       "category": "zoology",
-      "url": "https://www.miracles-of-quran.com/camels.html"
+      "url": "https://www.miracles-of-quran.com/camels.html",
+      "used_by": "ayet-deve"
     },
     {
       "id": "exoskeleton",
