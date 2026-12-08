@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 700">
+ <!-- legs -->
+ <g stroke="#B9813F" stroke-width="34" stroke-linecap="round">
+  <line x1="260" y1="470" x2="245" y2="660"/><line x1="320" y1="470" x2="330" y2="660"/>
+  <line x1="510" y1="470" x2="500" y2="660"/><line x1="570" y1="470" x2="585" y2="660"/>
+ </g>
+ <!-- body -->
+ <ellipse cx="420" cy="430" rx="230" ry="95" fill="#D9A35B"/>
+ <!-- hump, cut open -->
+ <path d="M280 400 C300 200 520 200 560 400 Z" fill="#D9A35B"/>
+ <path d="M318 395 C335 255 505 255 525 395 Z" fill="#FFD36B"/>
+ <g fill="#FCB826" stroke="#E89A12" stroke-width="4">
+  <circle cx="380" cy="340" r="30"/><circle cx="440" cy="310" r="34"/><circle cx="470" cy="360" r="28"/><circle cx="410" cy="372" r="22"/><circle cx="355" cy="380" r="16"/>
+ </g>
+ <!-- neck + head -->
+ <path d="M640 420 C700 380 700 260 690 200 L740 190 C760 280 760 400 660 470 Z" fill="#D9A35B"/>
+ <path d="M680 170 C700 140 770 140 790 175 C795 200 770 215 740 212 L690 215 Z" fill="#D9A35B"/>
+ <circle cx="738" cy="170" r="7" fill="#2B1D10"/>
+ <path d="M180 420 C150 450 150 500 165 530" stroke="#B9813F" stroke-width="14" fill="none" stroke-linecap="round"/>
+ <!-- water drop with red X -->
+ <path d="M110 140 C110 140 40 230 40 280 C40 320 72 350 110 350 C148 350 180 320 180 280 C180 230 110 140 110 140 Z" fill="#3EA8E8"/>
+ <g stroke="#E63946" stroke-width="22" stroke-linecap="round"><line x1="40" y1="180" x2="185" y2="345"/><line x1="185" y1="180" x2="40" y2="345"/></g>
+</svg>

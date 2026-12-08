@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+ <path d="M600 110 A85 85 0 1 0 660 260 A70 70 0 1 1 600 110 Z" fill="#F4E3A6"/>
+ <!-- mosque silhouette -->
+ <g fill="#0B1120" stroke="#3B5384" stroke-width="5">
+  <rect x="170" y="430" width="440" height="300"/>
+  <path d="M230 432 C230 300 550 300 550 432 Z"/>
+  <rect x="640" y="250" width="56" height="480"/>
+  <path d="M640 252 L668 170 L696 252 Z"/>
+  <rect x="100" y="560" width="600" height="170"/>
+ </g>
+ <path d="M664 160 L664 130" stroke="#2A3A5C" stroke-width="6"/>
+ <!-- the lit door -->
+ <ellipse cx="390" cy="680" rx="140" ry="110" fill="#FFB347" opacity=".25"/>
+ <g fill="#FFB347" opacity=".85"><rect x="230" y="470" width="30" height="50" rx="15"/><rect x="520" y="470" width="30" height="50" rx="15"/></g>
+ <path d="M345 730 V600 C345 560 435 560 435 600 V730 Z" fill="#FFB347"/>
+ <path d="M300 740 L345 730 L435 730 L520 790 L250 790 Z" fill="#FFB347" opacity=".35"/>
+ <!-- heart-beat line going flat -->
+ <polyline points="0,790 60,790 85,740 105,820 125,770 140,790 330,790" fill="none" stroke="#E63946" stroke-width="10" stroke-linejoin="round" opacity=".95"/>
+</svg>

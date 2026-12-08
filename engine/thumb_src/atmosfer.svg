@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+ <defs>
+  <radialGradient id="e" cx="40%" cy="35%" r="70%"><stop offset="0" stop-color="#4A9BE0"/><stop offset="1" stop-color="#123E78"/></radialGradient>
+  <linearGradient id="m" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFE38A" stop-opacity="0"/><stop offset=".7" stop-color="#FF9A2E"/><stop offset="1" stop-color="#FFF6D0"/></linearGradient>
+ </defs>
+ <circle cx="400" cy="520" r="300" fill="#3EE0E8" opacity=".18"/>
+ <path d="M80 520 A320 320 0 0 1 720 520" fill="none" stroke="#3EE0E8" stroke-width="16" opacity=".9"/>
+ <path d="M60 520 A340 340 0 0 1 740 520" fill="none" stroke="#3EE0E8" stroke-width="5" opacity=".5"/>
+ <circle cx="400" cy="520" r="250" fill="url(#e)"/>
+ <path d="M260 420 C300 380 360 400 350 450 C340 500 280 510 250 480 Z M430 360 C500 340 560 390 540 440 C520 470 470 460 450 430 Z M420 560 C480 540 540 600 500 650 C460 680 400 640 420 560 Z" fill="#3FAE6A"/>
+ <!-- meteors burning on the shield -->
+ <g>
+  <path d="M40 20 L235 215 L205 250 Z" fill="#FF9A2E" opacity=".9"/>
+  <path d="M400 -10 L455 180 L420 190 Z" fill="#FF9A2E" opacity=".9"/>
+  <path d="M790 40 L635 240 L600 220 Z" fill="#FF9A2E" opacity=".9"/>
+  <path d="M90 60 L228 228 L214 244 Z" fill="#FFE38A"/>
+  <path d="M415 20 L447 185 L430 188 Z" fill="#FFE38A"/>
+  <path d="M760 70 L625 238 L610 228 Z" fill="#FFE38A"/>
+ </g>
+ <g fill="#FFF3C4"><circle cx="218" cy="238" r="20"/><circle cx="441" cy="190" r="17"/><circle cx="617" cy="259" r="20"/></g>
+ <g fill="#FF9A2E" opacity=".7"><circle cx="218" cy="238" r="38"/><circle cx="441" cy="190" r="32"/><circle cx="617" cy="259" r="38"/></g>
+</svg>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800">
+ <defs><clipPath id="c"><rect x="80" y="80" width="640" height="640" rx="60"/></clipPath></defs>
+ <g clip-path="url(#c)">
+  <rect x="80" y="80" width="640" height="640" fill="#0A3E5C"/>
+  <path d="M80 80 H720 V400 C620 430 520 370 400 400 C280 430 180 370 80 400 Z" fill="#7FD3F2"/>
+  <path d="M80 400 C180 370 280 430 400 400 C520 370 620 430 720 400" fill="none" stroke="#FCB826" stroke-width="16"/>
+  <g fill="#FFFFFF" opacity=".55"><circle cx="200" cy="200" r="10"/><circle cx="260" cy="260" r="6"/><circle cx="560" cy="180" r="8"/><circle cx="620" cy="300" r="5"/></g>
+  <g fill="#9FC2D6" opacity=".5"><rect x="180" y="520" width="14" height="14"/><rect x="300" y="600" width="12" height="12"/><rect x="520" y="560" width="14" height="14"/><rect x="620" y="650" width="10" height="10"/><rect x="420" y="670" width="12" height="12"/></g>
+ </g>
+ <rect x="80" y="80" width="640" height="640" rx="60" fill="none" stroke="#DDE8F0" stroke-width="10"/>
+ <text x="400" y="270" font-family="Poppins" font-weight="800" font-size="80" fill="#0A2A40" text-anchor="middle">TATLI</text>
+ <text x="400" y="600" font-family="Poppins" font-weight="800" font-size="80" fill="#FFFFFF" text-anchor="middle">TUZLU</text>
+</svg>
