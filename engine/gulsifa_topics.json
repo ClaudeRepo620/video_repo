@@ -1,0 +1,157 @@
+[
+ {
+  "id": "pembe-kuvars",
+  "series": "Taşı Tanı",
+  "n": 1,
+  "topic": "Pembe kuvars neden pembe? (dumortierite-like fibres, Mohs 7, fades in long sun, Brazil/Madagascar)",
+  "product": "GülŞifa Rose",
+  "used_by": "gulsifa-pembe-kuvars"
+ },
+ {
+  "id": "ametist",
+  "series": "Taşı Tanı",
+  "n": 2,
+  "topic": "Ametist neden mor? (iron + natural radiation in quartz; heating turns it yellow)",
+  "product": "Ametist"
+ },
+ {
+  "id": "sitrin-sahte",
+  "series": "Gerçek mi sahte mi",
+  "n": 1,
+  "topic": "Piyasadaki sitrinlerin çoğu ısıtılmış ametist",
+  "product": "Bereket Dileği"
+ },
+ {
+  "id": "kaplan-gozu",
+  "series": "Taşı Tanı",
+  "n": 3,
+  "topic": "Kaplan gözü: hareket eden ışık (quartz replacing fibres, chatoyancy, South Africa)",
+  "product": "Güç"
+ },
+ {
+  "id": "hematit",
+  "series": "Taşı Tanı",
+  "n": 4,
+  "topic": "Hematit: ağır demir taşı, adı Yunanca 'kan'dan, tozu kırmızı",
+  "product": "Güç"
+ },
+ {
+  "id": "hematit-hematin",
+  "series": "Gerçek mi sahte mi",
+  "n": 2,
+  "topic": "Hematit mi, yapay hematin mi? nasıl anlaşılır",
+  "product": "Güç"
+ },
+ {
+  "id": "oniks",
+  "series": "Taşı Tanı",
+  "n": 5,
+  "topic": "Oniks: bantlı kalseduan; siyah oniksin çoğu boyalıdır",
+  "product": "Güç"
+ },
+ {
+  "id": "sitrin",
+  "series": "Taşı Tanı",
+  "n": 6,
+  "topic": "Sitrin: doğal sitrin neden nadir",
+  "product": "Bereket Dileği"
+ },
+ {
+  "id": "fatir-27",
+  "series": "Tefekkür",
+  "n": 1,
+  "topic": "Fâtır 27: dağlardaki renk renk yollar ve doğal taşlar (verse from two Quran sources + Diyanet meal verbatim)",
+  "product": "all"
+ },
+ {
+  "id": "rahman-22",
+  "series": "Tefekkür",
+  "n": 2,
+  "topic": "Rahmân 22: denizden çıkan inci ve mercan",
+  "product": "all"
+ },
+ {
+  "id": "habes-tasi",
+  "series": "Sünnet ve süs",
+  "n": 1,
+  "topic": "Peygamberimizin gümüş yüzüğündeki Habeş taşı (Müslim, Libas 61; scholars: akik) — careful, sourced, no faces",
+  "product": "tesbih later"
+ },
+ {
+  "id": "gercek-tas-testi",
+  "series": "Gerçek mi sahte mi",
+  "n": 3,
+  "topic": "Doğal taş mı cam mı? sıkma ve boyalı boncuk nasıl anlaşılır (soğukluk, ağırlık, renk dağılımı, eşit renk şüphesi)",
+  "product": "all"
+ },
+ {
+  "id": "bileklik-olcu",
+  "series": "Ölçünü Bil",
+  "n": 1,
+  "topic": "Bilek ölçüsü kağıt şeritle nasıl alınır, kaç boncuk",
+  "product": "all"
+ },
+ {
+  "id": "kutu-rose",
+  "series": "Kutu Hazırlıyoruz",
+  "n": 1,
+  "topic": "Bir GülŞifa siparişi nasıl hazırlanır: sünger kutu, taş kartı, kuru Isparta gülü",
+  "product": "GülŞifa Rose"
+ },
+ {
+  "id": "mohs",
+  "series": "Taşı Tanı",
+  "n": 7,
+  "topic": "Mohs sertlik ölçeği: hangi taş neyi çizer (talk 1 → elmas 10; kuvars 7)",
+  "product": "all"
+ },
+ {
+  "id": "safran-pahali",
+  "series": "Isparta'dan",
+  "n": 1,
+  "topic": "Safran neden dünyanın en pahalı baharatı? (3 stigma per flower, ~160 kg flowers per kg, picked by hand)",
+  "product": "saffron (future)"
+ },
+ {
+  "id": "safran-sahte",
+  "series": "Gerçek mi sahte mi",
+  "n": 4,
+  "topic": "Gerçek safran mı sahte mi? (aspir/mısır püskülü, su testi — verify with 2 sources)",
+  "product": "saffron (future)"
+ },
+ {
+  "id": "isparta-gulu",
+  "series": "Isparta'dan",
+  "n": 2,
+  "topic": "Isparta gülü: şafakta hasat, gül yağı için ne kadar gül gerekir (verify numbers)",
+  "product": "rose box"
+ },
+ {
+  "id": "safranbolu",
+  "series": "Isparta'dan",
+  "n": 3,
+  "topic": "Safranbolu adını safrandan alır; Türkiye'de safranın hikayesi",
+  "product": "saffron (future)"
+ },
+ {
+  "id": "bakir-kalay",
+  "series": "El Emeği",
+  "n": 1,
+  "topic": "Bakır kaplar neden kalaylanır? (food safety, tradition; no health claims)",
+  "product": "copper (future)"
+ },
+ {
+  "id": "zerde",
+  "series": "Isparta'dan",
+  "n": 4,
+  "topic": "Zerde: safranlı geleneksel tatlı ve düğün geleneği",
+  "product": "saffron (future)"
+ },
+ {
+  "id": "ametist-isi",
+  "series": "Taşı Tanı",
+  "n": 8,
+  "topic": "Ametist ısıtılınca neden sarıya döner?",
+  "product": "Ametist"
+ }
+]

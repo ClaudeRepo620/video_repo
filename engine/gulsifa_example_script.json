@@ -1,0 +1,32 @@
+{
+  "title": "Pembe kuvars neden pembe? · Taşı Tanı #1",
+  "lang": "tr",
+  "voice": "Orus",
+  "speed": 1.0,
+  "lead": 0.35,
+  "outro": 0.9,
+  "gap": 0.22,
+  "music": "bed",
+  "upper": true,
+  "sources": [
+    "GIA, Rose Quartz Description (gia.edu/rose-quartz-description): pink colour from microscopic aligned fibres similar to dumortierite; finest rough from Brazil, also Madagascar; some deposits fade in natural light; Mohs 7",
+    "Goreva, Ma & Rossman 2001, American Mineralogist 86:466-472, 'Fibrous nanoinclusions in massive rose quartz: the origin of rose coloration' (Caltech): fibres 0.1-0.5 micrometres wide cause the colour",
+    "International Gem Society, Rose Quartz (gemsociety.org/article/rose-quartz): hardness 7, Brazil and Madagascar main sources",
+    "Geology.com, Rose Quartz: Mohs 7, SiO2, colour from microscopic dumortierite-like inclusions"
+  ],
+  "lines": [
+    { "text": "Saf kuvars aslında cam gibi renksizdir.", "caps": "SAF *KUVARS | CAM GİBİ *RENKSİZ" },
+    { "text": "Ama bu taş pembe.", "caps": "AMA BU TAŞ *PEMBE" },
+    { "text": "Peki bu rengi nereden alıyor?", "caps": "PEKİ BU *RENGİ | NEREDEN *ALIYOR?" },
+    { "text": "Bilim insanları pembe kuvarsı mikroskopla incelediğinde,", "caps": "BİLİM *İNSANLARI | PEMBE *KUVARSI | *MİKROSKOPLA" },
+    { "text": "içinde saç telinden yüzlerce kat ince lifler buldu.", "caps": "İÇİNDE SAÇ *TELİNDEN | YÜZLERCE KAT *İNCE | *LİFLER BULDU" },
+    { "text": "İşte bu minicik lifler, taşa o yumuşak pembe rengi veriyor.", "caps": "İŞTE BU *LİFLER | TAŞA *PEMBE | RENGİ *VERİYOR" },
+    { "text": "Sertliği yedi, yani camı bile çizebilir.", "caps": "SERTLİĞİ *YEDİ | CAMI BİLE *ÇİZEBİLİR" },
+    { "text": "Ama bazı pembe kuvarslar, uzun süre güneşte kalırsa solabilir.", "caps": "AMA *BAZI | UZUN SÜRE *GÜNEŞTE | *SOLABİLİR" },
+    { "text": "Bu yüzden bilekliğini gölgede saklamak iyi bir fikir.", "caps": "BU *YÜZDEN | BİLEKLİĞİNİ *GÖLGEDE | *SAKLA" },
+    { "text": "En güzelleri Brezilya ve Madagaskar'dan çıkıyor.", "caps": "EN *GÜZELLERİ | *BREZİLYA VE | *MADAGASKAR'DAN" },
+    { "text": "Yerin derinliğinde, yavaş yavaş oluşan bu renk,", "caps": "YERİN *DERİNLİĞİNDE | YAVAŞ *YAVAŞ" },
+    { "text": "Allah'ın yarattığı sayısız güzellikten sadece biri.", "caps": "ALLAH'IN *YARATTIĞI | SAYISIZ *GÜZELLİKTEN" },
+    { "text": "Sıradaki taş hangisi olsun? Yorumlara yaz.", "caps": "SIRADAKİ *TAŞ? | *YORUMLARA YAZ" }
+  ]
+}
