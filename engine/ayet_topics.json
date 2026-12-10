@@ -641,7 +641,8 @@
       "id": "skin_nerves",
       "title": "Skin Nerves",
       "category": "physiology",
-      "url": "https://www.miracles-of-quran.com/skin_nerves.html"
+      "url": "https://www.miracles-of-quran.com/skin_nerves.html",
+      "used_by": "ayet-deri-sinir"
     },
     {
       "id": "vagus_nerve",
@@ -1153,7 +1154,8 @@
       "url": "https://www.miracles-of-quran.com/fluorescence.html"
     },
     {
-      "id": "chlorophyll", "used_by": "ayet-yesil-su",
+      "id": "chlorophyll",
+      "used_by": "ayet-yesil-su",
       "title": "Chlorophyll",
       "category": "chemistry",
       "url": "https://www.miracles-of-quran.com/chlorophyll.html"
