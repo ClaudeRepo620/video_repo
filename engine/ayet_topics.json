@@ -240,7 +240,8 @@
       "id": "dead_sea",
       "title": "Dead Sea",
       "category": "geology",
-      "url": "https://www.miracles-of-quran.com/dead_sea.html"
+      "url": "https://www.miracles-of-quran.com/dead_sea.html",
+      "used_by": "ayet-en-alcak-yer"
     },
     {
       "id": "hydrothermal_vents",
