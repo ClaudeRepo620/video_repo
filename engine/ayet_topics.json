@@ -612,7 +612,8 @@
       "id": "milk",
       "title": "Milk",
       "category": "physiology",
-      "url": "https://www.miracles-of-quran.com/milk.html"
+      "url": "https://www.miracles-of-quran.com/milk.html",
+      "used_by": "ayet-sut"
     },
     {
       "id": "brain_functions",
