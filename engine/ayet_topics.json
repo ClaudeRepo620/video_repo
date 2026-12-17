@@ -334,7 +334,8 @@
    "id": "cloud_seeding",
    "title": "Cloud Seeding",
    "category": "meteorology",
-   "url": "https://www.miracles-of-quran.com/cloud_seeding.html"
+   "url": "https://www.miracles-of-quran.com/cloud_seeding.html",
+   "used_by": "ayet-yagmur-cekirdegi"
   },
   {
    "id": "dew",
