@@ -181,7 +181,8 @@
    "id": "tectonics",
    "title": "Tectonics",
    "category": "geology",
-   "url": "https://www.miracles-of-quran.com/tectonics.html", "used_by": "ayet-dag-yuruyor"
+   "url": "https://www.miracles-of-quran.com/tectonics.html",
+   "used_by": "ayet-dag-yuruyor"
   },
   {
    "id": "sinkhole",
@@ -773,7 +774,8 @@
    "id": "ants",
    "title": "Ants",
    "category": "zoology",
-   "url": "https://www.miracles-of-quran.com/ants.html", "used_by": "ayet-karinca"
+   "url": "https://www.miracles-of-quran.com/ants.html",
+   "used_by": "ayet-karinca"
   },
   {
    "id": "honey_bees",
