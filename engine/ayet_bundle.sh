@@ -1205,7 +1205,7 @@ track, any format ffmpeg reads). The music ducks under the voice.
 
 NO PITCHED SOUNDS (owner's rule 2026-12-24, viewers complained): effects are soft filtered noise or low thumps under
 ~200 Hz, never notes, bells, beeps or rising tones; the built-in beds are low pads without plucks or pings. Since
-the same day no effect plays at all by default: cues in data/cues.json are ignored (see "effects" at the end).
+the same day the only effect that plays is a quiet low tap at each cut (see "effects" at the end).
 Cue types: whoosh slide pop plop gulp boing bubbles sizzle sparkle thud slam tock zip alarm  (+ gain, dur)
 """
 import json, subprocess, sys
@@ -1386,9 +1386,9 @@ if mus and mus != 'none':
         lev = np.abs(voice.mean(1)); lev = signal.lfilter([1 - 0.9995], [1, -0.9995], lev); lev /= lev.max() + 1e-9
         m *= (1 - 0.55 * np.clip(lev * 3, 0, 1))[:, None]
     mix += m
-# effects: OFF (owner's rule 2026-12-24: no sound effect between the sentences, not even a soft whoosh). Every cue is ignored.
-# script.json "sfx": "tap" plays one quiet low tap at each cut instead; use it only if the owner asks for it.
-SFX = script.get('sfx', 'none')
+# effects: only one quiet low tap at each cut (the owner's choice, 2026-12-24), in place of the old whoosh. It plays at every
+# 'whoosh' cue; all other cues are ignored. script.json "sfx": "none" turns the tap off too.
+SFX = script.get('sfx', 'tap')
 if SFX not in ('none', 'tap'): sys.exit(f'script.json "sfx" must be "none" or "tap", not {SFX!r}')
 CUES = [dict(t=c['t'], type='tap') for c in cj['cues'] if c['type'] == 'whoosh'] if SFX == 'tap' else []
 for c in CUES:
