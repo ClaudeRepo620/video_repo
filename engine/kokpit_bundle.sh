@@ -1050,13 +1050,29 @@ def gemini_models(k):
     return sorted(tts, key=lambda m: ('lite' in m, 'pro' in m, -ver(m)))
 
 
+def cut_tail_noise(x, r):
+    """Gemini TTS ends every reply with a loud ~0.15 s burst of white noise (viewers hear a harsh buzz after the sentence).
+    Find it in the last 1.2 s (flat spectrum AND louder than nearly all of the speech) and silence everything from there on."""
+    h = r // 100; w = 2 * h; n = (len(x) - w) // h
+    if n < 40: return x
+    F = np.lib.stride_tricks.sliding_window_view(x, w)[::h][:n] * np.hanning(w)
+    p = np.abs(np.fft.rfft(F, axis=1)) ** 2 + 1e-12; f = np.fft.rfftfreq(w, 1 / r); p = p[:, (f >= 300) & (f < 10000)]
+    lev = 10 * np.log10(p.sum(1)); flat = np.exp(np.log(p).mean(1)) / p.mean(1)
+    st = max(0, n - 120); hit = np.where((flat[st:] > 0.35) & (lev[st:] > np.percentile(lev, 90)))[0]
+    if len(hit) < 5: return x
+    i = st + hit[0]; s = i * h; fd = min(r // 125, s); y = x.copy()
+    y[s - fd:s] *= np.linspace(1, 0, fd); y[s:] = 0
+    print(f'  removed the noise burst at the end of the voice clip ({s / r:.2f} s)')
+    return y
+
+
 def tts_gemini(text, voice, model, k):
     body = {'contents': [{'parts': [{'text': f'{TAG} {text}' if TAG else text}]}],
             'generationConfig': {'responseModalities': ['AUDIO'], 'speechConfig': {'voiceConfig': {'prebuiltVoiceConfig': {'voiceName': voice}}}}}
     r = post(f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={k}', body)
     part = r['candidates'][0]['content']['parts'][0]['inlineData']
     m = re.search(r'rate=(\d+)', part.get('mimeType', '')); rate = int(m.group(1)) if m else 24000
-    return np.frombuffer(base64.b64decode(part['data']), dtype='<i2').astype(np.float32) / 32768, rate
+    return cut_tail_noise(np.frombuffer(base64.b64decode(part['data']), dtype='<i2').astype(np.float32) / 32768, rate), rate
 
 
 def tts_cloud(text, voice, k):
