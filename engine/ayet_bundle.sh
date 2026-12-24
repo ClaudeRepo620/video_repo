@@ -1204,8 +1204,8 @@ and script.json "music": "bed" (the procedural score, default) · "none" · "aud
 track, any format ffmpeg reads). The music ducks under the voice.
 
 NO PITCHED SOUNDS (owner's rule 2026-12-24, viewers complained): effects are soft filtered noise or low thumps under
-~200 Hz, never notes, bells, beeps or rising tones; the built-in beds are low pads without plucks or pings. The old cue
-names (sparkle, chime, alarm, riser...) still work and play the soft versions. Do not add tonal effects back.
+~200 Hz, never notes, bells, beeps or rising tones; the built-in beds are low pads without plucks or pings. Since
+the same day no effect plays at all by default: cues in data/cues.json are ignored (see "effects" at the end).
 Cue types: whoosh slide pop plop gulp boing bubbles sizzle sparkle thud slam tock zip alarm  (+ gain, dur)
 """
 import json, subprocess, sys
@@ -1337,8 +1337,9 @@ def impact(**_):
     d = 1.0; t = tt(d); x = np.sin(2 * np.pi * (48 + 70 * np.exp(-t * 18)) * t) * env(len(t), 0.002, 5)
     tail = lp(noise(d), 900) * env(len(t), 0.002, 7) * 0.35; return np.tanh(1.4 * (x + tail))
 def chime(**_): return air(0.8)
-FX.update(wind=wind, desert=desert, waves=waves, city=city, birds=birds, burner=burner, riser=riser, impact=impact, chime=chime)
-LEVEL.update(wind=-27, desert=-27, waves=-24, city=-30, birds=-30, burner=-20, riser=-21, impact=-12, chime=-17)
+def tap(**_): return thump(0.12, 120, 60)
+FX.update(tap=tap, wind=wind, desert=desert, waves=waves, city=city, birds=birds, burner=burner, riser=riser, impact=impact, chime=chime)
+LEVEL.update(tap=-24, wind=-27, desert=-27, waves=-24, city=-30, birds=-30, burner=-20, riser=-21, impact=-12, chime=-17)
 
 def music_travel():
     """uplifting travel bed: 108 BPM, I–V–vi–IV in D major, warm pad, soft kick + bass"""
@@ -1385,8 +1386,12 @@ if mus and mus != 'none':
         lev = np.abs(voice.mean(1)); lev = signal.lfilter([1 - 0.9995], [1, -0.9995], lev); lev /= lev.max() + 1e-9
         m *= (1 - 0.55 * np.clip(lev * 3, 0, 1))[:, None]
     mix += m
-# effects
-for c in cj['cues']:
+# effects: OFF (owner's rule 2026-12-24: no sound effect between the sentences, not even a soft whoosh). Every cue is ignored.
+# script.json "sfx": "tap" plays one quiet low tap at each cut instead; use it only if the owner asks for it.
+SFX = script.get('sfx', 'none')
+if SFX not in ('none', 'tap'): sys.exit(f'script.json "sfx" must be "none" or "tap", not {SFX!r}')
+CUES = [dict(t=c['t'], type='tap') for c in cj['cues'] if c['type'] == 'whoosh'] if SFX == 'tap' else []
+for c in CUES:
     fn = FX.get(c['type'])
     if not fn: print('unknown cue type, skipped:', c['type']); continue
     x = fn(**({'d': c['dur']} if c.get('dur') else {}))
@@ -1397,7 +1402,7 @@ for c in cj['cues']:
 mix = np.tanh(mix * 1.2) / 1.2
 mix *= db(-1) / (np.abs(mix).max() + 1e-9)
 wavfile.write(P / 'data/mix.wav', SR, (mix * 32767).astype(np.int16))
-print(f"data/mix.wav: {DUR:.2f} s · voice: {'yes' if voice is not None else 'NO (captions-only)'} · music: {mus} · {len(cj['cues'])} cues")
+print(f"data/mix.wav: {DUR:.2f} s · voice: {'yes' if voice is not None else 'NO (captions-only)'} · music: {mus} · effects: {SFX} ({len(CUES)} played)")
 __EOF_WT__
 cat > "$P/examples/script.json" <<'__EOF_WT__'
 {
