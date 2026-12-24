@@ -2,6 +2,8 @@
 
 **AUDIO (every video, no exceptions): follow RUNBOOK.txt section 6b — background music from the pool (never louder than the voice) and the WHOLE final audio, music included, tuned to A = 432 Hz with finish_audio.sh. Upload only the _final.mp4.**
 
+**NO PITCHED SOUNDS (owner's rule 2026-12-24, viewers complained):** no bells, chimes, beeps, alarms, rising tones or plucked notes in any new render. The bundle's `tools/mix.py` plays soft noise or low thumps for every cue name, and finish_audio.sh keeps only the low part of the music at -28. Do not use the skill's own mix.py.
+
 **Load engine files from GitHub as RUNBOOK.txt section 0 says (curl into ~/eng; never read ayet_bundle.sh into the chat).**
 
 **FIRST read PLAYBOOK.txt (growth playbook). Apply its positioning, series, script anatomy, distinctive assets and checklist to every video (Quran accuracy rules always win).**

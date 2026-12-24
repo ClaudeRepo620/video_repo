@@ -1203,7 +1203,9 @@ Reads data/cues.json (node tools/capture.mjs cues), data/narration.wav if it exi
 and script.json "music": "bed" (the procedural score, default) · "none" · "audio/your-track.mp3" (your own royalty-free
 track, any format ffmpeg reads). The music ducks under the voice.
 
-Sound rules (STYLE.md): every effect is soft and rounded, nothing above ~5 kHz, no ticks / hats / glitches / beeps.
+NO PITCHED SOUNDS (owner's rule 2026-12-24, viewers complained): effects are soft filtered noise or low thumps under
+~200 Hz, never notes, bells, beeps or rising tones; the built-in beds are low pads without plucks or pings. The old cue
+names (sparkle, chime, alarm, riser...) still work and play the soft versions. Do not add tonal effects back.
 Cue types: whoosh slide pop plop gulp boing bubbles sizzle sparkle thud slam tock zip alarm  (+ gain, dur)
 """
 import json, subprocess, sys
@@ -1237,50 +1239,37 @@ def noise(d): return rng.standard_normal(int(d * SR))
 
 
 # ---------- the effects ----------
+def air(d, f=1600):
+    """a soft breath of filtered noise: the stand-in for every bell / sparkle / beep"""
+    n = lp(noise(d), f); x = n * np.sin(np.pi * np.linspace(0, 1, len(n))) ** 2; return x / (np.abs(x).max() + 1e-9) * 0.5
+def thump(d=0.14, f0=170, f1=70): return sweep(f0, f1, d) * env(int(d * SR), 0.004, 6)
 def whoosh(d=0.38, **_):
     n = noise(d); lo, hi = lp(n, 500), lp(n, 2200)
     k = np.sin(np.pi * np.linspace(0, 1, len(n))); x = (lo * (1 - k) + hi * k) * k ** 1.5
     return x / (np.abs(x).max() + 1e-9) * 0.5
 def slide(d=1.0, **_):
     n = lp(noise(d), 700); e = np.sin(np.pi * np.linspace(0, 1, len(n))) ** 2
-    return n / (np.abs(n).max() + 1e-9) * e * 0.35 + sweep(260, 120, d) * e * 0.08
-def pop(**_): x = sweep(560, 240, 0.11) * env(int(0.11 * SR), 0.002, 6); return lp(x, 3000) * 0.7
-def plop(**_): x = sweep(700, 180, 0.14) * env(int(0.14 * SR), 0.002, 5); return lp(x, 2500) * 0.6
-def gulp(**_):
-    a = sweep(320, 140, 0.16) * env(int(0.16 * SR), 0.01, 4); b = sweep(240, 90, 0.2) * env(int(0.2 * SR), 0.01, 4)
-    x = np.concatenate([a, np.zeros(int(0.04 * SR)), b]); return lp(x, 1800) * 0.8
-def boing(**_):
-    d = 0.42; t = tt(d); f = 200 * (1 + 0.6 * t / d) * (1 + 0.08 * np.sin(2 * np.pi * 18 * t))
-    return lp(np.sin(2 * np.pi * np.cumsum(f) / SR) * env(len(t), 0.004, 4), 2000) * 0.55
-def bubbles(d=2.0, **_):
-    x = np.zeros(int(d * SR))
-    for _ in range(int(d * 7)):
-        st = rng.integers(0, max(1, len(x) - int(0.08 * SR))); f = rng.uniform(380, 900); b = sweep(f, f * 1.6, 0.06) * env(int(0.06 * SR), 0.003, 5)
-        x[st:st + len(b)] += b * rng.uniform(0.2, 0.5)
-    return lp(x, 2500) * 0.5
+    return n / (np.abs(n).max() + 1e-9) * e * 0.35
+def pop(**_): return thump() * 0.7
+def plop(**_): return thump(0.17, 150, 60) * 0.6
+def gulp(**_): return np.concatenate([thump(0.16, 160, 80), np.zeros(int(0.04 * SR)), thump(0.2, 130, 60)]) * 0.8
+def boing(**_): return thump(0.25, 150, 65) * 0.55
+def bubbles(d=2.0, **_): return air(d, 700)
 def sizzle(d=1.0, **_):
     n = bp(noise(d), 1800, 4500); crack = (rng.random(len(n)) < 0.002).astype(float); crack = lp(crack, 300) * 40
     e = np.minimum(1, np.linspace(0, 6, len(n))) * np.linspace(1, 0.2, len(n)); return n * (0.4 + crack) * e * 0.12
-def sparkle(d=1.2, **_):
-    notes = [784, 880, 1047, 1175, 1319, 1568]; x = np.zeros(int(d * SR) + SR // 2)
-    for k, f in enumerate(notes):
-        st = int(k * d / len(notes) * SR); n = int(0.4 * SR); t = tt(0.4)
-        x[st:st + n] += (np.sin(2 * np.pi * f * t) + 0.3 * np.sin(4 * np.pi * f * t)) * env(n, 0.004, 6) * 0.22
-    return lp(x, 4500)
+def sparkle(d=1.2, **_): return air(min(d, 0.8))
 def thud(**_):
     d = 0.35; t = tt(d); x = np.sin(2 * np.pi * (70 + 40 * np.exp(-t * 30)) * t) * env(len(t), 0.002, 7)
     return x * 0.9 + lp(noise(d), 220) * env(len(t), 0.001, 12) * 0.3
 def slam(**_):
     d = 0.5; t = tt(d); x = np.sin(2 * np.pi * (60 + 60 * np.exp(-t * 25)) * t) * env(len(t), 0.002, 6)
     return np.tanh(1.6 * (x + lp(noise(d), 1200) * env(len(t), 0.001, 10) * 0.6)) * 0.9
-def tock(**_): d = 0.09; t = tt(d); return (np.sin(2 * np.pi * 420 * t) + 0.3 * np.sin(2 * np.pi * 840 * t)) * env(len(t), 0.001, 9) * 0.35
+def tock(**_): return thump(0.1, 140, 80) * 0.35
 def zip_(**_):
     d = 0.32; n = bp(noise(d), 400, 3000); k = np.linspace(0, 1, len(n))
-    return (n / (np.abs(n).max() + 1e-9) * 0.35 + sweep(300, 1100, d) * 0.12) * np.sin(np.pi * k) ** 1.2
-def alarm(d=2.0, **_):
-    x = np.zeros(int(d * SR)); one = np.sin(2 * np.pi * 150 * tt(0.22)) * env(int(0.22 * SR), 0.02, 5)
-    for st in np.arange(0, d - 0.25, 0.5): i = int(st * SR); x[i:i + len(one)] += one
-    return lp(x, 900) * 0.55
+    return (n / (np.abs(n).max() + 1e-9) * 0.35) * np.sin(np.pi * k) ** 1.2
+def alarm(d=2.0, **_): return thump(0.35, 110, 50) * 0.55
 
 def inhale(d=1.0, **_):
     n = bp(noise(d), 300, 2600); k = np.linspace(0, 1, len(n)); e = np.sin(np.pi * np.minimum(1, k * 1.15)) ** 1.5 * (0.6 + 0.4 * k)
@@ -1295,7 +1284,7 @@ LEVEL = dict(inhale=-15, heartbeat=-8, whoosh=-17, slide=-19, pop=-14, plop=-15,
              thud=-11, slam=-9, tock=-18, zip=-14, alarm=-17)
 
 
-# ---------- the music bed: soft pad + plucked arpeggio, 100 BPM, I–vi–IV–V ----------
+# ---------- the music bed: soft low pad, 100 BPM, I–vi–IV–V ----------
 def music_bed():
     bpm = 100; beat = 60 / bpm; bar = beat * 4
     chords = [[261.6, 329.6, 392.0], [220.0, 261.6, 329.6], [174.6, 220.0, 261.6], [196.0, 246.9, 293.7]]
@@ -1307,26 +1296,16 @@ def music_bed():
         t = tt(bar); e = np.minimum(1, t / 0.4) * np.minimum(1, (bar - t) / 0.4)
         pad = sum(np.sin(2 * np.pi * f / 2 * t) + 0.25 * np.sin(2 * np.pi * f * t) for f in ch) * e * 0.10
         x[st:st + n] += pad[:max(0, min(n, N - st))]
-        for k in range(8):                                                       # eighth-note pluck arpeggio
-            f = ch[[0, 1, 2, 1, 2, 0, 1, 2][k]] * (2 if k % 4 == 2 else 1); ps = st + int(k * beat / 2 * SR); pn = int(0.5 * SR)
-            if ps + pn >= N: continue
-            pt = tt(0.5); pl = (np.sin(2 * np.pi * f * pt) + 0.35 * np.sin(4 * np.pi * f * pt)) * env(pn, 0.003, 7) * 0.12
-            x[ps:ps + pn] += pl
-    x = lp(x, 3200)
+    x = lp(x, 500, 4)
     fade = np.ones(N); fo = int(1.2 * SR); fade[-fo:] = np.linspace(1, 0, fo)
     return x / (np.abs(x).max() + 1e-9) * fade
 
 def music_tension():
-    """low drone + slow minor pulse, for mysterious / tense explainers (script.json "music": "tension")"""
+    """slow low drone, for mysterious / tense explainers (script.json "music": "tension")"""
     t = np.arange(N) / SR; x = np.zeros(N)
     for f, g in [(55, 0.5), (82.4, 0.3), (110, 0.2), (130.8, 0.12)]: x += np.sin(2 * np.pi * f * t + np.sin(t * 0.3) * 0.5) * g
     x *= 0.55 + 0.45 * np.sin(2 * np.pi * t / 8) ** 2
-    beat = 60 / 84; ping = lambda f: (np.sin(2 * np.pi * f * tt(1.2)) + 0.3 * np.sin(4 * np.pi * f * tt(1.2))) * env(int(1.2 * SR), 0.01, 5)
-    seq = [220.0, 261.6, 196.0, 174.6]
-    for k in range(int(DUR / (beat * 2))):
-        i = int(k * beat * 2 * SR); pg = ping(seq[(k // 2) % 4]) * 0.35
-        if i + len(pg) < N: x[i:i + len(pg)] += pg
-    x = lp(x, 2200); fade = np.ones(N); fo = int(1.5 * SR); fade[-fo:] = np.linspace(1, 0, fo); fi = int(0.8 * SR); fade[:fi] *= np.linspace(0, 1, fi)
+    x = lp(x, 500, 4); fade = np.ones(N); fo = int(1.5 * SR); fade[-fo:] = np.linspace(1, 0, fo); fi = int(0.8 * SR); fade[:fi] *= np.linspace(0, 1, fi)
     return x / (np.abs(x).max() + 1e-9) * fade
 
 
@@ -1347,34 +1326,22 @@ def waves(d=4.0, **_):
     x = lp(n, 1400) * (0.15 + sw) + lp(n, 200) * 0.3; return _fade(x / (np.abs(x).max() + 1e-9))
 def city(d=4.0, **_):
     n = noise(d); x = lp(n, 500) * 0.8 + bp(n, 600, 1800) * 0.15
-    for st in np.arange(0.4, d - 1.0, 1.9):          # distant soft voices/footsteps murmur as pitched blips
-        i = int(st * SR); b = sweep(300 + rng.uniform(0, 120), 260, 0.25) * env(int(0.25 * SR), 0.03, 4) * 0.25; x[i:i + len(b)] += b
     return _fade(x / (np.abs(x).max() + 1e-9))
-def birds(d=4.0, **_):
-    x = lp(noise(d), 300) * 0.25
-    for st in np.arange(0.3, d - 0.6, 0.55):
-        if rng.random() < 0.55:
-            i = int(st * SR); f = rng.uniform(1800, 2600); n = int(0.09 * SR); c = sweep(f, f * 1.25, 0.09) * np.sin(np.pi * np.linspace(0, 1, n)) * 0.35
-            for k in range(rng.integers(1, 3)): j = i + k * int(0.12 * SR); x[j:j + n] += c[:max(0, min(n, len(x) - j))]
-    return _fade(lp(x, 4500) / (np.abs(x).max() + 1e-9))
+def birds(d=4.0, **_): return _fade(air(d, 700) * 2)          # leaves in the wind, no chirps
 def burner(d=1.6, **_):
     n = noise(d); x = bp(n, 120, 1600); k = np.linspace(0, 1, len(x)); e = np.minimum(1, k * 10) * np.exp(-np.maximum(0, k - 0.6) * 6)
     return x * e / (np.abs(x).max() + 1e-9)
 def riser(d=0.5, **_):
-    n = noise(d); k = np.linspace(0, 1, len(n)); x = bp(n, 400, 3500) * k ** 2 + sweep(200, 900, d) * k ** 2 * 0.3; return x / (np.abs(x).max() + 1e-9)
+    n = noise(d); k = np.linspace(0, 1, len(n)); x = bp(n, 400, 3500) * k ** 2; return x / (np.abs(x).max() + 1e-9)
 def impact(**_):
     d = 1.0; t = tt(d); x = np.sin(2 * np.pi * (48 + 70 * np.exp(-t * 18)) * t) * env(len(t), 0.002, 5)
     tail = lp(noise(d), 900) * env(len(t), 0.002, 7) * 0.35; return np.tanh(1.4 * (x + tail))
-def chime(**_):
-    x = np.zeros(int(1.6 * SR))
-    for k, f in enumerate([1046.5, 1318.5, 1568.0]):
-        st = int(k * 0.09 * SR); n = len(x) - st; tq = tt(n / SR); x[st:] += (np.sin(2 * np.pi * f * tq) + 0.25 * np.sin(4 * np.pi * f * tq)) * env(n, 0.003, 4) * 0.3
-    return lp(x, 4800)
+def chime(**_): return air(0.8)
 FX.update(wind=wind, desert=desert, waves=waves, city=city, birds=birds, burner=burner, riser=riser, impact=impact, chime=chime)
 LEVEL.update(wind=-27, desert=-27, waves=-24, city=-30, birds=-30, burner=-20, riser=-21, impact=-12, chime=-17)
 
 def music_travel():
-    """uplifting travel bed: 108 BPM, I–V–vi–IV in D major, warm pad, plucked arpeggio, soft kick + bass"""
+    """uplifting travel bed: 108 BPM, I–V–vi–IV in D major, warm pad, soft kick + bass"""
     bpm = 108; beat = 60 / bpm; bar = beat * 4
     roots = [146.83, 220.0, 246.94, 196.0]; chords = [[293.7, 370.0, 440.0], [277.2, 329.6, 440.0], [246.9, 293.7, 370.0], [293.7, 392.0, 493.9]]
     x = np.zeros(N); nb = int(np.ceil(DUR / bar)) + 1
@@ -1385,16 +1352,12 @@ def music_travel():
         pad = sum(np.sin(2 * np.pi * f * t + np.sin(2 * np.pi * 0.3 * t) * 0.4) + 0.3 * np.sin(2 * np.pi * f * 1.005 * t) for f in ch) * e * 0.07
         bass = np.sin(2 * np.pi * roots[b % 4] / 2 * t) * e * 0.22
         seg_ = (pad + bass)[:max(0, min(n, N - st))]; x[st:st + len(seg_)] += seg_
-        for k in range(8):
-            f = ch[[0, 1, 2, 1, 2, 0, 2, 1][k]] * 2; ps = st + int(k * beat / 2 * SR); pn = int(0.45 * SR)
-            if ps + pn >= N: continue
-            pt = tt(0.45); x[ps:ps + pn] += (np.sin(2 * np.pi * f * pt) + 0.3 * np.sin(4 * np.pi * f * pt)) * env(pn, 0.003, 8) * 0.07
         if b >= 1:
             for k in range(4):
                 ks = st + int(k * beat * SR); kn = int(0.25 * SR)
                 if ks + kn >= N: continue
                 kt = tt(0.25); x[ks:ks + kn] += np.sin(2 * np.pi * (50 + 90 * np.exp(-kt * 30)) * kt) * env(kn, 0.002, 9) * 0.35
-    x = lp(x, 4000); fade = np.ones(N); fo = int(1.5 * SR); fade[-fo:] = np.linspace(1, 0, fo); fi = int(0.4 * SR); fade[:fi] *= np.linspace(0, 1, fi)
+    x = lp(x, 500, 4); fade = np.ones(N); fo = int(1.5 * SR); fade[-fo:] = np.linspace(1, 0, fo); fi = int(0.4 * SR); fade[:fi] *= np.linspace(0, 1, fi)
     return x / (np.abs(x).max() + 1e-9) * fade
 
 def load_audio(f):
@@ -1409,6 +1372,7 @@ voice = None
 if vf.exists():
     v = load_audio(vf)[:N]; voice = np.zeros((N, 2)); voice[:len(v)] = v
     rms = np.sqrt(np.mean(voice ** 2) + 1e-12); voice *= db(-19) / rms
+    sos = signal.butter(4, 8000, 'low', fs=SR, output='sos'); voice = signal.sosfiltfilt(sos, voice, axis=0)   # hiss / whistle of the synthetic voice
     mix += voice
 # music
 mus = script.get('music', 'bed')
