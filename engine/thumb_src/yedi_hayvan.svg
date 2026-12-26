@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 620">
+ <!-- fish -->
+ <g transform="translate(560 470) scale(0.9)"><path d="M-300 0 C-200 -170 220 -170 320 -10 C220 150 -200 150 -300 0 Z" fill="#2C5D8A"/><path d="M-300 0 L-430 -110 L-400 0 L-430 110 Z" fill="#2C5D8A"/><path d="M-200 40 C-60 120 160 110 290 10 C160 70 -60 70 -200 40 Z" fill="#4A82B4"/><circle cx="230" cy="-40" r="18" fill="#E8EDF2"/><circle cx="234" cy="-40" r="9" fill="#101318"/></g>
+ <!-- camel -->
+ <g transform="translate(170 400) scale(0.75)" fill="#D9A35B"><g stroke="#B9813F" stroke-width="24" stroke-linecap="round"><line x1="-90" y1="-150" x2="-90" y2="-10"/><line x1="-50" y1="-150" x2="-50" y2="-10"/><line x1="60" y1="-150" x2="60" y2="-10"/><line x1="100" y1="-150" x2="100" y2="-10"/></g><ellipse cx="0" cy="-175" rx="160" ry="62"/><path d="M-90 -200 C-60 -320 40 -320 60 -200 Z"/><path d="M130 -190 C190 -230 190 -330 180 -370 L220 -380 C235 -300 230 -220 150 -150 Z"/><ellipse cx="225" cy="-385" rx="50" ry="26"/></g>
+ <!-- crow -->
+ <g transform="translate(470 210)"><ellipse cx="0" cy="-60" rx="85" ry="52" fill="#1B1F2A"/><path d="M-70 -55 L-150 -30 L-75 -30 Z" fill="#1B1F2A"/><circle cx="70" cy="-95" r="38" fill="#1B1F2A"/><path d="M98 -105 L152 -89 L98 -81 Z" fill="#3A3F4C"/><circle cx="82" cy="-103" r="8" fill="#fff"/></g>
+ <!-- hoopoe -->
+ <g transform="translate(760 200)"><g fill="#E8955A"><ellipse cx="40" cy="-110" rx="9" ry="38" transform="rotate(-40 40 -60)"/><ellipse cx="40" cy="-110" rx="9" ry="38" transform="rotate(-15 40 -60)"/><ellipse cx="40" cy="-110" rx="9" ry="38" transform="rotate(10 40 -60)"/><ellipse cx="40" cy="-110" rx="9" ry="38" transform="rotate(35 40 -60)"/></g><ellipse cx="-10" cy="0" rx="70" ry="40" fill="#E8955A"/><circle cx="48" cy="-40" r="30" fill="#E8955A"/><ellipse cx="-30" cy="-6" rx="62" ry="26" fill="#1A1A1A"/><g fill="#fff"><rect x="-70" y="-30" width="9" height="48"/><rect x="-46" y="-30" width="9" height="48"/><rect x="-22" y="-30" width="9" height="48"/></g><path d="M72 -40 Q110 -34 128 -22" stroke="#2A2A2A" stroke-width="6" fill="none"/></g>
+ <!-- ant -->
+ <g transform="translate(300 560) scale(2.2)" fill="#5A3418"><ellipse cx="-26" cy="0" rx="18" ry="12"/><ellipse cx="4" cy="0" rx="12" ry="8"/><circle cx="26" cy="0" r="10"/></g>
+</svg>
