@@ -852,7 +852,8 @@
       "title": "Soaring",
       "category": "zoology",
       "url": "https://www.miracles-of-quran.com/soaring.html",
-      "latest": true
+      "latest": true,
+      "used_by": "ayet-suzulen-kus"
     },
     {
       "id": "flight",
