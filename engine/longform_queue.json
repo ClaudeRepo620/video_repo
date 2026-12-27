@@ -1,0 +1,9 @@
+{
+ "how_to_use": "Weekly fragman (trailer) Short source queue. Pick the newest entry with trailer_by null whose file exists in the repo; after the fragman is made set trailer_by to its slug and commit. When a new long video is published and its 16:9 MP4 is in videos/, add an entry here. crop = w:h:x:y of the 1920x1080 frame to show (default drops burnt-in subtitles at the bottom; check one frame).",
+ "videos": [
+  {"slug": "uzun-7-hayvan", "file": "videos/uzun-7-hayvan.mp4", "youtube_id": "t7Zkr8766bY", "title": "Peygamber Kıssalarındaki 7 Hayvan | Kur'an Ne Diyor, Rivayet Ne Diyor?", "series": "Peygamber Kıssaları", "playlist": null, "published": "2026-12-26", "crop": "1440:880:240:0", "trailer_by": null},
+  {"slug": "mesnevi-part3-fakir-ve-inek", "file": "videos/mesnevi-part3-fakir-ve-inek.mp4", "youtube_id": "A0rYbIvTbu8", "title": "Mesnevi'den Hikayeler Part 3: Fakir ve İnek | Suçlu Kim?", "series": "Mesnevi'den Hikayeler", "playlist": "PLV85VVj8d7n0", "published": "2026-12-22", "crop": "1440:880:240:0", "trailer_by": "fragman-mesnevi-3"},
+  {"slug": "mesnevi-part2-karanlikta-fil", "file": "videos/mesnevi-part2-karanlikta-fil.mp4", "youtube_id": "bHLi61PqjLU", "title": "Mesnevi'den Hikayeler Part 2: Karanlıkta Fil | Gözünüz Size Yalan mı Söylüyor?", "series": "Mesnevi'den Hikayeler", "playlist": "PLV85VVj8d7n0", "published": "2026-12-16", "crop": "1440:880:240:0", "trailer_by": null},
+  {"slug": "mesnevi-part1-misafir-olduren-mescit", "file": null, "youtube_id": "Ebk87W2Pdrk", "title": "Mesnevi'den Hikayeler Part 1: Korku İnsanı Öldürebilir mi? Misafir Öldüren Mescit", "series": "Mesnevi'den Hikayeler", "playlist": "PLV85VVj8d7n0", "published": "2026-12-11", "crop": "1440:880:240:0", "trailer_by": null, "note": "MP4 not in the repo: skip until the owner adds videos/mesnevi-part1-misafir-olduren-mescit.mp4"}
+ ]
+}
