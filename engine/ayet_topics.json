@@ -115,7 +115,8 @@
       "id": "sirius",
       "title": "Sirius",
       "category": "astronomy",
-      "url": "https://www.miracles-of-quran.com/sirius.html"
+      "url": "https://www.miracles-of-quran.com/sirius.html",
+      "used_by": "ayet-sira-yildizi"
     },
     {
       "id": "stars_wobble",
