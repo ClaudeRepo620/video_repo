@@ -1,0 +1,665 @@
+/// Hermetic MetalRT regression tests for multi-plume firelight importance
+/// sampling, 4-candidate CoalLight RIS, majorant-DDA/staticVol/exclude-box
+/// thermal shadows, and the parallel chunked `prefix_fire` scan.
+namespace bloodshot
+
+priv fn pyronee_abs(x: f64) -> f64 { if x < 0.0f64 { -x } else { x } }
+
+priv fn pyronee_box_luma(img: [f32], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> f64 {
+    let acc = 0.0f64
+    let n = ((x1 - x0) * (y1 - y0)).to_f64()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = 4 * (y * w + x)
+            acc += 0.2126f64 * img[i].to_f64() + 0.7152f64 * img[i + 1].to_f64() + 0.0722f64 * img[i + 2].to_f64()
+        }
+    }
+    acc / n
+}
+
+priv fn pyronee_assert_finite_nonneg(img: [f32]) {
+    for x in img { assert std.f32.is_finite(x) && x >= 0.0f32 }
+}
+
+priv fn pyronee_assert_bits_eq(a: [f32], b: [f32]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+}
+
+priv fn pyronee_plume_spec(idx: u64, shutter_s: f32) -> Plume3D {
+    if idx == 0u64 {
+        return Plume3D {
+            resolution: 48u32, seed: 801u64, shutter_s, radiance: v3(80.0, 80.0, 80.0)
+            ..Plume3D.fire(v3(-2.2, 0.20, 0.0), 0.36, 1.4, 0.60)
+        }
+    }
+    if idx == 1u64 {
+        return Plume3D {
+            resolution: 48u32, seed: 802u64, shutter_s, radiance: v3(8.0, 8.0, 8.0)
+            ..Plume3D.fire(v3(0.4, 0.20, -0.7), 0.32, 1.2, 0.60)
+        }
+    }
+    if idx == 2u64 {
+        return Plume3D {
+            resolution: 48u32, seed: 803u64, shutter_s, radiance: v3(8.0, 8.0, 8.0)
+            ..Plume3D.fire(v3(1.6, 0.20, 0.5), 0.32, 1.2, 0.60)
+        }
+    }
+    Plume3D {
+        resolution: 48u32, seed: 804u64, shutter_s, radiance: v3(8.0, 8.0, 8.0)
+        ..Plume3D.fire(v3(2.6, 0.20, -0.5), 0.32, 1.2, 0.60)
+    }
+}
+
+priv fn pyronee_render_mask(mask: u32, spp: u32, key: u64, shutter_s: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let floor = g.add(Mesh3D.slab(v3(12.0, 0.1, 10.0), 0.0))
+    let s = Scene3D {}
+    // Aim strictly at the matte floor in front of plume 0 (no direct flame pixels).
+    let cam = Camera3D { eye: v3(-2.2, 1.25, 2.35), target: v3(-2.2, 0.0, 1.05), fov_y_deg: 28.0, focus_distance: 1.8 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.2, 0.0), half_size: v3(3.6, 1.2, 1.8), feather: 0.05 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    s.instance(floor, Transform3D.at(v3(0.0, -0.05, 0.5)), Material3D {
+        albedo: v3(0.65, 0.65, 0.65), roughness: 0.92
+    })
+    for i in 0..4u64 {
+        if (mask & (1u32 << i.to_u32())) != 0u32 {
+            s.plume(panel, pyronee_plume_spec(i, shutter_s))
+        }
+    }
+    trace_size(g, s, 32u32, 24u32)?
+}
+
+priv fn pyronee_render_smoke_shadow(shutter_s: f32, with_excl: bool) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let floor = g.add(Mesh3D.slab(v3(8.0, 0.1, 8.0), 0.0))
+    let s = Scene3D {}
+    // Camera looks straight at the floor under the smoke column from outside the plume.
+    let cam = Camera3D { eye: v3(0.0, 0.55, 2.2), target: v3(0.0, 0.0, 0.0), fov_y_deg: 24.0, focus_distance: 2.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(51u64), spp: 8u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.4, 0.0), half_size: v3(2.4, 1.2, 1.2), feather: 0.05 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    s.instance(floor, Transform3D.at(v3(0.0, -0.05, 0.0)), Material3D {
+        albedo: v3(0.7, 0.7, 0.7), roughness: 0.95
+    })
+    s.directional(panel, v3(0.0, -1.0, 0.0), 0.5, v3(10.0, 10.0, 10.0))
+    if with_excl {
+        s.exclude_box(panel, VolumeExcludeBox {
+            pose: Transform3D.at(v3(0.0, 1.4, 0.0)), half_size: v3(1.4, 1.4, 1.4), solid: false
+        })
+    }
+    let solver = PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true }
+    // Two plumes so thermal_shadow_all takes the multi-plume thermal_shadow_box path.
+    s.plume(panel, Plume3D {
+        base: v3(0.0, 0.45, 0.0), radius: 0.45, height: 1.6, age_s: 0.65, shutter_s
+        radiance: v3(0.0, 0.0, 0.0), soot: 12.0, resolution: 40u32, seed: 901u64
+        albedo: v3(0.1, 0.1, 0.1), solver, render: .MipSH
+    })
+    s.plume(panel, Plume3D {
+        base: v3(1.6, 0.45, 0.0), radius: 0.30, height: 1.2, age_s: 0.50, shutter_s
+        radiance: v3(0.0, 0.0, 0.0), soot: 4.0, resolution: 32u32, seed: 902u64
+        albedo: v3(0.1, 0.1, 0.1), solver, render: .MipSH
+    })
+    trace_size(g, s, 24u32, 16u32)?
+}
+
+priv fn pyronee_render_large_grid(res: u32, key: u64) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let floor = g.add(Mesh3D.slab(v3(8.0, 0.1, 8.0), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.1, 2.4), target: v3(0.0, 0.0, 0.9), fov_y_deg: 30.0, focus_distance: 1.8 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp: 8u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 1.2, 0.0), half_size: v3(1.2, 1.2, 1.2), feather: 0.05 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    s.instance(floor, Transform3D.at(v3(0.0, -0.05, 0.0)), Material3D {
+        albedo: v3(0.65, 0.65, 0.65), roughness: 0.9
+    })
+    // Cubic domain at resolution 64 yields (64/4)^3 = 4096 CoalLights (> 1024).
+    s.plume(panel, Plume3D {
+        resolution: res, seed: 955u64, radiance: v3(60.0, 60.0, 60.0)
+        ..Plume3D.fire(v3(0.0, 0.25, 0.0), 0.38, 1.4, 0.35)
+    })
+    trace_size(g, s, 24u32, 16u32)?
+}
+
+test "bloodshot.pyro_nee: asymmetric 4-plume firelight is unbiased and deterministic" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let all_a = pyronee_render_mask(15u32, 64u32, 101u64, 0.0)?
+        let all_b = pyronee_render_mask(15u32, 64u32, 101u64, 0.0)?
+        pyronee_assert_finite_nonneg(all_a.view_of())
+        pyronee_assert_bits_eq(all_a.view_of(), all_b.view_of())
+
+        // Sum of the 4 disjoint single-plume renders equals the 4-plume mean within MC noise.
+        let sum_single = 0.0f64
+        for i in 0..4u64 {
+            let one = pyronee_render_mask(1u32 << i.to_u32(), 32u32, 200u64 + i, 0.0)?
+            pyronee_assert_finite_nonneg(one.view_of())
+            sum_single += pyronee_box_luma(one.view_of(), 32, 0, 32, 6, 24)
+        }
+        let mean_all = pyronee_box_luma(all_a.view_of(), 32, 0, 32, 6, 24)
+        assert mean_all > 0.05
+        let rel = pyronee_abs(mean_all - sum_single) / sum_single
+        assert rel < 0.06
+    }
+}
+
+test "bloodshot.pyro_nee: shutter=0 staticVol shadow parity and exclude-box shadow mask" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let s0 = pyronee_render_smoke_shadow(0.0, false)?
+        let s_eps = pyronee_render_smoke_shadow(0.00001, false)?
+        let s_excl = pyronee_render_smoke_shadow(0.0, true)?
+        pyronee_assert_finite_nonneg(s0.view_of())
+        pyronee_assert_finite_nonneg(s_eps.view_of())
+        pyronee_assert_finite_nonneg(s_excl.view_of())
+
+        let l0 = pyronee_box_luma(s0.view_of(), 24, 4, 20, 4, 14)
+        let l_eps = pyronee_box_luma(s_eps.view_of(), 24, 4, 20, 4, 14)
+        let l_excl = pyronee_box_luma(s_excl.view_of(), 24, 4, 20, 4, 14)
+        // Single-tap staticVol (shutter == 0) matches two-tap thermal_at at near-zero shutter.
+        assert pyronee_abs(l0 - l_eps) / std.num.max(l_excl, 1.0e-4f64) < 0.01
+        // Optical VolumeExcludeBox removes the phantom smoke shadow cast onto the floor.
+        assert l_excl > l0 * 1.15
+    }
+}
+
+test "bloodshot.pyro_nee: parallel prefix_fire stays finite and deterministic above 1024 lights" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let a = pyronee_render_large_grid(64u32, 303u64)?
+        let b = pyronee_render_large_grid(64u32, 303u64)?
+        pyronee_assert_finite_nonneg(a.view_of())
+        pyronee_assert_bits_eq(a.view_of(), b.view_of())
+        assert pyronee_box_luma(a.view_of(), 24, 0, 24, 4, 16) > 0.02
+    }
+}
+
+priv fn pyronee_mean_rgb(img: [f32]) -> (f64, f64, f64) {
+    let r = 0.0f64
+    let g = 0.0f64
+    let b = 0.0f64
+    let n = (img.len() / 4).to_f64()
+    for i in 0..(img.len() / 4) {
+        let k = 4 * i
+        r += img[k].to_f64()
+        g += img[k + 1].to_f64()
+        b += img[k + 2].to_f64()
+    }
+    (r / n, g / n, b / n)
+}
+
+priv fn pyronee_render_lamp_case(
+    case_id: u32, render: PlumeRender3D, coupled: bool, spp: u32, key: u64
+) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.9, 3.2), target: v3(0.0, 0.9, 0.0), fov_y_deg: 36.0, focus_distance: 3.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 0.9, 0.0), half_size: v3(0.8, 0.9, 0.8), feather: 0.0 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    let pos = v3(3.0, 0.9, 0.0)
+    let aim = v3(0.0, 0.9, 0.0)
+    let white = v3(1.0, 1.0, 1.0)
+    if case_id == 1u32 {
+        // Sun: 1 W/m^2 from +X.
+        s.directional(panel, v3(-1.0, 0.0, 0.0), 0.5, white)
+    } else if case_id == 2u32 {
+        // Isotropic point light: 9 / 3^2 = 1 W/m^2.
+        s.point_light(panel, PointLight3D { position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+    } else if case_id == 3u32 {
+        // Cone point light aimed at steam.
+        s.point_light(panel, PointLight3D {
+            position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01
+            direction: v3(-1.0, 0.0, 0.0), inner_cos: 0.90, outer_cos: 0.85
+        })
+    } else if case_id == 4u32 {
+        // Cone point light turned 45 deg away (cos 45 = 0.707 < 0.85).
+        s.point_light(panel, PointLight3D {
+            position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01
+            direction: v3(-0.70710678, 0.0, 0.70710678), inner_cos: 0.90, outer_cos: 0.85
+        })
+    } else if case_id == 5u32 {
+        // Cone point light turned 180 deg away.
+        s.point_light(panel, PointLight3D {
+            position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01
+            direction: v3(1.0, 0.0, 0.0), inner_cos: 0.90, outer_cos: 0.85
+        })
+    } else if case_id == 6u32 {
+        // Spot light aimed at steam: 1 W/m^2 at aim.
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+        }.irradiance_at_aim(white))
+    } else if case_id == 7u32 {
+        // Spot light aimed 180 deg away.
+        s.spot(panel, Spot3D {
+            center: pos, aim: v3(6.0, 0.9, 0.0), width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+        }.irradiance_at_aim(white))
+    } else if case_id == 8u32 {
+        // One-sided area panel facing steam: (0,0,0.5) x (0,0.5,0) = (-0.25,0,0), 36 * 0.25 / 9 = 1 W/m^2.
+        // Scene3D leaves lamp.x (scatter) at 0 on DRAW_KIND_STUDIO_LIGHT; enable it like pyro_mipsh_tests.
+        s.studio_light_onesided(panel, pos, v3(0.0, 0.0, 0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+        s.params[s.params.len() - INST_WORDS + INST_CTL + 4] = 1.0
+    } else if case_id == 9u32 {
+        // One-sided area panel facing away from steam: (+0.25,0,0).
+        s.studio_light_onesided(panel, pos, v3(0.0, 0.0, -0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+        s.params[s.params.len() - INST_WORDS + INST_CTL + 4] = 1.0
+    } else if case_id == 10u32 {
+        // Two-sided softbox facing steam: 1 W/m^2.
+        s.softbox(panel, pos, v3(0.0, 0.0, 0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+    } else if case_id == 11u32 {
+        // Four symmetric point lights 3 m away: 4 W/m^2 total.
+        s.point_light(panel, PointLight3D { position: v3(3.0, 0.9, 0.0), intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+        s.point_light(panel, PointLight3D { position: v3(-3.0, 0.9, 0.0), intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+        s.point_light(panel, PointLight3D { position: v3(0.0, 0.9, 3.0), intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+        s.point_light(panel, PointLight3D { position: v3(0.0, 0.9, -3.0), intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+    } else if case_id == 12u32 {
+        // Orange spot aimed at steam + blue cone aimed 180 deg away -> orange, never blue.
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+        }.irradiance_at_aim(v3(1.0, 0.35, 0.0)))
+        s.point_light(panel, PointLight3D {
+            position: v3(-3.0, 0.9, 0.0), intensity: v3(0.0, 0.0, 9.0), softening2: 0.01
+            direction: v3(-1.0, 0.0, 0.0), inner_cos: 0.90, outer_cos: 0.85
+        })
+    } else if case_id == 13u32 {
+        // Ten point lights (> 8) in a 3 m ring (0.2 W/m^2 each -> 2 W/m^2 total) for CDF sampling.
+        for k in 0..10u32 {
+            let ang = k.to_f32() * (2.0 * std.f32.PI / 10.0)
+            let lp = v3(3.0 * std.f32.cos(ang), 0.9, 3.0 * std.f32.sin(ang))
+            s.point_light(panel, PointLight3D { position: lp, intensity: v3(1.8, 1.8, 1.8), softening2: 0.01 })
+        }
+    }
+    s.plume(panel, Plume3D {
+        base: v3(0.0, 0.20, 0.0), radius: 0.24, height: 1.2, age_s: 0.50
+        velocity: v3(0.0, 1.6, 0.0), radiance: v3(0.0, 0.0, 0.0)
+        soot: 3.0, albedo: v3(0.60, 0.60, 0.60), anisotropy: 0.0, turbulence: 0.20
+        resolution: 24u32, seed: 850u64, render
+        solver: PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true, coupled }
+    })
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+priv fn pyronee_lamp_luma(case_id: u32, render: PlumeRender3D, coupled: bool, spp: u32, key: u64) -> f64 needs { Host } fails { Error } {
+    let img = pyronee_render_lamp_case(case_id, render, coupled, spp, key)?
+    pyronee_assert_finite_nonneg(img.view_of())
+    pyronee_box_luma(img.view_of(), 24, 0, 24, 0, 24)
+}
+
+test "bloodshot.pyro_nee: uncoupled NullScatter and Hybrid match coupled scene lamps" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let names = [
+            "none", "sun", "point", "cone_aim", "cone_45", "cone_180",
+            "spot_aim", "spot_away", "area_aim", "area_away", "softbox", "four_pt"
+        ]
+        let ctrls = Vec.filled<f64>(12, 0.0f64)
+        let nss = Vec.filled<f64>(12, 0.0f64)
+        let hys = Vec.filled<f64>(12, 0.0f64)
+        for i in 0..12u64 {
+            let cid = i.to_u32()
+            let key = 8500u64 + i
+            let c = pyronee_lamp_luma(cid, .NullScatter, true, 32u32, key)?
+            let ns = pyronee_lamp_luma(cid, .NullScatter, false, 32u32, key)?
+            let hy = pyronee_lamp_luma(cid, .Hybrid, false, 32u32, key)?
+            std.sys.Stdio.eprintln("pyro_nee.lamp ${names[i]}: ctrl=$c ns=$ns hy=$hy")
+            ctrls[i] = c
+            nss[i] = ns
+            hys[i] = hy
+        }
+        // Ten-light ring (> 8) exercises the stratified CDF branch of uncoupled NullScatter.
+        let c10 = pyronee_lamp_luma(13u32, .NullScatter, true, 32u32, 8513u64)?
+        let ns10 = pyronee_lamp_luma(13u32, .NullScatter, false, 48u32, 8513u64)?
+        std.sys.Stdio.eprintln("pyro_nee.lamp ten_pt: ctrl=$c10 ns=$ns10")
+
+        // Orange spot aimed + blue cone aimed away.
+        let mix_ns_img = pyronee_render_lamp_case(12u32, .NullScatter, false, 24u32, 8512u64)?
+        let mix_hy_img = pyronee_render_lamp_case(12u32, .Hybrid, false, 24u32, 8512u64)?
+        pyronee_assert_finite_nonneg(mix_ns_img.view_of())
+        pyronee_assert_finite_nonneg(mix_hy_img.view_of())
+        let (nr, ng, nb) = pyronee_mean_rgb(mix_ns_img.view_of())
+        let (hr, hg, hb) = pyronee_mean_rgb(mix_hy_img.view_of())
+        std.sys.Stdio.eprintln("pyro_nee.lamp orange_vs_blue: ns=($nr,$ng,$nb) hy=($hr,$hg,$hb)")
+
+        // Dark cases: 0 lights, cone 45/180 away, spot away, one-sided area away.
+        for idx in [0u64, 4u64, 5u64, 7u64, 9u64] {
+            assert ctrls[idx] == 0.0f64
+            assert nss[idx] == 0.0f64
+            assert hys[idx] == 0.0f64
+        }
+        // Lit cases: sun, point, cone aimed, spot aimed, one-sided area aimed, softbox, 4 points.
+        // Hybrid uses a baked SH residual for bounces 2+, so allow a slightly wider band vs R3.
+        for idx in [1u64, 2u64, 3u64, 6u64, 8u64, 10u64, 11u64] {
+            let c = ctrls[idx]
+            assert c > 1.0e-4f64
+            assert pyronee_abs(nss[idx] - c) / c < 0.15f64
+            assert pyronee_abs(hys[idx] - c) / c < 0.25f64
+        }
+        // Four points add linearly (~4x single point).
+        assert nss[11] > nss[2] * 3.4f64 && nss[11] < nss[2] * 4.6f64
+        assert hys[11] > hys[2] * 3.4f64 && hys[11] < hys[2] * 4.6f64
+        // Ten points (> 8) match coupled control.
+        assert c10 > 1.0e-4f64
+        assert pyronee_abs(ns10 - c10) / c10 < 0.15f64
+        // Orange spot wins; turned-away blue cone contributes zero.
+        assert nr > 1.0e-4f64 && ng > nr * 0.25f64 && ng < nr * 0.45f64 && nb == 0.0f64
+        assert hr > 1.0e-4f64 && hg > hr * 0.25f64 && hg < hr * 0.45f64 && hb == 0.0f64
+    }
+}
+
+// lamp_id: 0 = sun, 1 = point, 2 = spot, 3 = softbox.
+// wall_id: 0 = none, 1 = opaque 4x4 wall at x=+1.5 (blocking), 2 = moved to x=-1.5 (clear),
+//          3 = transparent_shadows glass at x=+1.5, 4 = shadow_group 7 wall at x=+1.5,
+//          5 = cast_shadow:false AreaLight panel at x=+1.5, 6 = moving opaque wall at x=+1.5.
+priv fn pyronee_wall_luma(
+    lamp_id: u32, wall_id: u32, render: PlumeRender3D, coupled: bool, ignore: u8, spp: u32, key: u64
+) -> f64 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let wall = g.add(Mesh3D.slab(v3(0.1, 4.0, 4.0), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.9, 3.2), target: v3(0.0, 0.9, 0.0), fov_y_deg: 36.0, focus_distance: 3.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 0.9, 0.0), half_size: v3(0.8, 0.9, 0.8), feather: 0.0 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    let pos = v3(3.0, 0.9, 0.0)
+    let aim = v3(0.0, 0.9, 0.0)
+    let white = v3(1.0, 1.0, 1.0)
+    if lamp_id == 0u32 {
+        s.directional(panel, v3(-1.0, 0.0, 0.0), 0.5, white)
+    } else if lamp_id == 1u32 {
+        s.point_light(panel, PointLight3D { position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01, ignore })
+    } else if lamp_id == 2u32 {
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+        }.irradiance_at_aim(white))
+    } else {
+        s.softbox(panel, pos, v3(0.0, 0.0, 0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+    }
+    let black = Material3D { albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, base_ior: 1.0, specular_weight: 0.0 }
+    if wall_id == 1u32 {
+        s.instance(wall, Transform3D.at(v3(1.5, 0.9, 0.0)), black)
+    } else if wall_id == 2u32 {
+        s.instance(wall, Transform3D.at(v3(-1.5, 0.9, 0.0)), black)
+    } else if wall_id == 3u32 {
+        s.instance(wall, Transform3D.at(v3(1.5, 0.9, 0.0)), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0, transparent_shadows: true
+        })
+    } else if wall_id == 4u32 {
+        s.instance(wall, Transform3D.at(v3(1.5, 0.9, 0.0)), Material3D {
+            albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, base_ior: 1.0, specular_weight: 0.0, shadow_group: 7u8
+        })
+    } else if wall_id == 5u32 {
+        // Zero-flux studio panel with cast_shadow: false must not block the exterior lamp.
+        s.push_area_light(panel, AreaLight {
+            position: v3(1.5, 0.9, 0.0), target: aim, width: 4.0, height: 4.0
+            flux: v3(0.0, 0.0, 0.0), cast_shadow: false
+        })
+    } else if wall_id == 6u32 {
+        s.moving_instance(wall, Transform3D.at(v3(1.5, 0.8, 0.0)), Transform3D.at(v3(1.5, 1.0, 0.0)), black)
+    }
+    s.plume(panel, Plume3D {
+        base: v3(0.0, 0.20, 0.0), radius: 0.24, height: 1.2, age_s: 0.50
+        velocity: v3(0.0, 1.6, 0.0), radiance: v3(0.0, 0.0, 0.0)
+        soot: 3.0, albedo: v3(0.60, 0.60, 0.60), ground_albedo: v3(0.0, 0.0, 0.0)
+        anisotropy: 0.0, turbulence: 0.20, resolution: 24u32, seed: 857u64, render
+        solver: PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true, coupled }
+    })
+    let img = trace_size(g, s, 20u32, 20u32)?
+    pyronee_assert_finite_nonneg(img.view_of())
+    pyronee_box_luma(img.view_of(), 20, 0, 20, 0, 20)
+}
+
+test "bloodshot.pyro_nee: opaque wall blocks lamp and sun across all uncoupled Plume3D modes" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let modes: [PlumeRender3D] = [.NullScatter, .Hybrid, .MipSH, .MipCone, .NeumannP1]
+        let mnames = ["NullScatter", "Hybrid", "MipSH", "MipCone", "NeumannP1"]
+        let lnames = ["sun", "point", "spot", "softbox"]
+        // Coupled NullScatter reference control (sun + point).
+        let ctrl_open = pyronee_wall_luma(0u32, 0u32, .NullScatter, true, 0u8, 16u32, 8570u64)?
+        let ctrl_wall = pyronee_wall_luma(0u32, 1u32, .NullScatter, true, 0u8, 16u32, 8570u64)?
+        std.sys.Stdio.eprintln("pyro_nee.wall coupled/sun: open=$ctrl_open wall=$ctrl_wall")
+        let opens = Vec.filled<f64>(20, 0.0f64)
+        let walls = Vec.filled<f64>(20, 0.0f64)
+        for mi in 0..5u64 {
+            let m = modes[mi]
+            let spp = if mi < 2u64 { 16u32 } else { 4u32 }
+            for li in 0..4u64 {
+                let k = mi * 4u64 + li
+                let key = 8580u64 + k
+                let o = pyronee_wall_luma(li.to_u32(), 0u32, m, false, 0u8, spp, key)?
+                let w = pyronee_wall_luma(li.to_u32(), 1u32, m, false, 0u8, spp, key)?
+                std.sys.Stdio.eprintln("pyro_nee.wall ${mnames[mi]}/${lnames[li]}: open=$o wall=$w")
+                opens[k] = o
+                walls[k] = w
+            }
+        }
+        assert ctrl_open > 1.0e-4f64 && ctrl_wall == 0.0f64
+        for k in 0..20u64 {
+            assert opens[k] > 1.0e-4f64
+            assert walls[k] == 0.0f64
+        }
+    }
+}
+
+test "bloodshot.pyro_nee: plume wall shadow cache invalidation, motion, glass, shadow_group, cast_shadow" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let modes: [PlumeRender3D] = [.NullScatter, .Hybrid, .MipSH, .MipCone, .NeumannP1]
+        let mnames = ["NullScatter", "Hybrid", "MipSH", "MipCone", "NeumannP1"]
+        for mi in 0..5u64 {
+            let m = modes[mi]
+            let spp = if mi < 2u64 { 16u32 } else { 4u32 }
+            let key = 8610u64 + mi
+            let blocked1 = pyronee_wall_luma(0u32, 1u32, m, false, 0u8, spp, key)?
+            let moved = pyronee_wall_luma(0u32, 2u32, m, false, 0u8, spp, key)?
+            let removed = pyronee_wall_luma(0u32, 0u32, m, false, 0u8, spp, key)?
+            let blocked2 = pyronee_wall_luma(0u32, 1u32, m, false, 0u8, spp, key)?
+            let moving_w = pyronee_wall_luma(0u32, 6u32, m, false, 0u8, spp, key)?
+            let glass = pyronee_wall_luma(0u32, 3u32, m, false, 0u8, spp, key)?
+            let no_cast = pyronee_wall_luma(0u32, 5u32, m, false, 0u8, spp, key)?
+            let pt_open = pyronee_wall_luma(1u32, 0u32, m, false, 0u8, spp, key)?
+            let sg_block = pyronee_wall_luma(1u32, 4u32, m, false, 0u8, spp, key)?
+            let sg_skip = pyronee_wall_luma(1u32, 4u32, m, false, 7u8, spp, key)?
+            std.sys.Stdio.eprintln(
+                "pyro_nee.wall_ctl ${mnames[mi]}: b1=$blocked1 mv=$moved rm=$removed b2=$blocked2 mov=$moving_w gl=$glass nc=$no_cast pto=$pt_open sgb=$sg_block sgs=$sg_skip"
+            )
+            assert blocked1 == 0.0f64 && blocked2 == 0.0f64 && moving_w == 0.0f64
+            assert removed > 1.0e-4f64 && pt_open > 1.0e-4f64
+            assert pyronee_abs(moved - removed) / removed < 0.01f64
+            assert glass > removed * 0.75f64
+            assert pyronee_abs(no_cast - removed) / removed < 0.01f64
+            assert sg_block == 0.0f64
+            assert pyronee_abs(sg_skip - pt_open) / pt_open < 0.01f64
+        }
+    }
+}
+
+// case_id: 0 = spot open, 1 = spot black gobo, 2 = spot half-black gobo,
+//          3 = spot narrow barn doors, 4 = softbox face-on, 5 = softbox edge-on,
+//          6 = haze_light face-on, 7 = point open, 8 = point black IES.
+priv fn pyronee_shaper_luma(case_id: u32, render: PlumeRender3D, coupled: bool, spp: u32, key: u64) -> f64
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let black_raw = g.image(2u32, 2u32, Vec.filled<u8>(16, 0u8))?
+    let black_map = Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..black_raw }
+    let half_px = Vec.filled<u8>(4 * 4 * 4, 0u8)
+    for y in 0..4u64 {
+        for x in 0..2u64 {
+            let o = (y * 4u64 + x) * 4u64
+            half_px[o] = 255u8
+            half_px[o + 3u64] = 255u8
+        }
+    }
+    let half_raw = g.image(4u32, 4u32, half_px)?
+    let half_gobo = Map3D { wrap_u: .Clamp, wrap_v: .Clamp, ..half_raw }
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.9, 3.2), target: v3(0.0, 0.9, 0.0), fov_y_deg: 36.0, focus_distance: 3.2 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(key), spp, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+        environment: v3(0.0, 0.0, 0.0)
+        air: Air3D {
+            bounds: .Some(AirBox3D { center: v3(0.0, 0.9, 0.0), half_size: v3(0.8, 0.9, 0.8), feather: 0.0 })
+            sigma_s: 0.0, steps: 4u32
+        }
+    })
+    let pos = v3(3.0, 0.9, 0.0)
+    let aim = v3(0.0, 0.9, 0.0)
+    let white = v3(1.0, 1.0, 1.0)
+    if case_id == 0u32 {
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+        }.irradiance_at_aim(white))
+    } else if case_id == 1u32 {
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0, gobo: black_map
+        }.irradiance_at_aim(white))
+    } else if case_id == 2u32 {
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0, gobo: half_gobo
+        }.irradiance_at_aim(white))
+    } else if case_id == 3u32 {
+        s.spot(panel, Spot3D {
+            center: pos, aim, width: 0.2, height: 0.2, inner_deg: 25.0, outer_deg: 32.0
+            door_x: 0.02, door_y: 0.02
+        }.irradiance_at_aim(white))
+    } else if case_id == 4u32 {
+        s.softbox(panel, pos, v3(0.0, 0.0, 0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+    } else if case_id == 5u32 {
+        s.softbox(panel, pos, v3(0.5, 0.0, 0.0), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+    } else if case_id == 6u32 {
+        s.haze_light(panel, pos, v3(0.0, 0.0, 0.5), v3(0.0, 0.5, 0.0), v3(36.0, 36.0, 36.0))
+    } else if case_id == 7u32 {
+        s.point_light(panel, PointLight3D { position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01 })
+    } else {
+        s.point_light(panel, PointLight3D {
+            position: pos, intensity: v3(9.0, 9.0, 9.0), softening2: 0.01, ies_map: black_map
+        })
+    }
+    if render is .SingleScatter {
+        s.plume(panel, Plume3D {
+            base: v3(0.0, 0.20, 0.0), radius: 0.28, height: 1.3, age_s: 0.60
+            radiance: v3(0.0, 0.0, 0.0), soot: 4.0, resolution: 24u32, seed: 904u64
+            render: .SingleScatter
+        })
+    } else {
+        s.plume(panel, Plume3D {
+            base: v3(0.0, 0.20, 0.0), radius: 0.24, height: 1.2, age_s: 0.50
+            velocity: v3(0.0, 1.6, 0.0), radiance: v3(0.0, 0.0, 0.0)
+            soot: 3.0, albedo: v3(0.60, 0.60, 0.60), ground_albedo: v3(0.0, 0.0, 0.0)
+            anisotropy: 0.0, turbulence: 0.20, resolution: 24u32, seed: 904u64, render
+            solver: PlumeSolver3D { open_bounds: true, multigrid: true, steam_only: true, coupled }
+        })
+    }
+    let img = trace_size(g, s, 20u32, 20u32)?
+    pyronee_assert_finite_nonneg(img.view_of())
+    pyronee_box_luma(img.view_of(), 20, 0, 20, 0, 20)
+}
+
+test "bloodshot.pyro_nee: Plume3D honors gobo, barn doors, softbox cosine, haze_light edge, and IES" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let modes: [PlumeRender3D] = [.NullScatter, .Hybrid, .SingleScatter, .MipSH, .MipCone, .NeumannP1]
+        let mnames = ["NullScatter", "Hybrid", "SingleScatter", "MipSH", "MipCone", "NeumannP1"]
+        let ok = true
+        let ref_edge = 0.0f64
+        let ref_haze = 0.0f64
+        for mi in 0..6u64 {
+            let m = modes[mi]
+            let spp = if mi < 2u64 { 24u32 } else { 4u32 }
+            let vals = Vec.filled<f64>(9, 0.0f64)
+            for ci in 0..9u64 {
+                vals[ci] = pyronee_shaper_luma(ci.to_u32(), m, false, spp, 9040u64 + mi * 16u64 + ci)?
+            }
+            let (sp, gblk, ghalf, door) = (vals[0], vals[1], vals[2], vals[3])
+            let (sb_f, sb_e, haze, pt, ies) = (vals[4], vals[5], vals[6], vals[7], vals[8])
+            let r_gblk = gblk / std.num.max(sp, 1.0e-12f64)
+            let r_ghalf = ghalf / std.num.max(sp, 1.0e-12f64)
+            let r_door = door / std.num.max(sp, 1.0e-12f64)
+            let r_edge = sb_e / std.num.max(sb_f, 1.0e-12f64)
+            let r_haze = haze / std.num.max(sb_f, 1.0e-12f64)
+            let r_ies = ies / std.num.max(pt, 1.0e-12f64)
+            std.sys.Stdio.eprintln(
+                "pyro_nee.shaper ${mnames[mi]}: sp=$sp gblk=$r_gblk ghalf=$r_ghalf door=$r_door sbf=$sb_f edge=$r_edge haze=$r_haze pt=$pt ies=$r_ies"
+            )
+            if mi == 0u64 {
+                ref_edge = r_edge
+                ref_haze = r_haze
+            }
+            if sp <= 1.0e-4f64 || sb_f <= 1.0e-4f64 || pt <= 1.0e-4f64 { ok = false }
+            if gblk != 0.0f64 || ies != 0.0f64 { ok = false }
+            if r_ghalf <= 0.10f64 || r_ghalf >= 0.85f64 { ok = false }
+            if r_door >= 0.35f64 { ok = false }
+            if r_edge >= 0.20f64 || (mi >= 3u64 && pyronee_abs(r_edge - ref_edge) > 0.08f64) { ok = false }
+            if r_haze < 0.20f64 || r_haze > 0.30f64 || pyronee_abs(r_haze - ref_haze) > 0.06f64 { ok = false }
+        }
+        assert ok
+    }
+}
+
+test "bloodshot.pyro_nee: coupled Plume3D honors gobo, barn doors, and haze_light edge" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let modes: [PlumeRender3D] = [.NeumannP1, .Hybrid]
+        let mnames = ["coupled-NeumannP1", "coupled-Hybrid"]
+        let ok = true
+        for mi in 0..2u64 {
+            let m = modes[mi]
+            let spp = if mi == 0u64 { 4u32 } else { 24u32 }
+            let vals = Vec.filled<f64>(9, 0.0f64)
+            for ci in 0..9u64 {
+                vals[ci] = pyronee_shaper_luma(ci.to_u32(), m, true, spp, 9240u64 + mi * 16u64 + ci)?
+            }
+            let (sp, gblk, ghalf, door) = (vals[0], vals[1], vals[2], vals[3])
+            let (sb_f, sb_e, haze, pt, ies) = (vals[4], vals[5], vals[6], vals[7], vals[8])
+            let r_gblk = gblk / std.num.max(sp, 1.0e-12f64)
+            let r_ghalf = ghalf / std.num.max(sp, 1.0e-12f64)
+            let r_door = door / std.num.max(sp, 1.0e-12f64)
+            let r_edge = sb_e / std.num.max(sb_f, 1.0e-12f64)
+            let r_haze = haze / std.num.max(sb_f, 1.0e-12f64)
+            let r_ies = ies / std.num.max(pt, 1.0e-12f64)
+            std.sys.Stdio.eprintln(
+                "pyro_nee.shaper ${mnames[mi]}: sp=$sp gblk=$r_gblk ghalf=$r_ghalf door=$r_door sbf=$sb_f edge=$r_edge haze=$r_haze pt=$pt ies=$r_ies"
+            )
+            if sp <= 1.0e-4f64 || sb_f <= 1.0e-4f64 || pt <= 1.0e-4f64 { ok = false }
+            if gblk != 0.0f64 || ies != 0.0f64 { ok = false }
+            if r_ghalf <= 0.10f64 || r_ghalf >= 0.85f64 { ok = false }
+            if r_door >= 0.35f64 { ok = false }
+            if r_edge >= 0.20f64 { ok = false }
+            if r_haze < 0.20f64 || r_haze > 0.30f64 { ok = false }
+        }
+        assert ok
+    }
+}

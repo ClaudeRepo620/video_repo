@@ -1,0 +1,660 @@
+/// Pure-`f64` `SqueezeGraph` detector for rigid bodies pinched between opposing
+/// static/kinematic walls or heavy-mass contact chains.
+///
+/// Builds a deterministic per-body contact adjacency list (no hash tables),
+/// propagates effective backing inverse mass along aligned contact chains (so a
+/// multi-body chain wedged between two walls is detected while an equal-mass
+/// resting stack on a single floor and a 90-degree corner are not), evaluates
+/// opposing-bearing recoil exchange `m/(m+o_a) * m/(m+o_b) * cos^2 > 0.5`, and
+/// emits per-body pinch factors, safe positional-separation/compliance relief
+/// signals, and bounded velocity-iteration budgets. Also provides
+/// `squeeze_transmit_impulse` for the common-pressure-mode impulse update.
+///
+/// All buffers live in `SqueezeScratch` for zero warm-step heap allocations.
+///
+/// Attribution (MIT License elected from dual `MIT OR Apache-2.0`):
+/// The opposing-bearing recoil exchange criterion, guided-body coupling rule,
+/// logarithmic iteration-budget estimate, and common-pressure-mode transmission
+/// formula are adapted from `voyager-so/physika` `engine/solvers/rigid/stack.h`
+/// (`SqueezeGraph`, commit `8afe8689e6494778b46c5f6d72001c03178362d1`),
+/// Copyright (c) 2026 Nullframe, Inc.
+namespace bloodshot
+
+priv const SQUEEZE_EXCHANGE_THRESHOLD: f64 = 0.5
+priv const SQUEEZE_STATIC_INV_MASS_EPS: f64 = 1.0e-12
+priv const SQUEEZE_NORMAL_EPS: f64 = 1.0e-30
+priv const SQUEEZE_RATE_FLOOR: f64 = 1.0e-12
+priv const SQUEEZE_BACKING_IMPROVE_EPS: f64 = 1.0e-12
+
+/// One contact bearing passed to `squeeze_analyze`.
+/// `normal` points from `body_b` (or static world when `.None`) toward `body_a`,
+/// matching `ContactConstraint.normal`.
+@derive(Copy)
+priv struct SqueezeContact {
+    priv body_a: u32 = 0u32
+    priv body_b: Option<u32> = .None
+    priv normal: space3d.Vec3 = space3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Positive when the two surfaces are moving toward each other (m/s).
+    priv closing_speed: f64 = 0.0
+    /// Current overlap depth (m, `>= 0`).
+    priv penetration: f64 = 0.0
+    /// Optional projected normal-velocity residual (m/s, `>= 0`).
+    priv normal_error: f64 = 0.0
+}
+
+/// Configuration for `squeeze_analyze`.
+@derive(Copy)
+priv struct SqueezeOptions {
+    priv dt: f64 = 0.0020833333333333333
+    priv slop: f64 = 0.002
+    /// Minimum `n_in . n_out` to propagate backing mobility through a chain body.
+    priv chain_align_cos: f64 = 0.7071067811865476
+    /// Floor on `separation_scale` for pinched bodies (`(0, 1]`).
+    priv min_separation_scale: f64 = 0.1
+    /// Maximum added compliance relief at `pinch_factor == 1.0`.
+    priv max_compliance_relief: f64 = 1.0e-3
+    priv base_iters: u32 = 12u32
+    priv max_iter_budget: u32 = 96u32
+    priv max_chain_hops: u32 = 16u32
+    priv max_contacts: u32 = 4096u32
+    priv max_pairs: u32 = 1024u32
+}
+
+/// Per-body squeeze diagnosis written to `SqueezeScratch.results`.
+@derive(Copy)
+priv struct SqueezeBodyState {
+    priv squeezed: bool = false
+    priv kinematic_pinch: bool = false
+    priv chain_depth: u32 = 0u32
+    priv iter_budget: u32 = 0u32
+    /// Normalized pinch intensity in `[0, 1]` (`0` at `coupling <= 0.5`, `1` at `1.0`).
+    priv pinch_factor: f64 = 0.0
+    /// Peak opposing-bearing coupling `exchange * cos^2` (or `exchange` if guided).
+    priv coupling: f64 = 0.0
+    /// Peak opposing closing speed transmitted into this body (m/s).
+    priv closing_speed: f64 = 0.0
+    /// Safe multiplier in `[min_separation_scale, 1.0]` for positional correction.
+    priv separation_scale: f64 = 1.0
+    /// Suggested compliance relief (`0.0` when not squeezed).
+    priv compliance_relief: f64 = 0.0
+}
+
+/// One detected opposing contact pair on a squeezed dynamic body.
+@derive(Copy)
+priv struct SqueezePair {
+    priv body: u32 = 0u32
+    priv contact_a: u32 = 0u32
+    priv contact_b: u32 = 0u32
+    priv iter_budget: u32 = 0u32
+    priv coupling: f64 = 0.0
+    priv cosine: f64 = 0.0
+    priv kinematic_pinch: bool = false
+}
+
+/// Summary returned by `squeeze_analyze`.
+@derive(Copy)
+priv struct SqueezeReport {
+    priv squeezed_count: u32 = 0u32
+    priv kinematic_pinch_count: u32 = 0u32
+    priv pair_count: u32 = 0u32
+    priv max_iter_budget: u32 = 0u32
+    priv propagation_passes: u32 = 0u32
+    priv truncated: bool = false
+    priv max_pinch_factor: f64 = 0.0
+    priv min_separation_scale: f64 = 1.0
+}
+
+/// Directed bearing edge pushing into `body` from `other` along `normal`.
+priv struct SqueezeEdge {
+    priv body: u32 = 0u32
+    priv other: Option<u32> = .None
+    priv contact: u32 = 0u32
+    priv next: Option<u32> = .None
+    priv normal: space3d.Vec3 = space3d.Vec3 {}
+    priv eff_outer: f64 = 0.0
+    priv eff_closing: f64 = 0.0
+    priv error: f64 = 0.0
+    priv chain_len: u32 = 0u32
+    priv static_backed: bool = false
+}
+
+/// Reusable adjacency, propagation, and output buffers for `SqueezeGraph`.
+priv struct SqueezeScratch {
+    priv head: Vec<Option<u32>> = []
+    priv edges: Vec<SqueezeEdge> = []
+    priv next_outer: Vec<f64> = []
+    priv next_closing: Vec<f64> = []
+    priv next_len: Vec<u32> = []
+    priv next_static: Vec<bool> = []
+    priv results: Vec<SqueezeBodyState> = []
+    priv pairs: Vec<SqueezePair> = []
+}
+
+@inline priv fn squeeze_clean_nonneg(x: f64) -> f64 {
+    if std.f64.is_finite(x) && x > 0.0 { x } else { 0.0 }
+}
+
+@inline priv fn squeeze_unit_normal(v: space3d.Vec3) -> Option<space3d.Vec3> {
+    if !std.f64.is_finite(v.x) || !std.f64.is_finite(v.y) || !std.f64.is_finite(v.z) {
+        return .None
+    }
+    let n2 = v.dot(v)
+    if !(n2 > SQUEEZE_NORMAL_EPS) || !std.f64.is_finite(n2) { return .None }
+    .Some(v.scaled(1.0 / std.f64.sqrt(n2)))
+}
+
+@inline priv fn squeeze_body_inv_mass(inv_masses: [f64], body: u32) -> f64 {
+    let idx = body.to_u64()
+    if idx >= inv_masses.len() { return 0.0 }
+    squeeze_clean_nonneg(inv_masses[idx])
+}
+
+@inline priv fn squeeze_push_edge(
+    mut sc: SqueezeScratch,
+    body: u32,
+    other: Option<u32>,
+    contact: u32,
+    normal: space3d.Vec3,
+    outer: f64,
+    closing: f64,
+    error: f64,
+) {
+    let bi = body.to_u64()
+    let ei = sc.edges.len().to_u32()
+    sc.edges.push(SqueezeEdge {
+        body,
+        other,
+        contact,
+        next: sc.head[bi],
+        normal,
+        eff_outer: outer,
+        eff_closing: closing,
+        error,
+        chain_len: 0u32,
+        static_backed: outer <= SQUEEZE_STATIC_INV_MASS_EPS,
+    })
+    sc.head[bi] = .Some(ei)
+}
+
+/// Synchronous (Jacobi) propagation of effective backing inverse mass along
+/// aligned contact chains. Synchronous updates keep results independent of
+/// edge ordering within a pass and strictly monotone.
+priv fn squeeze_propagate_backing(
+    inv_masses: [f64],
+    align_cos: f64,
+    max_hops: u32,
+    mut sc: SqueezeScratch,
+) -> u32 {
+    let ne = sc.edges.len()
+    if ne == 0 || max_hops == 0u32 { return 0u32 }
+    sc.next_outer.clear()
+    sc.next_closing.clear()
+    sc.next_len.clear()
+    sc.next_static.clear()
+    for i in 0..ne {
+        sc.next_outer.push(sc.edges[i].eff_outer)
+        sc.next_closing.push(sc.edges[i].eff_closing)
+        sc.next_len.push(sc.edges[i].chain_len)
+        sc.next_static.push(sc.edges[i].static_backed)
+    }
+
+    let passes: u32 = 0u32
+    for _ in 0..max_hops.to_u64() {
+        let changed = false
+        for ei in 0..ne {
+            let .Some(src) = sc.edges[ei].other else { continue }
+            let src_im = squeeze_body_inv_mass(inv_masses, src)
+            if !(src_im > SQUEEZE_STATIC_INV_MASS_EPS) { continue }
+            let dst = sc.edges[ei].body
+            let n_out = sc.edges[ei].normal
+            let best_outer = sc.edges[ei].eff_outer
+            let best_closing = sc.edges[ei].eff_closing
+            let best_len = sc.edges[ei].chain_len
+            let best_static = sc.edges[ei].static_backed
+
+            let cur = sc.head[src.to_u64()]
+            while cur is .Some(pi) {
+                let p = pi.to_u64()
+                cur = sc.edges[p].next
+                if sc.edges[p].other is .Some(w) && w == dst { continue }
+                let align = sc.edges[p].normal.dot(n_out)
+                if !(align > align_cos) { continue }
+                let a2 = std.f64.min(1.0, align * align)
+                let backed = sc.edges[p].eff_outer * a2 + src_im * (1.0 - a2)
+                let prop_close = sc.edges[p].eff_closing * std.f64.min(1.0, align)
+                let cand_len = sc.edges[p].chain_len + 1u32
+                if sc.edges[p].static_backed { best_static = true }
+                if backed + SQUEEZE_BACKING_IMPROVE_EPS < best_outer {
+                    best_outer = backed
+                    best_len = cand_len
+                    best_closing = std.f64.max(best_closing, prop_close)
+                } else if std.f64.abs(backed - best_outer) <= SQUEEZE_BACKING_IMPROVE_EPS {
+                    if prop_close > best_closing + SQUEEZE_BACKING_IMPROVE_EPS {
+                        best_closing = prop_close
+                    }
+                    if cand_len < best_len { best_len = cand_len }
+                }
+            }
+            if best_outer + SQUEEZE_BACKING_IMPROVE_EPS < sc.edges[ei].eff_outer ||
+                best_closing > sc.edges[ei].eff_closing + SQUEEZE_BACKING_IMPROVE_EPS ||
+                (best_static && !sc.edges[ei].static_backed) {
+                changed = true
+            }
+            sc.next_outer[ei] = best_outer
+            sc.next_closing[ei] = best_closing
+            sc.next_len[ei] = best_len
+            sc.next_static[ei] = best_static
+        }
+        if !changed { break }
+        passes += 1u32
+        for ei in 0..ne {
+            sc.edges[ei].eff_outer = sc.next_outer[ei]
+            sc.edges[ei].eff_closing = sc.next_closing[ei]
+            sc.edges[ei].chain_len = sc.next_len[ei]
+            sc.edges[ei].static_backed = sc.next_static[ei]
+        }
+    }
+    passes
+}
+
+/// Estimate the bounded velocity-iteration budget for one opposing bearing pair.
+@inline priv fn squeeze_pair_budget(
+    coupling: f64,
+    error: f64,
+    tolerance: f64,
+    kinematic_pinch: bool,
+    chain_depth: u32,
+    base_iters: u32,
+    max_budget: u32,
+) -> u32 {
+    let cap = std.num.max<u32>(base_iters, max_budget)
+    if kinematic_pinch {
+        // Two immovable walls cannot be separated by unbounded velocity sweeps;
+        // scale modestly with chain depth so internal load distributes evenly.
+        let scaled = base_iters.to_u64() * std.num.max<u64>(1u64, chain_depth.to_u64())
+        return std.num.min<u64>(scaled, cap.to_u64()).to_u32()
+    }
+    if !(error > tolerance) || !(tolerance > 0.0) { return base_iters }
+    let c = std.f64.min(coupling, 1.0 - SQUEEZE_RATE_FLOOR)
+    if !(c > SQUEEZE_EXCHANGE_THRESHOLD) { return base_iters }
+    let demand = std.f64.ln(error / tolerance)
+    let rate = std.f64.max(-std.f64.ln(c), SQUEEZE_RATE_FLOOR)
+    let raw = std.f64.ceil(2.0 * demand / rate)
+    if !std.f64.is_finite(raw) || raw >= cap.to_f64() {
+        cap
+    } else {
+        std.num.max<u32>(base_iters, raw.to_u32())
+    }
+}
+
+/// Analyze `contacts` across `inv_masses.len()` bodies (`0.0` = static/kinematic).
+/// `guided` may be empty or shorter than `inv_masses`; `true` marks a body whose
+/// transverse motion is constrained by a joint (matching `stack.h`).
+/// Writes per-body states to `sc.results` and detected pairs to `sc.pairs`.
+priv fn squeeze_analyze(
+    inv_masses: [f64],
+    guided: [bool],
+    contacts: [SqueezeContact],
+    options: SqueezeOptions,
+    mut sc: SqueezeScratch,
+) -> SqueezeReport {
+    let nb = inv_masses.len()
+    let base = std.num.max<u32>(options.base_iters, 1u32)
+    let max_budget = std.num.max<u32>(base, options.max_iter_budget)
+    let min_sep = if std.f64.is_finite(options.min_separation_scale) &&
+        options.min_separation_scale > 0.0 && options.min_separation_scale <= 1.0 {
+        options.min_separation_scale
+    } else {
+        0.1
+    }
+    let max_relief = squeeze_clean_nonneg(options.max_compliance_relief)
+    let align_cos = if std.f64.is_finite(options.chain_align_cos) &&
+        options.chain_align_cos >= 0.0 && options.chain_align_cos < 1.0 {
+        options.chain_align_cos
+    } else {
+        0.7071067811865476
+    }
+    let dt = if std.f64.is_finite(options.dt) && options.dt > 0.0 { options.dt } else { 1.0 / 480.0 }
+    let slop = if std.f64.is_finite(options.slop) && options.slop > 0.0 { options.slop } else { 0.002 }
+    let tolerance = 0.01 * (slop / dt)
+
+    sc.head.clear()
+    sc.edges.clear()
+    sc.results.clear()
+    sc.pairs.clear()
+    for _ in 0..nb {
+        sc.head.push(.None)
+        sc.results.push(SqueezeBodyState { iter_budget: base, separation_scale: 1.0 })
+    }
+    if nb == 0 || contacts.len() < 2 {
+        return SqueezeReport { max_iter_budget: base, min_separation_scale: 1.0 }
+    }
+
+    let truncated = contacts.len() > options.max_contacts.to_u64()
+    let nc = std.num.min<u64>(contacts.len(), options.max_contacts.to_u64())
+    for ci in 0..nc {
+        let c = contacts[ci]
+        if c.body_a.to_u64() >= nb { continue }
+        if c.body_b is .Some(b) && (b.to_u64() >= nb || b == c.body_a) { continue }
+        let .Some(n) = squeeze_unit_normal(c.normal) else { continue }
+        let im_a = squeeze_body_inv_mass(inv_masses, c.body_a)
+        let im_b = match c.body_b {
+            .None => 0.0
+            .Some(b) => squeeze_body_inv_mass(inv_masses, b)
+        }
+        let closing = squeeze_clean_nonneg(c.closing_speed)
+        let pen = squeeze_clean_nonneg(c.penetration)
+        let err = std.f64.max(squeeze_clean_nonneg(c.normal_error), std.f64.max(closing, pen / dt))
+        let cid = ci.to_u32()
+        if im_a > SQUEEZE_STATIC_INV_MASS_EPS {
+            squeeze_push_edge(mut sc, c.body_a, c.body_b, cid, n, im_b, closing, err)
+        }
+        if c.body_b is .Some(b) && im_b > SQUEEZE_STATIC_INV_MASS_EPS {
+            squeeze_push_edge(mut sc, b, .Some(c.body_a), cid, n.scaled(-1.0), im_a, closing, err)
+        }
+    }
+
+    let passes = squeeze_propagate_backing(inv_masses, align_cos, options.max_chain_hops, mut sc)
+    let squeezed_count: u32 = 0u32
+    let kin_count: u32 = 0u32
+    let max_pinch = 0.0
+    let global_budget = base
+    let global_min_sep = 1.0
+    let pair_cap = options.max_pairs.to_u64()
+
+    for bi in 0..nb {
+        let m = squeeze_body_inv_mass(inv_masses, bi.to_u32())
+        if !(m > SQUEEZE_STATIC_INV_MASS_EPS) { continue }
+        let is_free = !(bi < guided.len() && guided[bi])
+        let st = sc.results[bi]
+
+        let cur_a = sc.head[bi]
+        while cur_a is .Some(ea_id) {
+            let ea = ea_id.to_u64()
+            let oa = sc.edges[ea].eff_outer
+            let na = sc.edges[ea].normal
+            let cur_b = sc.edges[ea].next
+            while cur_b is .Some(eb_id) {
+                let eb = eb_id.to_u64()
+                cur_b = sc.edges[eb].next
+                let ob = sc.edges[eb].eff_outer
+                let exchange = (m / (m + oa)) * (m / (m + ob))
+                if !(exchange > SQUEEZE_EXCHANGE_THRESHOLD) { continue }
+                let cosine = na.dot(sc.edges[eb].normal.scaled(-1.0))
+                if !(cosine > 0.0) { continue }
+                let cos_c = std.f64.min(1.0, cosine)
+                let coupling = if is_free { exchange * cos_c * cos_c } else { exchange }
+                if !(coupling > SQUEEZE_EXCHANGE_THRESHOLD) { continue }
+
+                let kin = (sc.edges[ea].static_backed || oa <= SQUEEZE_STATIC_INV_MASS_EPS) &&
+                    (sc.edges[eb].static_backed || ob <= SQUEEZE_STATIC_INV_MASS_EPS)
+                let depth = sc.edges[ea].chain_len + sc.edges[eb].chain_len + 1u32
+                let pinch = std.f64.min(1.0, (coupling - SQUEEZE_EXCHANGE_THRESHOLD) * 2.0)
+                let close = sc.edges[ea].eff_closing + sc.edges[eb].eff_closing
+                let err = std.f64.max(sc.edges[ea].error, sc.edges[eb].error)
+                let budget = squeeze_pair_budget(coupling, err, tolerance, kin, depth, base, max_budget)
+                let sep = std.f64.max(min_sep, 1.0 / (1.0 + pinch * depth.to_f64()))
+
+                st.squeezed = true
+                if kin { st.kinematic_pinch = true }
+                if depth > st.chain_depth { st.chain_depth = depth }
+                if pinch > st.pinch_factor { st.pinch_factor = pinch }
+                if coupling > st.coupling { st.coupling = coupling }
+                if close > st.closing_speed { st.closing_speed = close }
+                if budget > st.iter_budget { st.iter_budget = budget }
+                if sep < st.separation_scale { st.separation_scale = sep }
+                st.compliance_relief = st.pinch_factor * max_relief
+
+                let ca = sc.edges[ea].contact
+                let cb = sc.edges[eb].contact
+                let (lo_c, hi_c) = if ca <= cb { (ca, cb) } else { (cb, ca) }
+                if sc.pairs.len() < pair_cap {
+                    sc.pairs.push(SqueezePair {
+                        body: bi.to_u32(),
+                        contact_a: lo_c,
+                        contact_b: hi_c,
+                        iter_budget: budget,
+                        coupling,
+                        cosine: cos_c,
+                        kinematic_pinch: kin,
+                    })
+                } else {
+                    truncated = true
+                }
+            }
+            cur_a = sc.edges[ea].next
+        }
+
+        sc.results[bi] = st
+        if st.squeezed {
+            squeezed_count += 1u32
+            if st.kinematic_pinch { kin_count += 1u32 }
+            if st.pinch_factor > max_pinch { max_pinch = st.pinch_factor }
+            if st.iter_budget > global_budget { global_budget = st.iter_budget }
+            if st.separation_scale < global_min_sep { global_min_sep = st.separation_scale }
+        }
+    }
+
+    SqueezeReport {
+        squeezed_count,
+        kinematic_pinch_count: kin_count,
+        pair_count: sc.pairs.len().to_u32(),
+        max_iter_budget: global_budget,
+        propagation_passes: passes,
+        truncated,
+        max_pinch_factor: max_pinch,
+        min_separation_scale: global_min_sep,
+    }
+}
+
+/// Common-pressure-mode impulse for two opposing contact patches sharing a
+/// squeezed body (matching `SqueezeGraph::transmit` in `stack.h`).
+/// `speed_defect` is the summed mean closing defect on both patches, `mobility`
+/// is the summed per-body kinetic norm `sum (n.v + r.w)`, and `min_accum` is
+/// the smallest accumulated patch impulse (so `lambda + impulse >= 0`).
+@inline priv fn squeeze_transmit_impulse(speed_defect: f64, mobility: f64, min_accum: f64) -> f64 {
+    if !std.f64.is_finite(speed_defect) || !std.f64.is_finite(mobility) || !(mobility > SQUEEZE_RATE_FLOOR) {
+        return 0.0
+    }
+    let lower = -squeeze_clean_nonneg(min_accum)
+    let raw = speed_defect / mobility
+    if !std.f64.is_finite(raw) { return 0.0 }
+    std.f64.max(lower, raw)
+}
+
+@inline priv fn contact_normal_speed(c: ContactConstraint, bodies: Vec<RigidBodyState>) -> f64 {
+    let ai = c.body_a.to_u64()
+    let va = bodies[ai].vel.add(bodies[ai].omega.cross(c.r_a))
+    let vb = match c.body_b {
+        .Some(bi) => bodies[bi.to_u64()].vel.add(bodies[bi.to_u64()].omega.cross(c.r_b))
+        .None => v3(0.0, 0.0, 0.0)
+    }
+    let rv = va.sub(vb)
+    rv.x.to_f64() * c.normal.x.to_f64() +
+        rv.y.to_f64() * c.normal.y.to_f64() +
+        rv.z.to_f64() * c.normal.z.to_f64()
+}
+
+@inline priv fn angular_quad_f64(m: math.Mat3, v: space3d.Vec3) -> f64 {
+    let mx = m.x_axis.x.to_f64() * v.x + m.y_axis.x.to_f64() * v.y + m.z_axis.x.to_f64() * v.z
+    let my = m.x_axis.y.to_f64() * v.x + m.y_axis.y.to_f64() * v.y + m.z_axis.y.to_f64() * v.z
+    let mz = m.x_axis.z.to_f64() * v.x + m.y_axis.z.to_f64() * v.y + m.z_axis.z.to_f64() * v.z
+    v.x * mx + v.y * my + v.z * mz
+}
+
+@inline priv fn bearing_from_contact(
+    c: ContactConstraint,
+    mid: u32,
+) -> (space3d.Vec3, space3d.Vec3, Option<u32>, space3d.Vec3) {
+    let n = space3d.Vec3.new(c.normal.x.to_f64(), c.normal.y.to_f64(), c.normal.z.to_f64())
+    let ra = space3d.Vec3.new(c.r_a.x.to_f64(), c.r_a.y.to_f64(), c.r_a.z.to_f64())
+    let rb = space3d.Vec3.new(c.r_b.x.to_f64(), c.r_b.y.to_f64(), c.r_b.z.to_f64())
+    if c.body_a == mid {
+        (n, ra, c.body_b, rb)
+    } else {
+        (n.scaled(-1.0), rb, .Some(c.body_a), ra)
+    }
+}
+
+/// Analyze active `RigidWorld` contacts with `squeeze_analyze`, raise the
+/// velocity-iteration budget for pinched bodies, and apply per-contact
+/// positional separation scaling and normal CFM relief. Reuses `RigidScratch`
+/// buffers so warm substeps perform zero heap allocations.
+priv fn apply_world_squeeze(
+    bodies: Vec<RigidBodyState>,
+    joints: Vec<JointState>,
+    cfg: RigidConfig,
+    dt: f32,
+    base_budget: u32,
+    mut sc: RigidScratch,
+) -> u32 {
+    sc.last_squeezed = 0u32
+    let nb = bodies.len()
+    let nc = sc.constraints.len()
+    if nb == 0 || nc < 2 || !(dt > 0.0f32) || !std.f32.is_finite(dt) {
+        return base_budget
+    }
+
+    sc.sq_inv_m.clear()
+    sc.sq_guided.clear()
+    for i in 0..nb {
+        let im = if bodies[i].is_static || bodies[i].sleeping { 0.0 } else { bodies[i].inv_mass.to_f64() }
+        sc.sq_inv_m.push(im)
+        sc.sq_guided.push(false)
+    }
+    for ji in 0..joints.len() {
+        if joints[ji].broken { continue }
+        let ai = joints[ji].spec.body_a.to_u64()
+        if ai < nb { sc.sq_guided[ai] = true }
+        if joints[ji].spec.body_b is .Some(jb) && jb.to_u64() < nb {
+            sc.sq_guided[jb.to_u64()] = true
+        }
+    }
+
+    sc.sq_contacts.clear()
+    for i in 0..nc {
+        let cn = sc.constraints[i].normal
+        let init_close = std.f64.max(0.0, -(sc.constraints[i].init_rel_vel.dot(cn).to_f64()))
+        let cur_vn = contact_normal_speed(sc.constraints[i], bodies)
+        let cur_err = std.f64.max(0.0, -(cur_vn + sc.constraints[i].bias_bounce.to_f64()))
+        sc.sq_contacts.push(SqueezeContact {
+            body_a: sc.constraints[i].body_a,
+            body_b: sc.constraints[i].body_b,
+            normal: space3d.Vec3.new(cn.x.to_f64(), cn.y.to_f64(), cn.z.to_f64()),
+            closing_speed: init_close,
+            penetration: std.f64.max(0.0, sc.constraints[i].penetration.to_f64()),
+            normal_error: cur_err,
+        })
+    }
+
+    let dt64 = dt.to_f64()
+    let opts = SqueezeOptions {
+        dt: dt64,
+        slop: cfg.slop.to_f64(),
+        base_iters: std.num.max<u32>(base_budget, 1u32),
+        max_iter_budget: std.num.max<u32>(base_budget, MAX_ADAPTIVE_VEL_ITERS),
+    }
+    let rep = squeeze_analyze(sc.sq_inv_m, sc.sq_guided, sc.sq_contacts, opts, mut sc.squeeze)
+    sc.last_squeezed = rep.squeezed_count
+    if rep.squeezed_count == 0u32 {
+        return base_budget
+    }
+
+    for i in 0..nc {
+        let ai = sc.constraints[i].body_a.to_u64()
+        let sa = sc.squeeze.results[ai]
+        let sb = match sc.constraints[i].body_b {
+            .Some(bi) => sc.squeeze.results[bi.to_u64()]
+            .None => SqueezeBodyState {}
+        }
+        if !sa.squeezed && !sb.squeezed { continue }
+        let kin = sa.kinematic_pinch || sb.kinematic_pinch
+        let sep = std.f64.min(sa.separation_scale, sb.separation_scale).to_f32()
+        let relief = std.f64.max(sa.compliance_relief, sb.compliance_relief)
+        // Immovable opposing walls cannot be separated by impulse alone: scale
+        // compliance relief by 1/dt into velocity-level CFM and suppress bounce.
+        let cfm = if kin { (relief / dt64).to_f32() } else { relief.to_f32() }
+        if cfm > 0.0f32 && std.f32.is_finite(cfm) {
+            let eff = sc.constraints[i].eff_n
+            if eff > 0.0f32 {
+                sc.constraints[i].eff_n = eff / (1.0f32 + eff * cfm)
+            }
+            sc.constraints[i].cfm_n = cfm
+        }
+        if kin {
+            sc.constraints[i].bias_bounce = 0.0f32
+        }
+        sc.constraints[i].sep_scale = sep
+        sc.constraints[i].bias_pos = sc.constraints[i].bias_pos * sep
+    }
+
+    std.num.max<u32>(base_budget, rep.max_iter_budget)
+}
+
+/// Apply one exact common-pressure-mode line-search step per mobile opposing
+/// contact pair so heavy-on-light loads transmit across the pinched body
+/// without waiting for hundreds of single-contact PGS sweeps.
+priv fn transmit_squeeze_pairs(
+    mut contacts: Vec<ContactConstraint>,
+    pairs: [SqueezePair],
+    mut bodies: Vec<RigidBodyState>,
+) {
+    let nc = contacts.len()
+    let nb = bodies.len()
+    for pi in 0..pairs.len() {
+        let p = pairs[pi]
+        if p.kinematic_pinch { continue }
+        let ca = p.contact_a.to_u64()
+        let cb = p.contact_b.to_u64()
+        let mi = p.body.to_u64()
+        if ca >= nc || cb >= nc || ca == cb || mi >= nb { continue }
+        if !(bodies[mi].inv_mass > 0.0f32) || bodies[mi].sleeping { continue }
+
+        let (d_ma, r_ma, out_a, r_oa) = bearing_from_contact(contacts[ca], p.body)
+        let (d_mb, r_mb, out_b, r_ob) = bearing_from_contact(contacts[cb], p.body)
+        if out_a is .Some(oa) && out_b is .Some(ob) && oa == ob { continue }
+
+        let dp_m = d_ma.add(d_mb)
+        let dl_m = r_ma.cross(d_ma).add(r_mb.cross(d_mb))
+        let mob = bodies[mi].inv_mass.to_f64() * dp_m.dot(dp_m) +
+            angular_quad_f64(bodies[mi].inv_inertia_world, dl_m)
+        if out_a is .Some(oa) {
+            let oi = oa.to_u64()
+            if bodies[oi].inv_mass > 0.0f32 && !bodies[oi].sleeping {
+                let dl = r_oa.cross(d_ma)
+                mob += bodies[oi].inv_mass.to_f64() + angular_quad_f64(bodies[oi].inv_inertia_world, dl)
+            }
+        }
+        if out_b is .Some(ob) {
+            let oi = ob.to_u64()
+            if bodies[oi].inv_mass > 0.0f32 && !bodies[oi].sleeping {
+                let dl = r_ob.cross(d_mb)
+                mob += bodies[oi].inv_mass.to_f64() + angular_quad_f64(bodies[oi].inv_inertia_world, dl)
+            }
+        }
+        let cfm_a = contacts[ca].cfm_n.to_f64()
+        let cfm_b = contacts[cb].cfm_n.to_f64()
+        mob += cfm_a + cfm_b
+
+        let jn_a = contacts[ca].jn
+        let jn_b = contacts[cb].jn
+        let rhs_a = contact_normal_speed(contacts[ca], bodies) + contacts[ca].bias_bounce.to_f64() + jn_a.to_f64() * cfm_a
+        let rhs_b = contact_normal_speed(contacts[cb], bodies) + contacts[cb].bias_bounce.to_f64() + jn_b.to_f64() * cfm_b
+        let min_acc = std.f64.min(jn_a.to_f64(), jn_b.to_f64())
+        let dj = squeeze_transmit_impulse(-(rhs_a + rhs_b), mob, min_acc).to_f32()
+        if !std.f32.is_finite(dj) || std.f32.abs(dj) <= 1.0e-10f32 { continue }
+        let new_a = std.num.max<f32>(jn_a + dj, 0.0f32)
+        let new_b = std.num.max<f32>(jn_b + dj, 0.0f32)
+        let da = new_a - jn_a
+        let db = new_b - jn_b
+        contacts[ca].jn = new_a
+        contacts[cb].jn = new_b
+        let zero = v3(0.0, 0.0, 0.0)
+        if std.f32.abs(da) > 1.0e-10f32 {
+            apply_pair_impulse(mut bodies, contacts[ca].body_a.to_u64(), contacts[ca].body_b, contacts[ca].r_a, contacts[ca].r_b, contacts[ca].normal.mul(da), zero)
+        }
+        if std.f32.abs(db) > 1.0e-10f32 {
+            apply_pair_impulse(mut bodies, contacts[cb].body_a.to_u64(), contacts[cb].body_b, contacts[cb].r_a, contacts[cb].r_b, contacts[cb].normal.mul(db), zero)
+        }
+    }
+}

@@ -1,0 +1,645 @@
+/// Direct hermetic unit tests for sidechain ducking (`mix_duck.blood`), aux reverb
+/// (`mix_reverb.blood`), and default `MixGraph` bit-silence / room-tone sentinel handling.
+namespace bloodshot
+
+priv fn assert_bit_silent(buf: audio.Buffer) {
+    for x in buf.samples {
+        assert x.to_bits() == 0u32
+    }
+}
+
+priv fn bounce_music_send(
+    sr: u32,
+    cfg: AuxReverbConfig,
+    clip: audio.Buffer,
+    v_send: f32,
+    m_send: f32,
+    f_send: f32,
+) -> MixBounce {
+    let mg = MixGraph.new(ms(400), sr)
+    mg.early_reflections_mix = 0.0
+    mg.reverb = cfg
+    mg.set_reverb_sends(v_send, m_send, f_send)
+    mg.add_music(clip, ms(50), 0, ms(150), 0.0)
+    mg.bounce_report()
+}
+
+priv fn max_channel_step(samples: [f32]) -> f32 {
+    let frames = samples.len() / 2
+    if frames <= 1 { return 0.0 }
+    let worst: f32 = 0.0
+    for fi in 1..frames {
+        let dl = (samples[fi * 2] - samples[(fi - 1) * 2]).abs()
+        let dr = (samples[fi * 2 + 1] - samples[(fi - 1) * 2 + 1]).abs()
+        if dl > worst { worst = dl }
+        if dr > worst { worst = dr }
+    }
+    worst
+}
+
+test "audio.mix_duck: sidechain attenuates bed, recovers smoothly without clicks or NaN, and ignores invalid depth" {
+    let sr = 48000u32
+    let frames = 57600u64 // 1.2 s
+    let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+    let sc = audio.Buffer.silent(sr, frames)
+    let burst = synthesize_sine_stereo(sr, 0.3, 440.0, db_to_linear(-6.0))
+    mix_region(mut sc, burst, MixRegionSpec { destination_start_ns: ms(200), source_out_ns: ms(300), fade_in_ms: 4.0, fade_out_ms: 4.0 })
+
+    let pos_bed = audio.Buffer { sample_rate: sr, samples: bed.samples.clone() }
+    duck_by_lookahead(mut bed, sc, DuckConfig { depth_db: -10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 80.0, thresh_db: -30.0 })
+    duck_by_lookahead(mut pos_bed, sc, DuckConfig { depth_db: 10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 80.0, thresh_db: -30.0 })
+
+    assert bed.all_finite()
+    // Positive and negative depth_db normalize to the same attenuation magnitude.
+    for i in 0..bed.samples.len() {
+        assert bed.samples[i].to_bits() == pos_bed.samples[i].to_bits()
+    }
+
+    let before = measure_rms_f64(bed.samples.view_of(), 2400, 7200)
+    let during = measure_rms_f64(bed.samples.view_of(), 14400, 21600)
+    let after = measure_rms_f64(bed.samples.view_of(), 48000, 55200)
+    let drop_db = linear_to_db(during) - linear_to_db(before)
+    let rec_db = (linear_to_db(after) - linear_to_db(before)).abs()
+    assert (before - 0.5).abs() < 1.0e-4
+    assert drop_db < -9.0 && drop_db > -10.5
+    assert rec_db < 0.35
+    // On a constant 0.5 bed, every step is purely the smoothed gain envelope (no clicks).
+    assert max_channel_step(bed.samples.view_of()) < 0.005
+
+    // Zero and non-finite depths are exact no-ops.
+    for bad_depth in [0.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let untouched = audio.Buffer { sample_rate: sr, samples: Vec.filled(4800 * 2, 0.5f32) }
+        duck_by_lookahead(mut untouched, sc, DuckConfig { depth_db: bad_depth, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 80.0, thresh_db: -30.0 })
+        for x in untouched.samples {
+            assert x.to_bits() == 0.5f32.to_bits()
+        }
+    }
+
+    // Mismatched sidechain sample rate (24 kHz -> 48 kHz bed) still ducks cleanly via DuckConfig.
+    let sc_24 = audio.Buffer.silent(24000u32, 28800u64)
+    let burst_24 = synthesize_sine_stereo(24000u32, 0.3, 440.0, db_to_linear(-6.0))
+    mix_region(mut sc_24, burst_24, MixRegionSpec { destination_start_ns: ms(200), source_out_ns: ms(300), fade_in_ms: 4.0, fade_out_ms: 4.0 })
+    let bed_24 = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+    duck_by_lookahead(mut bed_24, sc_24, DuckConfig { depth_db: -10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 80.0, thresh_db: -30.0 })
+    assert bed_24.all_finite()
+    let during_24 = measure_rms_f64(bed_24.samples.view_of(), 14400, 21600)
+    assert linear_to_db(during_24) - linear_to_db(0.5) < -8.5
+    assert max_channel_step(bed_24.samples.view_of()) < 0.005
+}
+
+test "audio.mix_duck: mismatched-rate sidechain linearly interpolates between frames" {
+    // Exact dyadic values at 24 kHz -> 48 kHz (ratio 0.5) must match a pre-interpolated 48 kHz
+    // sidechain bit-for-bit, including the clamped final frame and past-end silence.
+    let sc_24 = audio.Buffer {
+        sample_rate: 24000u32,
+        samples: [0.0f32, 0.0, 1.0, 0.5, 0.0, 1.0, 0.5, 0.5],
+    }
+    let sc_48 = audio.Buffer {
+        sample_rate: 48000u32,
+        samples: [
+            0.0f32, 0.0, 0.5, 0.25, 1.0, 0.5, 0.5, 0.75,
+            0.0, 1.0, 0.25, 0.75, 0.5, 0.5, 0.5, 0.5,
+        ],
+    }
+    let bed_24 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(10 * 2, 1.0f32) }
+    let bed_48 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(10 * 2, 1.0f32) }
+    let fast_duck = DuckOptions { depth_db: -12.0, attack_ms: 0.1, release_ms: 1.0, threshold_db: -40.0 }
+    duck_by(mut bed_24, sc_24, fast_duck)
+    duck_by(mut bed_48, sc_48, fast_duck)
+
+    // Frame 1 (pos = 0.5) sees (0.5, 0.25) instead of nearest-sample (0.0, 0.0), so it ducks.
+    assert bed_24.samples[0].to_bits() == 1.0f32.to_bits()
+    assert bed_24.samples[2] < 0.99f32
+    for i in 0..bed_24.samples.len() {
+        assert bed_24.samples[i].to_bits() == bed_48.samples[i].to_bits()
+    }
+
+    // Non-integer ratio (44.1 kHz -> 48 kHz) and downsampling (96 kHz -> 48 kHz) stay finite.
+    let sc_44 = audio.Buffer { sample_rate: 44100u32, samples: [0.0f32, 0.0, 0.8, 0.8, 0.2, 0.2] }
+    let bed_44 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(8 * 2, 0.5f32) }
+    let rate_duck = DuckOptions { depth_db: -8.0, attack_ms: 0.1, release_ms: 1.0, threshold_db: -40.0 }
+    duck_by(mut bed_44, sc_44, rate_duck)
+    assert bed_44.all_finite()
+    assert bed_44.samples[2] < 0.5f32
+
+    let sc_96 = audio.Buffer { sample_rate: 96000u32, samples: [0.0f32, 0.0, 0.9, 0.9, 1.0, 1.0, 0.0, 0.0] }
+    let bed_96 = audio.Buffer { sample_rate: 48000u32, samples: Vec.filled(4 * 2, 0.5f32) }
+    duck_by(mut bed_96, sc_96, rate_duck)
+    assert bed_96.all_finite()
+    assert bed_96.samples[2] < 0.5f32
+}
+
+test "audio.mix_reverb: FDN and convolver produce decaying finite tails and vanish when send is off" {
+    let sr = 48000u32
+    let burst = synthesize_sine_stereo(sr, 0.05, 440.0, 0.5)
+    let cfg = AuxReverbConfig { decay_s: 0.6, predelay_ms: 10.0, early_level: 0.25, flush_tail: true }
+
+    let wet = run_fdn_interleaved(burst.samples.view_of(), sr, cfg, true)
+    assert wet.all_finite()
+    assert wet.frames() > burst.frames() + 24000u64
+    let early_rms = measure_rms_f64(wet.samples.view_of(), 3000, 9000)
+    let late_rms = measure_rms_f64(wet.samples.view_of(), 20000, 28000)
+    assert early_rms > 1.0e-3
+    assert late_rms < early_rms * 0.5
+    let last = (wet.frames() - 1) * 2
+    assert wet.samples[last].abs() < 1.0e-5
+    assert wet.samples[last + 1].abs() < 1.0e-5
+
+    let trimmed = run_fdn_interleaved(burst.samples.view_of(), sr, cfg, false)
+    assert trimmed.frames() == burst.frames()
+    assert trimmed.all_finite()
+
+    let empty_in: Vec<f32> = []
+    assert run_fdn_interleaved(empty_in.view_of(), sr, cfg, true).frames() == 0u64
+
+    // Direct StereoConvolver wrapper: decaying two-tap IR, tail toggle, and empty IR guard.
+    let ir = audio.Buffer.silent(sr, 4800u64)
+    ir.samples[480 * 2] = 0.6
+    ir.samples[480 * 2 + 1] = 0.6
+    ir.samples[3600 * 2] = 0.1
+    ir.samples[3600 * 2 + 1] = 0.1
+    let conv_tail = convolve_stereo_interleaved(burst.samples.view_of(), ir, sr, true)
+    assert conv_tail.all_finite()
+    assert conv_tail.frames() == burst.frames() + ir.frames() - 1u64
+    let conv_early = measure_rms_f64(conv_tail.samples.view_of(), 600, 2400)
+    let conv_late = measure_rms_f64(conv_tail.samples.view_of(), 3800, 5600)
+    assert conv_early > conv_late * 3.0
+    let conv_cut = convolve_stereo_interleaved(burst.samples.view_of(), ir, sr, false)
+    assert conv_cut.frames() == burst.frames()
+    let conv_empty = convolve_stereo_interleaved(burst.samples.view_of(), audio.Buffer.silent(sr, 0), sr, true)
+    assert conv_empty.frames() == burst.frames()
+    assert_bit_silent(conv_empty)
+
+    // MixGraph: active send adds a decaying tail; zero or non-finite sends vanish bit-identically.
+    let clip = synthesize_sine_stereo(sr, 0.15, 440.0, 0.35)
+    let b_on = bounce_music_send(sr, cfg, clip, 0.0, 0.7, 0.0)
+    assert b_on.buffer.all_finite()
+    assert b_on.buffer.frames() > 19200u64 + 20000u64
+    let m_early = measure_rms_f64(b_on.buffer.samples.view_of(), 10500, 16500)
+    let m_late = measure_rms_f64(b_on.buffer.samples.view_of(), 30000, 40000)
+    assert m_early > 1.0e-3
+    assert m_late < m_early * 0.5
+
+    let b_off = bounce_music_send(sr, cfg, clip, 0.0, 0.0, 0.0)
+    let b_nan = bounce_music_send(sr, cfg, clip, std.f32.NAN, std.f32.NAN, -1.0)
+    assert b_off.buffer.frames() == 19200u64
+    assert b_nan.buffer.frames() == 19200u64
+    // After the 50..200 ms burst ends (frame 9600), zero-send output is strictly silent.
+    for fi in 9600..19200 {
+        assert b_off.buffer.samples[fi * 2].to_bits() == 0u32
+        assert b_off.buffer.samples[fi * 2 + 1].to_bits() == 0u32
+    }
+    for i in 0..b_off.buffer.samples.len() {
+        assert b_off.buffer.samples[i].to_bits() == b_nan.buffer.samples[i].to_bits()
+    }
+}
+
+priv fn centered_impulse_ir(sr: u32, left: f32, right: f32) -> audio.Buffer {
+    let frames = (sr / 50u32).to_u64() // 20 ms: keeps sinc taps well inside zero-padded edges.
+    let ir = audio.Buffer.silent(sr, frames)
+    let mid = (frames / 2u64) * 2u64
+    ir.samples[mid] = left
+    ir.samples[mid + 1u64] = right
+    move ir
+}
+
+test "audio.mix_reverb: convolve_stereo_interleaved preserves IR gain across sample rates" {
+    let dst_sr = 48000u32
+    let gain_l = 0.75f32
+    let gain_r = 0.5f32
+    let unit_in: [f32; 2] = [1.0, 1.0]
+    // 0.1 s (4800 frames) of 440 Hz; [1440, 3840) is 22 exact cycles past the 20 ms IR.
+    let tone = synthesize_sine_stereo(dst_sr, 0.1, 440.0, 0.5)
+    let ir_48 = centered_impulse_ir(dst_sr, gain_l, gain_r)
+    let ref_tone = convolve_stereo_interleaved(tone.samples.view_of(), ir_48, dst_sr, true)
+    let ref_rms = measure_rms_f64(ref_tone.samples.view_of(), 1440, 3840)
+
+    for ir_sr in [24000u32, 44100u32, 96000u32] {
+        let ir = centered_impulse_ir(ir_sr, gain_l, gain_r)
+        let dc_wet = convolve_stereo_interleaved(unit_in, ir, dst_sr, true)
+        assert dc_wet.sample_rate == dst_sr
+        assert dc_wet.all_finite()
+        let sum_l = 0.0f64
+        let sum_r = 0.0f64
+        for fi in 0..dc_wet.frames() {
+            sum_l = sum_l + dc_wet.samples[fi * 2u64].to_f64()
+            sum_r = sum_r + dc_wet.samples[fi * 2u64 + 1u64].to_f64()
+        }
+        assert linear_to_db(sum_l / gain_l.to_f64()).abs() < 0.1
+        assert linear_to_db(sum_r / gain_r.to_f64()).abs() < 0.1
+
+        let tone_wet = convolve_stereo_interleaved(tone.samples.view_of(), ir, dst_sr, true)
+        assert tone_wet.sample_rate == dst_sr
+        assert tone_wet.all_finite()
+        let wet_rms = measure_rms_f64(tone_wet.samples.view_of(), 1440, 3840)
+        assert (linear_to_db(wet_rms) - linear_to_db(ref_rms)).abs() < 0.1
+    }
+
+    // Matching sample rate (48 kHz -> 48 kHz) stays bit-identical to direct StereoConvolver.
+    let ir_l: Vec<f32> = Vec.with_capacity(ir_48.frames())
+    let ir_r: Vec<f32> = Vec.with_capacity(ir_48.frames())
+    for fi in 0..ir_48.frames() {
+        ir_l.push(ir_48.samples[fi * 2u64])
+        ir_r.push(ir_48.samples[fi * 2u64 + 1u64])
+    }
+    let in_l: Vec<f32> = Vec.with_capacity(tone.frames())
+    let in_r: Vec<f32> = Vec.with_capacity(tone.frames())
+    for fi in 0..tone.frames() {
+        in_l.push(tone.samples[fi * 2u64])
+        in_r.push(tone.samples[fi * 2u64 + 1u64])
+    }
+    let direct_conv = audio.StereoConvolver.from_stereo(ir_l.view_of(), ir_r.view_of(), 0u64)
+    let direct = direct_conv.process_buffer(in_l.view_of(), in_r.view_of(), true)
+    assert ref_tone.sample_rate == dst_sr
+    assert ref_tone.samples.len() == direct.samples.len()
+    for i in 0..direct.samples.len() {
+        assert ref_tone.samples[i].to_bits() == direct.samples[i].to_bits()
+    }
+
+    // 1-frame 192 kHz IR rounds to 0 frames at 48 kHz: returns a silent buffer of in_frames.
+    assert audio.resampled_frames(1u64, 192000u32, dst_sr) == 0u64
+    let tiny_ir = audio.Buffer { sample_rate: 192000u32, samples: [1.0f32, -0.5f32] }
+    for keep_tail in [true, false] {
+        let silent = convolve_stereo_interleaved(tone.samples.view_of(), tiny_ir, dst_sr, keep_tail)
+        assert silent.sample_rate == dst_sr
+        assert silent.frames() == tone.frames()
+        assert_bit_silent(silent)
+    }
+}
+
+test "audio.mix: default MixGraph.new and disabled or non-finite room tone stay strictly bit-silent" {
+    let sr = 48000u32
+    let mg = MixGraph.new(ms(200), sr)
+    assert mg.room_tone_dbfs.is_none()
+    let b = mg.bounce_report()
+    assert b.buffer.frames() == 9600u64
+    assert_bit_silent(b.buffer)
+    assert b.report.voice_rms_dbfs == -120.0
+    assert b.report.foley_rms_dbfs == -120.0
+    assert b.report.music_rms_dbfs == -120.0
+    assert b.report.clipped_samples == 0u64
+
+    // Enabling reverb sends with no stems still stays strictly bit-silent with no tail extension.
+    let mg_rev = MixGraph.new(ms(200), sr)
+    mg_rev.set_reverb_sends(0.8, 0.8, 0.8)
+    let b_rev = mg_rev.bounce_report()
+    assert b_rev.buffer.frames() == 9600u64
+    assert_bit_silent(b_rev.buffer)
+
+    // Floor boundary (-90 dBFS) and non-finite room_tone_dbfs values never inject noise or NaN.
+    for rt in [-120.0f32, -90.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let m = MixGraph.new(ms(100), sr)
+        m.room_tone_dbfs = .Some(rt)
+        let out = m.bounce_report()
+        assert out.buffer.frames() == 4800u64
+        assert_bit_silent(out.buffer)
+    }
+}
+test "audio.mix_duck: NaN/Inf sidechain samples never poison envelope and bad params stay safe" {
+    let sr = 48000u32
+    let frames = 24000u64 // 0.5 s
+    let burst = synthesize_sine_stereo(sr, 0.2, 440.0, db_to_linear(-6.0))
+
+    // A single NaN or +-Inf sample before a valid burst must not freeze/poison env_sq.
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let sc = audio.Buffer.silent(sr, frames)
+        mix_region(mut sc, burst, MixRegionSpec { destination_start_ns: ms(100), source_out_ns: ms(200), fade_in_ms: 4.0, fade_out_ms: 4.0 })
+        sc.samples[1000] = bad
+        sc.samples[1001] = bad
+        let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+        duck_by_lookahead(mut bed, sc, DuckConfig { depth_db: -10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 60.0, thresh_db: -30.0 })
+        assert bed.all_finite()
+        let during = measure_rms_f64(bed.samples.view_of(), 7200, 12000)
+        assert linear_to_db(during) - linear_to_db(0.5) < -9.0
+
+        // Mismatched-rate linear interpolation also ignores NaN/+-Inf neighbors without poisoning.
+        let sc_24 = audio.Buffer.silent(24000u32, frames / 2)
+        let burst_24 = synthesize_sine_stereo(24000u32, 0.2, 440.0, db_to_linear(-6.0))
+        mix_region(mut sc_24, burst_24, MixRegionSpec { destination_start_ns: ms(100), source_out_ns: ms(200), fade_in_ms: 4.0, fade_out_ms: 4.0 })
+        sc_24.samples[4] = bad
+        let bed_24 = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+        duck_by(mut bed_24, sc_24, DuckOptions { depth_db: -10.0, attack_ms: 6.0, release_ms: 60.0, threshold_db: -30.0 })
+        assert bed_24.all_finite()
+        let during_24 = measure_rms_f64(bed_24.samples.view_of(), 7200, 12000)
+        assert linear_to_db(during_24) - linear_to_db(0.5) < -8.5
+    }
+
+    // Non-finite thresh_db is an exact no-op.
+    let sc_ok = audio.Buffer.silent(sr, frames)
+    mix_region(mut sc_ok, burst, MixRegionSpec { destination_start_ns: ms(50), source_out_ns: ms(200), fade_in_ms: 4.0, fade_out_ms: 4.0 })
+    for bad_th in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(2400 * 2, 0.5f32) }
+        duck_by_lookahead(mut bed, sc_ok, DuckConfig { depth_db: -10.0, lookahead_ms: 8.0, attack_ms: 6.0, release_ms: 60.0, thresh_db: bad_th })
+        for x in bed.samples { assert x.to_bits() == 0.5f32.to_bits() }
+    }
+
+    // Huge or +Inf lookahead_ms never overflows u64 (fi + la_frames) and probes past-end silence.
+    for huge_la in [1.0e30f32, std.f32.MAX, std.f32.INFINITY] {
+        let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(512 * 2, 0.5f32) }
+        duck_by_lookahead(mut bed, sc_ok, DuckConfig { depth_db: -10.0, lookahead_ms: huge_la, attack_ms: 6.0, release_ms: 60.0, thresh_db: -30.0 })
+        for x in bed.samples { assert x.to_bits() == 0.5f32.to_bits() }
+    }
+
+    // Negative, -Inf, and NaN lookahead_ms clamp to 0 ms (bit-identical to 0.0).
+    let ref_zero = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+    duck_by_lookahead(mut ref_zero, sc_ok, DuckConfig { depth_db: -10.0, lookahead_ms: 0.0, attack_ms: 6.0, release_ms: 60.0, thresh_db: -30.0 })
+    for neg_la in [-5.0f32, std.f32.NEG_INFINITY, std.f32.NAN] {
+        let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+        duck_by_lookahead(mut bed, sc_ok, DuckConfig { depth_db: -10.0, lookahead_ms: neg_la, attack_ms: 6.0, release_ms: 60.0, thresh_db: -30.0 })
+        for i in 0..bed.samples.len() {
+            assert bed.samples[i].to_bits() == ref_zero.samples[i].to_bits()
+        }
+    }
+
+    // Non-finite or negative det_attack_ms, attack_ms, and release_ms stay finite and still duck.
+    for bad_ms in [-10.0f32, std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let bed = audio.Buffer { sample_rate: sr, samples: Vec.filled(frames * 2, 0.5f32) }
+        duck_by_impl(mut bed, sc_ok, DuckSpec {
+            depth_db: 10.0,
+            lookahead_ms: 4.0,
+            det_attack_ms: bad_ms,
+            attack_ms: bad_ms,
+            release_ms: bad_ms,
+            thresh_db: -30.0,
+        })
+        assert bed.all_finite()
+        let during = measure_rms_f64(bed.samples.view_of(), 4800, 9600)
+        assert linear_to_db(during) - linear_to_db(0.5) < -8.0
+    }
+}
+
+test "audio.mix_duck: active_rms_dbfs, level_active_rms, and synthesize_sine_stereo guard non-finite inputs" {
+    let sr = 48000u32
+    let clean = synthesize_sine_stereo(sr, 0.1, 440.0, 0.25)
+    let clean_rms = active_rms_dbfs(clean)
+    assert std.f32.is_finite(clean_rms) && clean_rms > -16.0 && clean_rms < -14.0
+
+    // Single NaN or +-Inf frame must not poison active_rms_dbfs to +Inf or NaN.
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let only_bad = audio.Buffer { sample_rate: sr, samples: [bad, bad, bad, bad] }
+        assert active_rms_dbfs(only_bad) == -120.0
+
+        let mixed = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+        mixed.samples[0] = bad
+        mixed.samples[1] = bad
+        let r = active_rms_dbfs(mixed)
+        assert std.f32.is_finite(r) && (r - clean_rms).abs() < 0.05
+
+        // Non-finite target_dbfs is an exact no-op.
+        let lv = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+        level_active_rms(mut lv, bad)
+        for i in 0..lv.samples.len() {
+            assert lv.samples[i].to_bits() == clean.samples[i].to_bits()
+        }
+    }
+
+    // Extreme finite target_dbfs clamps cleanly to +-18 dB without overflowing to NaN/Inf.
+    let hi = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+    let hi_ref = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+    level_active_rms(mut hi, std.f32.MAX)
+    level_active_rms(mut hi_ref, clean_rms + 24.0)
+    assert hi.all_finite()
+    for i in 0..hi.samples.len() { assert hi.samples[i].to_bits() == hi_ref.samples[i].to_bits() }
+
+    let lo = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+    let lo_ref = audio.Buffer { sample_rate: sr, samples: clean.samples.clone() }
+    level_active_rms(mut lo, -std.f32.MAX)
+    level_active_rms(mut lo_ref, clean_rms - 24.0)
+    assert lo.all_finite()
+    for i in 0..lo.samples.len() { assert lo.samples[i].to_bits() == lo_ref.samples[i].to_bits() }
+
+    // Non-finite, non-positive, or overflowing durations return an empty buffer without trapping.
+    for bad_dur in [-1.0f64, 0.0f64, std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 1.0e12f64, 1.0e300f64] {
+        let empty = synthesize_sine_stereo(sr, bad_dur, 440.0, 0.5)
+        assert empty.samples.is_empty() && empty.sample_rate == sr
+    }
+
+    // Non-finite freq_hz, overflowing TAU*freq_hz, or non-finite amplitude emit bit-silent frames.
+    for bad_f in [std.f64.NAN, std.f64.INFINITY, std.f64.NEG_INFINITY, 1.0e308] {
+        let sil = synthesize_sine_stereo(sr, 0.01, bad_f, 0.5)
+        assert sil.frames() == 480u64
+        assert_bit_silent(sil)
+    }
+    for bad_a in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY] {
+        let sil = synthesize_sine_stereo(sr, 0.01, 440.0, bad_a)
+        assert sil.frames() == 480u64
+        assert_bit_silent(sil)
+    }
+    // Overflowing phase (w finite, w * i = +Inf) never produces NaN.
+    let huge_f = synthesize_sine_stereo(sr, 0.01, 1.0e307, 0.5)
+    assert huge_f.frames() == 480u64 && huge_f.all_finite()
+}
+
+test "audio.mix_duck: sc_sr > t_sr box-RMS catches narrow odd-sample transients" {
+    let t_sr = 24000u32
+    let sc_sr = 48000u32
+    let t_frames = 4800u64 // 0.2 s
+    let sc_frames = t_frames * 2
+
+    // Place full-scale spikes strictly on odd 48 kHz frames; point/linear sampling at 2*fi would miss all of them.
+    let sc = audio.Buffer.silent(sc_sr, sc_frames)
+    for fi in 600..3000 {
+        let si = fi * 2 + 1
+        sc.samples[si * 2] = 1.0
+        sc.samples[si * 2 + 1] = 1.0
+    }
+    // Also inject a NaN and +Inf inside the high-rate sidechain; they must be treated as silence.
+    sc.samples[10] = std.f32.NAN
+    sc.samples[11] = std.f32.INFINITY
+
+    let bed = audio.Buffer { sample_rate: t_sr, samples: Vec.filled(t_frames * 2, 0.5f32) }
+    duck_by(mut bed, sc, DuckOptions { depth_db: -10.0, attack_ms: 2.0, release_ms: 40.0, threshold_db: -30.0 })
+    assert bed.all_finite()
+    let during = measure_rms_f64(bed.samples.view_of(), 1200, 2800)
+    assert linear_to_db(during) - linear_to_db(0.5) < -9.0
+
+    // Non-integer ratio (96 kHz -> 44.1 kHz) constant signal matches exact power and stays finite.
+    let dc_sc = audio.Buffer { sample_rate: 96000u32, samples: Vec.filled(4000 * 2, 0.5f32) }
+    let p_mid = sidechain_box_power(dc_sc.samples.view_of(), 4000u64, 100u64, 96000.0 / 44100.0)
+    assert std.f64.abs(p_mid - 0.25) < 1.0e-12
+    // Past-end probe returns exact 0.0.
+    assert sidechain_box_power(dc_sc.samples.view_of(), 4000u64, 5000u64, 96000.0 / 44100.0) == 0.0
+}
+
+test "audio.casts: finite-but-huge and non-finite f64-to-u64 casts never overflow or trap" {
+    assert audio_f64_to_u64_sat(std.f64.NAN) == 0u64
+    assert audio_f64_to_u64_sat(std.f64.NEG_INFINITY) == 0u64
+    assert audio_f64_to_u64_sat(-1.0) == 0u64
+    assert audio_f64_to_u64_sat(-0.0) == 0u64
+    assert audio_f64_to_u64_sat(0.0) == 0u64
+    assert audio_f64_to_u64_sat(42.9) == 42u64
+    assert audio_f64_to_u64_sat(18446744073709549568.0) == 18446744073709549568u64
+    assert audio_f64_to_u64_sat(18446744073709551616.0) == std.u64.MAX
+    assert audio_f64_to_u64_sat(1.0e300) == std.u64.MAX
+    assert audio_f64_to_u64_sat(std.f64.INFINITY) == std.u64.MAX
+
+    // Ensemble voices handle huge finite start_s, end_s, hz, and drum time_s/decay_s (48 kHz and 44.1 kHz).
+    let base = Swell { start_s: 0.01, crest_s: 0.04, end_s: 0.08, hz: 220.0, level_db: -6.0 }
+    let e48 = Ensemble.new(20_000_000u64)
+    e48.bow(Swell { start_s: 1.0e30, crest_s: 2.0e30, end_s: 3.0e30, ..base })
+    e48.bow(Swell { hz: 1.0e30, ..base })
+    e48.sing(Swell { hz: 1.0e30, ..base }, .A, .O)
+    e48.brass(Swell { start_s: 0.0, crest_s: 1.0, end_s: 1.0e30, ..base }, 0.0, 0.2)
+    e48.bronze(Swell { start_s: 1.0e30, crest_s: 2.0e30, end_s: 3.0e30, ..base })
+    e48.drum(1.0e30, 65.0, 0.1, -6.0)
+    e48.drum(std.f64.INFINITY, 65.0, 0.1, -6.0)
+    e48.drum(0.0, 65.0, std.f32.INFINITY, -6.0)
+    e48.drum(0.0, 65.0, 0.1, std.f32.NAN)
+
+    let e44 = Ensemble.new_at_sr(20_000_000u64, 44100u32)
+    // start_s = 1e12 fits in 48 kHz u64 frames, yet overflows u64 nanoseconds in add_48k_to_track.
+    e44.sing(Swell { start_s: 1.0e12, crest_s: 1.0e12 + 0.02, end_s: 1.0e12 + 0.05, ..base }, .A, .O)
+    e44.drum(1.0e12, 65.0, 0.1, -6.0)
+    e44.drum(0.0, 65.0, 1.0e30, -6.0)
+    add_48k_to_track(mut e44.track, [0.5f32, 0.5f32], 1.0e30)
+    add_48k_to_track(mut e44.track, [0.5f32, 0.5f32], -1.0)
+    add_48k_to_track(mut e44.track, [0.5f32, 0.5f32], std.f64.NAN)
+    for v in e44.track.samples { assert std.f32.is_finite(v) }
+
+    // AudioSpectrum.log_bands handles extreme high_hz, tiny/non-finite bin_hz, and empty power.
+    let spec = AudioSpectrum.new(64)
+    spec.bin_hz = 1.0e-300
+    let bands: [f32; 4] = [1.0; 4]
+    spec.log_bands(1.0, 3.0e38, mut bands)
+    for v in bands { assert v == 0.0 }
+    spec.bin_hz = std.f64.NAN
+    spec.log_bands(1.0, 1000.0, mut bands)
+    for v in bands { assert v == 0.0 }
+    spec.bin_hz = std.f64.INFINITY
+    spec.log_bands(1.0, 1000.0, mut bands)
+    for v in bands { assert v == 0.0 }
+    spec.bin_hz = 100.0
+    spec.power[1] = 0.25
+    spec.log_bands(1.0e-30, 3.0e38, mut bands)
+    for v in bands { assert std.f32.is_finite(v) }
+    spec.power.clear()
+    spec.log_bands(20.0, 2000.0, mut bands)
+    for v in bands { assert v == 0.0 }
+
+    // estimate_f0_hz guards subnormal/tiny positive min_hz and max_hz where sr / hz overflows u64.
+    let mono: [f32; 64] = [0.0; 64]
+    assert estimate_f0_hz(mono, 48000u32, 1.0e-308, 1.0e-300) == 0.0
+    assert estimate_f0_hz(mono, 48000u32, 1.0e-300, 1000.0) == 0.0
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_audio_analysis_zero_alloc(
+    mut spec: AudioSpectrum,
+    env: AudioEnvelope,
+    buf: audio.Buffer,
+    mut bands: [f32],
+) -> f32 {
+    spec.at(buf, ms(50))
+    spec.log_bands(80.0, 4000.0, mut bands)
+    let lv = env.at(buf, ms(50))
+    let lin = db_to_linear(-6.0)
+    let db = linear_to_db(lin.to_f64())
+    lv.rms + lv.peak + bands[0] + lin + db * 0.01
+}
+
+test "budget: audio analysis and dB helpers allocate 0 heap bytes" {
+    let buf = synthesize_sine_stereo(48000u32, 0.1, 440.0, 0.5)
+    let spec = AudioSpectrum.new(64)
+    let env = envelope(buf, 5.0, 50.0)
+    let bands: [f32; 4] = [0.0; 4]
+    let sum = sample_audio_analysis_zero_alloc(mut spec, env, buf, mut bands)
+    assert std.f32.is_finite(sum)
+}
+
+test "audio.mix: 2-bus bounce_report honors graph sample_rate when foley rate differs or is 0" {
+    // Mismatched foley rate (24 kHz inside a 48 kHz graph) resamples to graph sample_rate.
+    let mg = MixGraph.new(ms(200), 48000u32)
+    mg.early_reflections_mix = 0.0
+    mg.foley = audio.sfx.Track.new(ms(200), 24000u32)
+    mg.foley.mix_buffer(synthesize_sine_stereo(24000u32, 0.2, 440.0, 0.2), 0, 0.0)
+    let b = mg.bounce_report()
+    assert b.buffer.sample_rate == 48000u32
+    assert b.buffer.frames() == 9600u64
+    assert b.buffer.all_finite()
+    assert measure_rms_f64(b.buffer.samples.view_of(), 2400, 7200) > 0.05
+
+    // Zero foley.sample_rate inherits the graph's sample_rate and still mixes voice.
+    let mg0 = MixGraph.new(ms(200), 24000u32)
+    mg0.early_reflections_mix = 0.0
+    mg0.foley.sample_rate = 0u32
+    mg0.voice = synthesize_sine_stereo(24000u32, 0.2, 440.0, 0.2)
+    let b0 = mg0.bounce_report()
+    assert b0.buffer.sample_rate == 24000u32
+    assert b0.buffer.frames() == 4800u64
+    assert b0.buffer.all_finite()
+    assert measure_rms_f64(b0.buffer.samples.view_of(), 1200, 3600) > 0.05
+
+    // bounce_studio_mix normalizes a zero foley.sample_rate instead of dropping voice.
+    let f0 = audio.sfx.Track.new(ms(200), 48000u32)
+    f0.sample_rate = 0u32
+    let v = synthesize_sine_stereo(48000u32, 0.2, 440.0, 0.2)
+    let bs = bounce_studio_mix(v, mut f0, StudioMixOptions { early_reflections_mix: 0.0 })
+    assert bs.buffer.sample_rate == 48000u32
+    assert bs.buffer.frames() == 9600u64
+    assert bs.buffer.all_finite()
+    assert measure_rms_f64(bs.buffer.samples.view_of(), 2400, 7200) > 0.05
+}
+
+test "audio.mix: 2-bus bounce_report grows to duration_ns and longer or resampled voice" {
+    let sr = 48000u32
+
+    // Shorter foley than duration_ns pads output out to duration_ns.
+    let mg_short = MixGraph.new(ms(300), sr)
+    mg_short.early_reflections_mix = 0.0
+    mg_short.foley = audio.sfx.Track.new(ms(100), sr)
+    mg_short.foley.mix_buffer(synthesize_sine_stereo(sr, 0.1, 330.0, 0.2), 0, 0.0)
+    let b_short = mg_short.bounce_report()
+    assert b_short.buffer.sample_rate == sr
+    assert b_short.buffer.frames() == 14400u64
+    assert b_short.buffer.all_finite()
+    assert measure_rms_f64(b_short.buffer.samples.view_of(), 600, 4200) > 0.05
+    assert measure_rms_f64(b_short.buffer.samples.view_of(), 6000, 14000) == 0.0
+
+    // Longer same-rate voice extends past foley and duration_ns without truncation.
+    let mg_v = MixGraph.new(ms(100), sr)
+    mg_v.early_reflections_mix = 0.0
+    mg_v.voice = synthesize_sine_stereo(sr, 0.3, 440.0, 0.2)
+    let b_v = mg_v.bounce_report()
+    assert b_v.buffer.sample_rate == sr
+    assert b_v.buffer.frames() == 14400u64
+    assert b_v.buffer.all_finite()
+    assert measure_rms_f64(b_v.buffer.samples.view_of(), 7200, 12000) > 0.05
+
+    // 24 kHz voice with fewer raw frames (7200 < 9600) still extends when resampled (14400).
+    let mg_vr = MixGraph.new(ms(200), sr)
+    mg_vr.early_reflections_mix = 0.0
+    mg_vr.voice = synthesize_sine_stereo(24000u32, 0.3, 440.0, 0.2)
+    let b_vr = mg_vr.bounce_report()
+    assert b_vr.buffer.sample_rate == sr
+    assert b_vr.buffer.frames() == 14400u64
+    assert b_vr.buffer.all_finite()
+    assert measure_rms_f64(b_vr.buffer.samples.view_of(), 10500, 13500) > 0.05
+
+    // Silent longer voice does not extend the bounce, matching the aux path.
+    let mg_sil = MixGraph.new(ms(100), sr)
+    mg_sil.voice = audio.Buffer.silent(sr, 14400u64)
+    let b_sil = mg_sil.bounce_report()
+    assert b_sil.buffer.frames() == 4800u64
+    assert_bit_silent(b_sil.buffer)
+
+    // Normal MixGraph.new 2-bus bounce keeps the direct path and stays bit-identical.
+    let mg_ok = MixGraph.new(ms(200), sr)
+    mg_ok.foley.mix_buffer(synthesize_sine_stereo(sr, 0.2, 330.0, 0.2), 0, 0.0)
+    mg_ok.add_voice(synthesize_sine_stereo(sr, 0.1, 240.0, 0.18), ms(40), 0, ms(100), 0.0)
+    let v_ref = audio.Buffer { sample_rate: sr, samples: mg_ok.voice.samples.clone() }
+    let f_ref = audio.sfx.Track { sample_rate: sr, samples: mg_ok.foley.samples.clone(), rng: mg_ok.foley.rng }
+    let ref_b = bounce_studio_mix(v_ref, mut f_ref, StudioMixOptions {
+        duck: mg_ok.duck,
+        target_lufs: mg_ok.target_lufs,
+        max_dbtp: mg_ok.max_dbtp,
+        room_tone_dbfs: mg_ok.room_tone_dbfs,
+        early_reflections_mix: mg_ok.early_reflections_mix,
+    })
+    let got_b = mg_ok.bounce_report()
+    assert mg_ok.music.frames() == 9600u64
+    assert got_b.buffer.sample_rate == ref_b.buffer.sample_rate
+    assert got_b.buffer.samples.len() == ref_b.buffer.samples.len()
+    for i in 0..got_b.buffer.samples.len() {
+        assert got_b.buffer.samples[i].to_bits() == ref_b.buffer.samples[i].to_bits()
+    }
+}

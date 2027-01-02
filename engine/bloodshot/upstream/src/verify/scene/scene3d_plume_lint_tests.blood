@@ -1,0 +1,339 @@
+/// Tests for non-macOS `Scene3D` Metal-only advisories covering cryo fields,
+/// volume exclusion boxes, extended plume fields, and `MatExt` weft words 53-54.
+namespace bloodshot
+
+priv fn plume_lint_scene() -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 32.0, focus_distance: 2.0 },
+        Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 },
+    )
+    s
+}
+
+test "bloodshot.verify: flags Metal-only cryo, plume exclude box, and extended plume fields" {
+    let panel = MeshId { index: 0u32 }
+
+    // Plain legacy plume is supported on Linux/Windows and stays quiet (including -0.0 slots).
+    let plain = plume_lint_scene()
+    plain.plume(panel, Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.5, height: 1.5, age_s: 0.25 })
+    assert scene3d_metal_only_bits(plain) == 0u32
+    let pbase = CAM_WORDS
+    let ext_slots: [u64; 17] = [
+        PLUME_SOLVER_FLAGS, PLUME_RENDER_MODE, PLUME_CURL_DETAIL, PLUME_DROPLET_UM,
+        PLUME_SETTLING_SPEED, PLUME_EXPANSION, PLUME_FLAME_TEMP_K, PLUME_CHEMILUMINESCENCE,
+        PLUME_VISCOSITY,
+        PLUME_BOUNDS_X, PLUME_BOUNDS_Y, PLUME_BOUNDS_Z, PLUME_BOUNDS_ENABLED,
+        PLUME_BOUNDS_HX, PLUME_BOUNDS_HY, PLUME_BOUNDS_HZ, PLUME_BOUNDS_FEATHER,
+    ]
+    for slot in ext_slots {
+        plain.params[pbase + slot] = -0.0f32
+        assert scene3d_metal_only_bits(plain) == 0u32
+        plain.params[pbase + slot] = 1.0f32
+        assert scene3d_metal_only_bits(plain) == SKIP_PLUME_EXT
+        plain.params[pbase + slot] = 0.0f32
+    }
+
+    // For non-domain plume tags (resolution <= 0, e.g. exhaust/steam box), fuzz.w and surface.xy
+    // carry other fields and must not trigger SKIP_PLUME_EXT (matching src/linux/trace/scene_validate.h).
+    let aux = plume_lint_scene()
+    aux.plume(panel, Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.5, height: 1.5, age_s: 0.25 })
+    aux.params[pbase + PLUME_RESOLUTION] = PLUME_EXHAUST
+    aux.params[pbase + PLUME_SETTLING_SPEED] = 1.0f32
+    aux.params[pbase + PLUME_EXPANSION] = 1.0f32
+    aux.params[pbase + PLUME_FLAME_TEMP_K] = 1.0f32
+    aux.params[pbase + PLUME_CHEMILUMINESCENCE] = 1.0f32
+    aux.params[pbase + PLUME_VISCOSITY] = 1.0f32
+    for slot in PLUME_BOUNDS_X..INST_WORDS { aux.params[pbase + slot] = 1.0f32 }
+    assert scene3d_metal_only_bits(aux) == 0u32
+    aux.params[pbase + PLUME_SOLVER_FLAGS] = 1.0f32
+    assert scene3d_metal_only_bits(aux) == SKIP_PLUME_EXT
+
+    // Volume exclusion box sets SKIP_PLUME_EXCLUDE (even with non-zero angular_velocity in surface.xy).
+    let ex = plume_lint_scene()
+    ex.exclude_box(panel, VolumeExcludeBox {
+        pose: Transform3D {}, half_size: v3(0.5, 0.5, 0.5), feather: 0.1,
+        angular_velocity: v3(1.0, 2.0, 0.0),
+    })
+    assert scene3d_metal_only_bits(ex) == SKIP_PLUME_EXCLUDE
+
+    // Cryo jet and cryo shell both set SKIP_CRYO.
+    let cj = plume_lint_scene()
+    cj.cryo_jet(panel, CryoJet3D {
+        origin: v3(0.0, 0.0, 0.0), end: v3(0.0, 1.0, 0.0),
+        r_core: 0.05, r_sheath: 0.1, sigma_core: 1.0, sigma_sheath: 0.5,
+    })
+    assert scene3d_metal_only_bits(cj) == SKIP_CRYO
+    let cs = plume_lint_scene()
+    cs.cryo_shell(panel, CryoShell3D {
+        base: v3(0.0, 0.0, 0.0), top: v3(0.0, 1.0, 0.0),
+        radius: 0.2, thickness: 0.05, sigma_t: 1.0,
+    })
+    assert scene3d_metal_only_bits(cs) == SKIP_CRYO
+
+    // Warnings are empty on macOS and name the platform + feature on Linux and Windows.
+    let combo = SKIP_CRYO | SKIP_PLUME_EXCLUDE | SKIP_PLUME_EXT
+    assert scene3d_skipped_warnings(combo, 1u8).is_empty()
+    let lin = scene3d_skipped_warnings(combo, 0u8)
+    assert lin.len() == 3
+    assert lin[0].contains("Linux") && lin[0].contains("cryo") && lin[0].contains("DRAW_KIND_CRYO")
+    assert lin[1].contains("Linux") && lin[1].contains("exclusion") && lin[1].contains("PLUME_EXCLUDE_BOX")
+    assert lin[2].contains("Linux") && lin[2].contains("plume") && lin[2].contains("Metal")
+    let win = scene3d_skipped_warnings(combo, 2u8)
+    assert win.len() == 3 && win[0].contains("Windows") && win[1].contains("Windows") && win[2].contains("Windows")
+}
+
+test "bloodshot.verify: flags MatExt weft words 53-54 and scans past lens plus light_group" {
+    let panel = MeshId { index: 0u32 }
+    let s = plume_lint_scene()
+    s.mat_exts.data = Vec.filled<u32>(MAT_EXT_WORDS, 0u32)
+    // Words 53-54 (weft_finish, weft_anisotropy) now run on wgpu/WGSL; only sheer cover (word 56 low 16) flags.
+    s.mat_exts.data[54] = 0x8000_0000u32
+    assert scene3d_metal_only_bits(s) == 0u32
+    s.mat_exts.data[54] = std.f32.to_bits(0.5f32)
+    s.mat_exts.data[53] = 0x80FF_FFFFu32
+    assert scene3d_metal_only_bits(s) == 0u32
+    s.mat_exts.data[56] = 0x0000_0100u32
+    assert scene3d_metal_only_bits(s) == 0u32
+
+    // Early break must not stop after DRAW_KIND_LENS + light_group before seeing cryo/plume draws.
+    let all = plume_lint_scene()
+    let cloud = SphereCloud3D {}
+    cloud.push(v3(0.0, 0.0, 0.0), 0.1f32)
+    all.sphere_cloud(cloud, Transform3D {}, Material3D {})
+    let m = Map3D { index: 1u32 }
+    all.instance(panel, Transform3D {}, Material3D {
+        masks: MaterialMasks3D { clearcoat: m.r() }
+        weather: Weathering { ao_strength: 0.5 }
+        weave: Weave { cover_weft: 0.4 }
+    })
+    all.instance(panel, Transform3D {}, Material3D {})
+    let lens_base = all.params.len() - INST_WORDS
+    all.params[lens_base + INST_KIND] = DRAW_KIND_LENS
+    all.softbox(panel, v3(0.0, 2.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(1.0, 1.0, 1.0))
+    all.set_light_group(1u8)
+    all.cryo_shell(panel, CryoShell3D {
+        base: v3(0.0, 0.0, 0.0), top: v3(0.0, 1.0, 0.0),
+        radius: 0.2, thickness: 0.05, sigma_t: 1.0,
+    })
+    all.exclude_box(panel, VolumeExcludeBox { pose: Transform3D {}, half_size: v3(0.5, 0.5, 0.5), feather: 0.0 })
+    all.plume(panel, Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.5, height: 1.5, age_s: 0.25, render: .Hybrid })
+    all.instance(panel, Transform3D {}, Material3D {})
+    let fog_base = all.params.len() - INST_WORDS
+    all.params[fog_base + INST_KIND] = DRAW_KIND_FOG
+    all.params[fog_base + FOG_SKY_DISTANCE_M] = 100.0
+    assert scene3d_metal_only_bits(all) == SKIP_ALL_METAL_ONLY
+    assert scene3d_skipped_warnings(SKIP_ALL_METAL_ONLY, 0u8).len() == 4
+}
+
+priv fn plume_lint_ok_unbounded(gas: Plume3D) -> bool {
+    let s = plume_lint_scene()
+    s.plume(MeshId { index: 0u32 }, gas)
+    try { check_scene3d_materials(s, 0)?; true } catch { Error { .. } => false }
+}
+
+test "bloodshot.verify: validates per-plume bounds slots 96..103 and allows velocity.y <= 0" {
+    assert PLUME_BOUNDS_X == 96 && PLUME_BOUNDS_ENABLED == 99 && PLUME_BOUNDS_FEATHER == 103
+    let ok_box = AirBox3D { center: v3(1.0, -2.0, 3.0), half_size: v3(0.1, 0.2, 0.3), feather: 0.25 }
+    let base = Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.2, height: 1.0, age_s: 0.2, bounds: .Some(ok_box) }
+
+    // Per-plume bounds satisfy boundedness without a scene-level AirBox3D and leave slot 95 zero.
+    let packed = plume_lint_scene()
+    packed.plume(MeshId { index: 0u32 }, base.clone())
+    let pb = CAM_WORDS
+    assert packed.params[pb + 95] == 0.0f32
+    assert packed.params[pb + 96] == 1.0f32 && packed.params[pb + 97] == -2.0f32 && packed.params[pb + 98] == 3.0f32
+    assert packed.params[pb + 99] == 1.0f32
+    assert packed.params[pb + 100] == 0.1f32 && packed.params[pb + 101] == 0.2f32 && packed.params[pb + 102] == 0.3f32
+    assert packed.params[pb + 103] == 0.25f32
+    assert plume_lint_ok_unbounded(base.clone())
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .None, ..base.clone() })
+
+    // Invalid/non-positive/NaN/overflowing bounds and invalid tag are rejected.
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { half_size: v3(0.0, 1.0, 1.0), ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { half_size: v3(1.0, -0.5, 1.0), ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { half_size: v3(1.0, 1.0, std.f32.NAN), ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { half_size: v3(2.0e38, 1.0, 1.0), ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { center: v3(std.f32.NAN, 0.0, 0.0), ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { feather: -0.01, ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { feather: 1.01, ..ok_box }), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { bounds: .Some(AirBox3D { feather: std.f32.NAN, ..ok_box }), ..base.clone() })
+    packed.params[pb + PLUME_BOUNDS_ENABLED] = 2.0f32
+    let bad_tag = try { check_scene3d_materials(packed, 0)?; false } catch { Error { .. } => true }
+    assert bad_tag
+
+    // Horizontal, downward, and angled jets pass; zero and non-finite velocities fail.
+    assert plume_lint_ok_unbounded(Plume3D { velocity: v3(8.0, 0.0, 0.0), ..base.clone() })
+    assert plume_lint_ok_unbounded(Plume3D { velocity: v3(0.0, -4.0, 0.0), ..base.clone() })
+    assert plume_lint_ok_unbounded(Plume3D { velocity: v3(-3.0, -1.5, 2.0), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { velocity: v3(0.0, 0.0, 0.0), ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { velocity: v3(std.f32.NAN, 1.0, 0.0), ..base.clone() })
+
+    // Slot 95 (viscosity): packs at PLUME_VISCOSITY == 95 and accepts finite >= 0 only.
+    assert PLUME_VISCOSITY == 95
+    let vs = plume_lint_scene()
+    vs.plume(MeshId { index: 0u32 }, Plume3D { viscosity: 0.0025, ..base.clone() })
+    assert vs.params[pb + 95] == 0.0025f32
+    assert plume_lint_ok_unbounded(Plume3D { viscosity: 0.0, ..base.clone() })
+    assert plume_lint_ok_unbounded(Plume3D { viscosity: 1.0, ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { viscosity: -1.0e-4, ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { viscosity: std.f32.NAN, ..base.clone() })
+    assert !plume_lint_ok_unbounded(Plume3D { viscosity: std.f32.INFINITY, ..base.clone() })
+}
+
+priv fn plume_ext_bounded_scene() -> Scene3D {
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 1.0, 4.0), target: v3(0.0, 1.0, 0.0), fov_y_deg: 36.0, focus_distance: 4.0 },
+        Trace3D {
+            spp: 1u32, bounces: 1u32, denoise_passes: 0u32
+            air: Air3D { bounds: .Some(AirBox3D { center: v3(0.0, 1.0, 0.0), half_size: v3(1.5, 1.5, 1.5) }) }
+        },
+    )
+    s
+}
+
+priv fn plume_ext_expect_invalid(s: Scene3D, needle: str) {
+    let ok = try { check_scene3d_materials(s, 0)?; false } catch { Error { detail, .. } => detail.contains(needle) }
+    assert ok
+}
+
+test "bloodshot.verify: BS_PLUME_EXT default non-emission, 38-field round-trip, and burst ordering" {
+    let panel = MeshId { index: 2u32 }
+    // Default PlumeShape3D / PlumeLook3D emit zero companion records.
+    let def_out: Vec<f32> = []
+    push_plume_packet(mut def_out, panel, Plume3D {
+        base: v3(0.0, 0.0, 0.0), radius: 0.4, height: 1.2, age_s: 0.5
+        shape: PlumeShape3D {}, look: PlumeLook3D {}
+    })
+    assert def_out.len() == INST_WORDS
+
+    // All 5 PlumeDetail3D enum codes.
+    assert plume_detail_code(.Auto) == 0.0
+    assert plume_detail_code(.Laminar) == 1.0
+    assert plume_detail_code(.Wispy) == 2.0
+    assert plume_detail_code(.Billow) == 3.0
+    assert plume_detail_code(.Diffuse) == 4.0
+
+    // Full 38-field non-default round-trip.
+    let sh = PlumeShape3D {
+        source_noise: 0.35, puff_freq_hz: -0.5, premix: 0.75, buoyancy: -1.25
+        smoke_weight: 1.8, dissipation: 0.42, evaporation: 0.25, disturbance: 1.1
+        shredding: 0.85, vorticity: 2.2, baroclinic: 1.3, flame_lifespan_s: 0.65
+        cooling_rate: 3.5, rad_cooling: 1.4, soot_yield: 2.6, curl_scale: 0.15
+        rest_period_s: 1.2, cold_buoyancy: -0.75
+    }
+    let lk = PlumeLook3D {
+        detail: .Billow, detail_amp: 0.9, detail_scale: 2.5, strain_max: 2.25
+        density_toe: 0.18, density_ceil: 0.42, density_gamma: 0.65, shadow_density: 2.4
+        anisotropy_back: -0.35, back_weight: 0.25, multi_scatter: 1.15, emit_toe: 0.2
+        emit_ceil: 1.6, emit_gamma: 1.35, soot_mask_fire: 0.85, fire_scatter_scale: 2.1
+        fire_scatter_tightness: 3.2, light_scale: 6.5, core_weight: 0.4, soot_alpha: 1.39
+    }
+    let s = plume_ext_bounded_scene()
+    s.burst(panel, Plume3D {
+        base: v3(0.0, 0.2, 0.0), radius: 0.4, height: 1.2, age_s: 0.5, burst: 2.0
+        shape: sh, look: lk
+    }, [BurstJet3D { reach: v3(0.0, 0.5, 0.0), bow: v3(0.1, 0.0, 0.0), radius: 0.1, stop_s: 0.2 }])
+    assert s.params.len() == CAM_WORDS + 3 * INST_WORDS
+    let e = CAM_WORDS + INST_WORDS
+    assert s.params[e + INST_KIND] == DRAW_KIND_PLUME
+    assert s.params[e + INST_MESH] == 2.0
+    assert s.params[e + PLUME_RESOLUTION] == PLUME_EXT
+    assert s.params[e + PEXT_VERSION] == PLUME_EXT_VERSION
+    assert s.params[e + PEXT_RESERVED_46] == 0.0
+    assert s.params[e + INST_NORMAL_Y_SIGN] == 1.0
+    assert s.params[e + PEXT_SOURCE_NOISE] == 0.35 && s.params[e + PEXT_PUFF_FREQ_HZ] == -0.5
+    assert s.params[e + PEXT_PREMIX] == 0.75 && s.params[e + PEXT_BUOYANCY] == -1.25
+    assert s.params[e + PEXT_SMOKE_WEIGHT] == 1.8 && s.params[e + PEXT_DISSIPATION] == 0.42
+    assert s.params[e + PEXT_EVAPORATION] == 0.25 && s.params[e + PEXT_DISTURBANCE] == 1.1
+    assert s.params[e + PEXT_SHREDDING] == 0.85 && s.params[e + PEXT_VORTICITY] == 2.2
+    assert s.params[e + PEXT_BAROCLINIC] == 1.3 && s.params[e + PEXT_FLAME_LIFESPAN_S] == 0.65
+    assert s.params[e + PEXT_COOLING_RATE] == 3.5 && s.params[e + PEXT_RAD_COOLING] == 1.4
+    assert s.params[e + PEXT_SOOT_YIELD] == 2.6 && s.params[e + PEXT_CURL_SCALE] == 0.15
+    assert s.params[e + PEXT_REST_PERIOD_S] == 1.2 && s.params[e + PEXT_COLD_BUOYANCY] == -0.75
+    assert s.params[e + PEXT_DETAIL] == 3.0 && s.params[e + PEXT_DETAIL_AMP] == 0.9
+    assert s.params[e + PEXT_DETAIL_SCALE] == 2.5 && s.params[e + PEXT_STRAIN_MAX] == 2.25
+    assert s.params[e + PEXT_DENSITY_TOE] == 0.18 && s.params[e + PEXT_DENSITY_CEIL] == 0.42
+    assert s.params[e + PEXT_DENSITY_GAMMA] == 0.65 && s.params[e + PEXT_SHADOW_DENSITY] == 2.4
+    assert s.params[e + PEXT_ANISOTROPY_BACK] == -0.35 && s.params[e + PEXT_BACK_WEIGHT] == 0.25
+    assert s.params[e + PEXT_MULTI_SCATTER] == 1.15 && s.params[e + PEXT_EMIT_TOE] == 0.2
+    assert s.params[e + PEXT_EMIT_CEIL] == 1.6 && s.params[e + PEXT_EMIT_GAMMA] == 1.35
+    assert s.params[e + PEXT_SOOT_MASK_FIRE] == 0.85 && s.params[e + PEXT_FIRE_SCATTER_SCALE] == 2.1
+    assert s.params[e + PEXT_FIRE_SCATTER_TIGHTNESS] == 3.2 && s.params[e + PEXT_LIGHT_SCALE] == 6.5
+    assert s.params[e + PEXT_CORE_WEIGHT] == 0.4 && s.params[e + PEXT_SOOT_ALPHA] == 1.39
+    assert s.params[CAM_WORDS + 2 * INST_WORDS + INST_KIND] == DRAW_KIND_BURST_JET
+    assert scene3d_metal_only_bits(s) == SKIP_PLUME_EXT
+    let valid = try { check_scene3d_materials(s, 0)?; true } catch { Error { .. } => false }
+    assert valid
+}
+
+test "bloodshot.verify: BS_PLUME_EXT rejects orphan, duplicate, bad version, NaN, and out-of-range fields" {
+    let panel = MeshId { index: 0u32 }
+    // Orphan extension record with no preceding plume.
+    let orphan = plume_ext_bounded_scene()
+    push_plume_ext_packet(mut orphan.params, panel, PlumeShape3D { buoyancy: 2.0 }, PlumeLook3D {})
+    plume_ext_expect_invalid(orphan, "orphan")
+
+    // Extension separated from its plume by a mesh instance.
+    let gap = plume_ext_bounded_scene()
+    gap.plume(panel, Plume3D { base: v3(0.0, 0.0, 0.0), radius: 0.4, height: 1.2, age_s: 0.5 })
+    gap.instance(panel, Transform3D {}, Material3D {})
+    push_plume_ext_packet(mut gap.params, panel, PlumeShape3D { buoyancy: 2.0 }, PlumeLook3D {})
+    plume_ext_expect_invalid(gap, "orphan")
+
+    // Duplicate extension record on one plume.
+    let dup = plume_ext_bounded_scene()
+    dup.plume(panel, Plume3D {
+        base: v3(0.0, 0.0, 0.0), radius: 0.4, height: 1.2, age_s: 0.5
+        shape: PlumeShape3D { buoyancy: 2.0 }
+    })
+    push_plume_ext_packet(mut dup.params, panel, PlumeShape3D {}, PlumeLook3D { shadow_density: 2.0 })
+    plume_ext_expect_invalid(dup, "duplicate")
+
+    // NaN field must still trigger emission (not treated as default) and fail validation.
+    let nan_s = plume_ext_bounded_scene()
+    nan_s.plume(panel, Plume3D {
+        base: v3(0.0, 0.0, 0.0), radius: 0.4, height: 1.2, age_s: 0.5
+        shape: PlumeShape3D { source_noise: std.f32.NAN }
+    })
+    assert nan_s.params.len() == CAM_WORDS + 2 * INST_WORDS
+    plume_ext_expect_invalid(nan_s, "non-finite")
+
+    // Mutate individual slots on a valid extension record.
+    let bad = plume_ext_bounded_scene()
+    bad.plume(panel, Plume3D {
+        base: v3(0.0, 0.0, 0.0), radius: 0.4, height: 1.2, age_s: 0.5
+        look: PlumeLook3D { shadow_density: 1.5 }
+    })
+    let e = CAM_WORDS + INST_WORDS
+    let cases: [(u64, f32, str); 12] = [
+        (PEXT_VERSION, 2.0, "version"),
+        (PEXT_RESERVED_46, 1.0, "reserved"),
+        (PEXT_SOURCE_NOISE, 1.01, "source_noise"),
+        (PEXT_PUFF_FREQ_HZ, -1.5, "puff_freq_hz"),
+        (PEXT_BUOYANCY, 10.5, "buoyancy"),
+        (PEXT_DISSIPATION, -0.01, "dissipation"),
+        (PEXT_COLD_BUOYANCY, 5.5, "cold_buoyancy"),
+        (PEXT_DETAIL, 5.0, "detail"),
+        (PEXT_DETAIL, 1.5, "detail"),
+        (PEXT_ANISOTROPY_BACK, 0.1, "anisotropy_back"),
+        (PEXT_SHADOW_DENSITY, 0.01, "shadow_density"),
+        (PEXT_LIGHT_SCALE, 16.5, "light_scale"),
+    ]
+    for (slot, val, needle) in cases {
+        let saved = bad.params[e + slot]
+        bad.params[e + slot] = val
+        plume_ext_expect_invalid(bad, needle)
+        bad.params[e + slot] = saved
+    }
+    // density_ceil <= density_toe and emit_ceil <= emit_toe.
+    bad.params[e + PEXT_DENSITY_TOE] = 0.5
+    bad.params[e + PEXT_DENSITY_CEIL] = 0.5
+    plume_ext_expect_invalid(bad, "density_ceil")
+    bad.params[e + PEXT_DENSITY_TOE] = 0.0
+    bad.params[e + PEXT_DENSITY_CEIL] = 1.0
+    bad.params[e + PEXT_EMIT_TOE] = 0.6
+    bad.params[e + PEXT_EMIT_CEIL] = 0.4
+    plume_ext_expect_invalid(bad, "emit_ceil")
+}

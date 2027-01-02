@@ -1,0 +1,641 @@
+/// Hermetic unit tests for `glb_export.blood` (`export_scene_glb`).
+namespace bloodshot
+
+priv fn glbe_expect_io(geom: Geometry3D, scene: Scene3D) -> bool {
+    try { let _ = export_scene_glb(geom, scene)?; false } catch {
+        Error { kind: ErrorKind.Io, .. } => true
+        Error { .. } => false
+    }
+}
+
+priv fn glbe_check_header(data: [u8], expect_bin: bool) -> str {
+    assert data.len >= 20 && data.len % 4 == 0
+    assert std.bytes.load_u32_le(data, 0) == GLBE_MAGIC && std.bytes.load_u32_le(data, 4) == 2u32
+    assert std.bytes.load_u32_le(data, 8).to_u64() == data.len
+    let jlen = std.bytes.load_u32_le(data, 12).to_u64()
+    assert jlen % 4 == 0 && std.bytes.load_u32_le(data, 16) == GLBE_CHUNK_JSON
+    if expect_bin {
+        let bend = 20 + jlen
+        assert bend + 8 <= data.len && std.bytes.load_u32_le(data, bend + 4) == GLBE_CHUNK_BIN
+        let blen = std.bytes.load_u32_le(data, bend).to_u64()
+        assert blen % 4 == 0 && bend + 8 + blen == data.len
+    } else { assert 20 + jlen == data.len }
+    std.text.from_utf8(data[20..20 + jlen].to_vec()) ?? ""
+}
+
+test "bloodshot.glb_export: round-trip meshes, materials, transforms, RGBA8 albedo and slope16" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(0.4, 0.6, 0.2), 0.0))
+    let rgba: [u8; 16] = [
+        200u8, 40u8, 20u8, 255u8, 50u8, 180u8, 90u8, 255u8,
+        30u8, 70u8, 220u8, 255u8, 240u8, 240u8, 10u8, 255u8,
+    ]
+    let albedo_map = Map3D { wrap_v: .Clamp, ..g.image(2u32, 2u32, rgba)? }
+    let slope_xy: [u8; 16] = [
+        0x00u8, 0x80u8, 0x00u8, 0x80u8, 0xFFu8, 0xBFu8, 0x00u8, 0x40u8,
+        0x00u8, 0x40u8, 0xFFu8, 0xBFu8, 0x00u8, 0x80u8, 0x00u8, 0x80u8,
+    ]
+    let slope_map = g.slope_image16(2u32, 2u32, slope_xy)?
+    let rough_rgba: [u8; 16] = [
+        128u8, 0u8, 0u8, 255u8, 255u8, 0u8, 0u8, 255u8,
+        64u8, 0u8, 0u8, 255u8, 192u8, 0u8, 0u8, 255u8,
+    ]
+    let rough_map = g.image(2u32, 2u32, rough_rgba)?
+    let cam = Camera3D { eye: v3(0.0, 1.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    let t0 = Transform3D.at(v3(1.25, -0.5, 0.75)).yaw(0.35)
+    let t1 = Transform3D.at(v3(-2.0, 0.25, -1.0)).scaled(1.5, 2.0, 0.5)
+    let m0 = Material3D {
+        albedo: v3(0.8, 0.5, 0.2), metallic: 0.9, roughness: 0.25
+        albedo_map, normal_map: slope_map, normal_strength: 0.75, roughness_map: rough_map
+    }
+    let m1 = Material3D {
+        albedo: v3(0.2, 0.4, 0.9), metallic: 0.0, roughness: 0.4
+        clearcoat: 0.6, coat_roughness: 0.15, emission: v3(4.0, 2.0, 1.0), base_ior: 1.33
+    }
+    let m2 = Material3D {
+        albedo: v3(1.0, 1.0, 1.0), roughness: 0.05, ior: 1.52, transmission: 0.85
+        sigma_a: v3(0.5, 1.0, 2.0), thin_thickness: 0.01
+    }
+    s.instance(panel, t0, m0); s.instance(slab, t1, m1)
+    s.instance(panel, Transform3D.at(v3(0.0, 2.0, 0.0)), m2)
+    s.instance(slab, Transform3D.at(v3(3.0, 0.0, -0.5)), m1)
+    s.softbox(panel, v3(0.0, 5.0, 0.0), v3(2.0, 0.0, 0.0), v3(0.0, 0.0, 2.0), v3(10.0, 10.0, 10.0))
+    s.studio_light(panel, v3(3.0, 2.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(5.0, 5.0, 5.0))
+    s.bounce_card(panel, Transform3D.at(v3(-3.0, 0.0, 0.0)), v3(0.5, 0.5, 0.5))
+    s.point_light(panel, PointLight3D { position: v3(0.0, 3.0, 1.0), intensity: v3(8.0, 8.0, 8.0), softening2: 0.01 })
+
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.nodes == 4 && stats.meshes == 3 && stats.materials == 3 && stats.textures == 3 && stats.tris == 28
+    assert stats.bytes == bytes.len()
+    let json = glbe_check_header(bytes.view_of(), true)
+    assert json.contains("KHR_materials_emissive_strength") && json.contains("KHR_materials_ior")
+    assert json.contains("KHR_materials_transmission") && json.contains("KHR_materials_volume")
+    assert json.contains("KHR_materials_clearcoat") && json.contains("\"doubleSided\":true")
+    assert json.contains("\"part_0\"") && json.contains("\"mesh_0\"") && !json.contains("extensionsRequired")
+    assert !json.contains("null")
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 4 && g2.spans.len() / 4 == 2 && g2.map_count == 3u32
+    assert g2.spans[1] == 4u32 && g2.spans[3] == 6u32 && g2.spans[5] == 24u32 && g2.spans[7] == 36u32
+    let p_off = g2.spans[placed[0].part.mesh.index.to_u64() * 4].to_u64() * 8
+    for i in 0..4u64 {
+        for c in 0..8u64 { assert std.f32.abs(g.vertices[i * 8 + c] - g2.vertices[p_off + i * 8 + c]) < 1.0e-6f32 }
+    }
+    assert placed[0].world.origin.sub(t0.origin).length() < 1.0e-6f32
+    assert placed[0].world.x.sub(t0.x).length() < 1.0e-6f32
+    assert placed[1].world.y.sub(t1.y).length() < 1.0e-6f32
+    assert placed[0].part.mesh.index == placed[2].part.mesh.index
+    assert std.f32.abs(placed[0].part.material.metallic - 0.9f32) < 1.0e-6f32
+    assert std.f32.abs(placed[0].part.material.normal_strength - 0.75f32) < 1.0e-6f32
+    assert placed[0].part.material.albedo_map.wrap_v is .Clamp
+    assert placed[0].part.material.metallic_roughness_map.index > 0u32
+    assert placed[1].part.material.emission.sub(v3(4.0, 2.0, 1.0)).length() < 1.0e-5f32
+    assert std.f32.abs(placed[1].part.material.base_ior - 1.33f32) < 1.0e-6f32
+    assert placed[2].part.material.transmission == 0.85f32 && placed[2].part.material.ior == 1.52f32
+
+    // Second pass exercises width==0 already-encoded PNG pass-through.
+    let s2 = Scene3D {}
+    s2.begin(cam, Trace3D {})
+    for inst in placed { s2.instance(inst.part.mesh, inst.world, inst.part.material) }
+    let bytes2 = export_scene_glb(g2, s2)?
+    let g3 = Geometry3D {}
+    let placed2 = g3.glb_scene(bytes2.view_of())?
+    assert placed2.len() == 4 && g3.map_count == 3u32
+}
+
+test "bloodshot.glb_export: empty scene and invalid geometry or stream bounds" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let empty = export_scene_glb(g, Scene3D {})?
+    let ej = glbe_check_header(empty.view_of(), false)
+    assert ej.contains("\"version\":\"2.0\"") && !ej.contains("\"buffers\"")
+
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 2.0 }
+    let lit_only = Scene3D {}
+    lit_only.begin(cam, Trace3D {})
+    lit_only.softbox(panel, v3(0.0, 2.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(4.0, 4.0, 4.0))
+    let (lg, ls) = export_scene_glb_stats(g, lit_only)?
+    assert ls.nodes == 0 && glbe_check_header(lg.view_of(), false).contains("\"2.0\"")
+    assert glbe_expect_io(g, Scene3D { params: [0.0f32, 1.0, 2.0] })
+
+    let bad_mesh = Scene3D {}
+    bad_mesh.begin(cam, Trace3D {})
+    bad_mesh.instance(MeshId { index: 99u32 }, Transform3D {}, Material3D {})
+    assert glbe_expect_io(g, bad_mesh)
+
+    let bad_map = Scene3D {}
+    bad_map.begin(cam, Trace3D {})
+    bad_map.instance(panel, Transform3D {}, Material3D { albedo_map: Map3D { index: 5u32 } })
+    assert glbe_expect_io(g, bad_map)
+
+    let g_idx = Geometry3D {}
+    let _ = g_idx.add(Mesh3D.panel())
+    g_idx.indices[0] = 77u32
+    let s_ok = Scene3D {}
+    s_ok.begin(cam, Trace3D {})
+    s_ok.instance(panel, Transform3D {}, Material3D {})
+    assert glbe_expect_io(g_idx, s_ok)
+
+    let g_nan = Geometry3D {}
+    let _ = g_nan.add(Mesh3D.panel())
+    g_nan.vertices[0] = std.f32.NAN
+    assert glbe_expect_io(g_nan, s_ok)
+}
+
+test "bloodshot.glb_export: cached normal_image16 rejected as albedo_map" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let n16 = g.normal_image16(1u32, 1u32, [0x00u8, 0x80u8, 0x00u8, 0x80u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 2.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D { normal_map: n16 })
+    let _ = export_scene_glb(g, s)?
+    s.instance(panel, Transform3D.at(v3(1.0, 0.0, 0.0)), Material3D { albedo_map: n16 })
+    let res: Result<Vec<u8>, Error> = try { .Ok(export_scene_glb(g, s)?) } catch { e => .Err(e) }
+    assert match res {
+        .Err(Error { kind: ErrorKind.Io, detail, .. }) => detail == "glb: RGBA16 normal map cannot be bound as a non-normal texture"
+        _ => false
+    }
+}
+
+test "bloodshot.glb_export: reject instanced groom guide tape while allowing unreferenced groom" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let pt = Paint3D { tint: v3(0.5, 0.5, 0.5), source: v3(0.0, 0.0, 0.0) }
+    let painted = g.painted_mesh(Mesh3D.panel(), [pt, pt, pt, pt])?
+    let open = Mesh3D.panel()
+    let close = open.positions.clone()
+    let moving = g.shutter_mesh(move open, close, [])?
+    let groom = Groom3D {}
+    let k0 = HairKnot3D { center: v3(0.0, 0.0, 0.0), side_n: v3(0.01, 0.0, 0.0), side_b: v3(0.0, 0.0, 0.01), v: 0.0 }
+    let k1 = HairKnot3D { center: v3(0.0, -0.5, 0.0), v: 1.0, ..k0 }
+    let knots = [k0, k1]
+    for seed in [0u32, 1u32, 2u32] {
+        groom.guide(HairGuide3D { seed, count: 4u32, radius: 0.001 }, knots, knots)?
+    }
+    let hair = g.groom(move groom)?
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 2.0 }
+    let s_ok = Scene3D {}
+    s_ok.begin(cam, Trace3D {})
+    s_ok.instance(panel, Transform3D {}, Material3D {})
+    s_ok.instance(painted, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D {})
+    s_ok.instance(moving, Transform3D.at(v3(4.0, 0.0, 0.0)), Material3D {})
+    let (ok_bytes, ok_stats) = export_scene_glb_stats(g, s_ok)?
+    assert ok_stats.nodes == 3 && ok_stats.meshes == 3 && ok_stats.tris == 6
+    assert glbe_check_header(ok_bytes.view_of(), true).contains("\"mesh_0\"")
+    let s_hair = Scene3D {}
+    s_hair.begin(cam, Trace3D {})
+    s_hair.instance(hair, Transform3D {}, Material3D {})
+    let res: Result<Vec<u8>, Error> = try { .Ok(export_scene_glb(g, s_hair)?) } catch { e => .Err(e) }
+    assert match res {
+        .Err(Error { kind: ErrorKind.Io, detail, .. }) => detail.contains("groom") && detail.contains("${hair.index}")
+        _ => false
+    }
+}
+
+priv fn assert_xform_close(a: Transform3D, b: Transform3D) {
+    assert a.origin.sub(b.origin).length() < 1.0e-6f32
+    assert a.x.sub(b.x).length() < 1.0e-6f32
+    assert a.y.sub(b.y).length() < 1.0e-6f32
+    assert a.z.sub(b.z).length() < 1.0e-6f32
+}
+
+test "bloodshot.glb_export: preserves instance names, escapes JSON, and keeps part_N fallback" {
+    let g = Geometry3D {}
+    let oak = g.add(Mesh3D.slab(v3(0.3, 1.2, 0.3), 0.0))
+    let panel = g.add(Mesh3D.panel())
+    let bark = Material3D { albedo: v3(0.28, 0.19, 0.12), roughness: 0.85 }
+    let cam = Camera3D { eye: v3(0.0, 2.0, 8.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 8.0 }
+
+    let t0 = Transform3D.at(v3(-2.5, 0.0, 1.0)).yaw(0.4)
+    let t1 = Transform3D.at(v3(3.0, 0.25, -1.5)).scaled(1.2, 0.9, 1.1)
+    let t2 = Transform3D.at(v3(0.0, 0.0, 4.0))
+    let t3 = Transform3D.at(v3(5.5, -0.5, 0.5)).yaw(-0.75)
+
+    let ctrl = std.text.from_utf8([1u8])?
+    let tricky = "oak \"north\"\\01\t\n${ctrl} chêne_木"
+
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.set_instance_name("ignored_before_draw")
+    s.instance(oak, t0, bark)
+    s.set_instance_name("oak_draft")
+    s.set_instance_name("oak_042")
+    // Interleave a non-instance light draw so draw_idx diverges from exported node index.
+    s.softbox(panel, v3(0.0, 6.0, 0.0), v3(2.0, 0.0, 0.0), v3(0.0, 0.0, 2.0), v3(8.0, 8.0, 8.0))
+    s.set_instance_name("ignored_on_light")
+    s.instance(oak, t1, bark)
+    s.set_instance_name("oak_043")
+    s.instance(oak, t2, bark)
+    s.set_instance_name("cleared")
+    s.set_instance_name("")
+    s.instance(oak, t3, bark)
+    s.set_instance_name(tricky)
+
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.nodes == 4 && stats.meshes == 1 && stats.materials == 1
+    let json = glbe_check_header(bytes.view_of(), true)
+    for i in 0..json.len() { assert json.byte(i) >= 0x20u8 }
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 4 && g2.spans.len() / 4 == 1
+    assert placed[0].name == "oak_042"
+    assert placed[1].name == "oak_043"
+    assert placed[2].name == "part_2"
+    assert placed[3].name == tricky
+    let shared = placed[0].part.mesh.index
+    assert placed[1].part.mesh.index == shared
+    assert placed[2].part.mesh.index == shared
+    assert placed[3].part.mesh.index == shared
+    assert_xform_close(placed[0].world, t0)
+    assert_xform_close(placed[1].world, t1)
+    assert_xform_close(placed[2].world, t2)
+    assert_xform_close(placed[3].world, t3)
+
+    // Re-beginning the same Scene3D clears prior names and stays byte-identical to a fresh unnamed scene.
+    s.begin(cam, Trace3D {})
+    s.instance(oak, t0, bark)
+    let fresh = Scene3D {}
+    fresh.begin(cam, Trace3D {})
+    fresh.instance(oak, t0, bark)
+    assert export_scene_glb(g, s)? == export_scene_glb(g, fresh)?
+}
+
+test "bloodshot.glb_export: clear transmissive thin slab round-trips thin_thickness without attenuationDistance" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 3.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    let clear_thin = Material3D {
+        albedo: v3(1.0, 1.0, 1.0), roughness: 0.02, ior: 1.52, transmission: 0.9
+        sigma_a: v3(0.0, 0.0, 0.0), thin_thickness: 0.004
+    }
+    let clear_thicker = Material3D { thin_thickness: 0.012, ..clear_thin.clone() }
+    s.instance(panel, Transform3D.at(v3(-1.0, 0.0, 0.0)), clear_thin)
+    s.instance(panel, Transform3D.at(v3(1.0, 0.0, 0.0)), clear_thicker)
+
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.materials == 2
+    let json = glbe_check_header(bytes.view_of(), true)
+    assert json.contains("KHR_materials_volume")
+    assert json.contains("\"thicknessFactor\":")
+    assert !json.contains("attenuationDistance")
+    assert !json.contains("attenuationColor")
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 2
+    assert std.f32.abs(placed[0].part.material.thin_thickness - 0.004f32) < 1.0e-6f32
+    assert std.f32.abs(placed[1].part.material.thin_thickness - 0.012f32) < 1.0e-6f32
+    assert placed[0].part.material.sigma_a.length() == 0.0f32
+    assert placed[1].part.material.sigma_a.length() == 0.0f32
+
+    // A clear closed solid (thin_thickness == 0, sigma_a == 0) still omits KHR_materials_volume.
+    let solid_scene = Scene3D {}
+    solid_scene.begin(cam, Trace3D {})
+    solid_scene.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)), Material3D { thin_thickness: 0.0, ..clear_thin.clone() })
+    let solid_bytes = export_scene_glb(g, solid_scene)?
+    let solid_json = glbe_check_header(solid_bytes.view_of(), true)
+    assert !solid_json.contains("KHR_materials_volume")
+}
+
+test "bloodshot.glb_export: Paint3D vertex colors export as linear COLOR_0 and round-trip" {
+    let g = Geometry3D {}
+    let p0 = Paint3D.srgb(129u8, 64u8, 200u8, v3(0.0, 0.0, 0.0))
+    let p1 = Paint3D { tint: v3(0.25, 0.5, 0.75), source: v3(1.0, 0.0, 0.0) }
+    let p2 = Paint3D { tint: v3(0.0, 1.0, 0.125), source: v3(0.0, 1.0, 0.0), roughness_delta: -0.2, metallic_delta: 0.4 }
+    let p3 = Paint3D { tint: v3(1.0, 0.0, 0.0), source: v3(1.0, 1.0, 0.0) }
+    let paint: [Paint3D; 4] = [p0, p1, p2, p3]
+    let painted = g.painted_mesh(Mesh3D.panel(), paint)?
+
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 3.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(painted, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 0.6 })
+
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.nodes == 1 && stats.meshes == 1 && stats.tris == 2
+    let json = glbe_check_header(bytes.view_of(), true)
+    assert json.contains("\"COLOR_0\":")
+
+    let (doc, bin_off) = glb_document(bytes.view_of())?
+    assert doc.meshes.len() == 1 && doc.meshes[0].primitives.len() == 1
+    let .Some(c_idx) = doc.meshes[0].primitives[0].attributes.COLOR_0 else {
+        fail err(ErrorKind.Verify, "expected COLOR_0 attribute on painted primitive")
+    }
+    let acc = doc.accessors[c_idx]
+    assert acc.componentType == 5126 && acc.type == "VEC3" && acc.count == 4 && !acc.normalized && acc.byteOffset == 0
+    let view = doc.bufferViews[acc.bufferView]
+    assert view.buffer == 0 && view.byteOffset % 4 == 0 && view.byteLength == 48 && view.byteStride == 0
+    assert json.contains("\"byteOffset\":${view.byteOffset},\"byteLength\":48,\"target\":34962")
+    let bin = bytes.view_of()[bin_off..bytes.len()]
+    for i in 0..4u64 {
+        let at = view.byteOffset + i * 12
+        assert std.bytes.load_u32_le(bin, at) == paint[i].tint.x.to_bits()
+        assert std.bytes.load_u32_le(bin, at + 4) == paint[i].tint.y.to_bits()
+        assert std.bytes.load_u32_le(bin, at + 8) == paint[i].tint.z.to_bits()
+    }
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 1 && g2.spans.len() == 4
+    let sb = placed[0].part.mesh.index.to_u64() * 4
+    assert g2.spans[sb + 1] == (4u32 | SPAN_PAINT)
+    let p_base = (g2.spans[sb].to_u64() + 4) * 8
+    for i in 0..4u64 {
+        assert g2.vertices[p_base + i * 8].to_bits() == paint[i].tint.x.to_bits()
+        assert g2.vertices[p_base + i * 8 + 1].to_bits() == paint[i].tint.y.to_bits()
+        assert g2.vertices[p_base + i * 8 + 2].to_bits() == paint[i].tint.z.to_bits()
+    }
+
+    // Re-exporting the imported painted mesh stays byte-identical.
+    let s2 = Scene3D {}
+    s2.begin(cam, Trace3D {})
+    s2.instance(placed[0].part.mesh, placed[0].world, placed[0].part.material)
+    assert export_scene_glb(g2, s2)? == bytes
+}
+
+test "bloodshot.glb_export: unpainted stays unchanged alongside painted, shared, and shutter-painted meshes" {
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 4.0 }
+    let g_plain = Geometry3D {}
+    let plain_only = g_plain.add(Mesh3D.panel())
+    let s_plain = Scene3D {}
+    s_plain.begin(cam, Trace3D {})
+    s_plain.instance(plain_only, Transform3D {}, Material3D {})
+    let plain_bytes = export_scene_glb(g_plain, s_plain)?
+    let plain_json = glbe_check_header(plain_bytes.view_of(), true)
+    assert !plain_json.contains("COLOR_0")
+    let (plain_doc, _) = glb_document(plain_bytes.view_of())?
+    assert plain_doc.bufferViews.len() == 2 && plain_doc.accessors.len() == 4
+    assert plain_doc.buffers[0].byteLength == 152
+
+    let g = Geometry3D {}
+    let plain = g.add(Mesh3D.panel())
+    let pa = Paint3D { tint: v3(0.2, 0.6, 0.8), source: v3(0.0, 0.0, 0.0) }
+    let pb = Paint3D { tint: v3(0.9, 0.3, 0.1), source: v3(0.0, 0.0, 0.0) }
+    let painted = g.painted_mesh(Mesh3D.panel(), [pa, pb, pa, pb])?
+    // Close pose lies outside [0, 1] so reading the second pose instead of the paint block fails.
+    let close_pos: [V3; 4] = [v3(9.0, 9.0, 9.0), v3(8.0, 9.0, 9.0), v3(9.0, 8.0, 9.0), v3(8.0, 8.0, 9.0)]
+    let ps = Paint3D { tint: v3(0.1, 0.4, 0.9), source: v3(0.0, 0.0, 0.0) }
+    let shutter_painted = g.painted_shutter_mesh(Mesh3D.panel(), close_pos, [], [ps, ps, ps, ps])?
+
+    // Unreferenced painted meshes leave an unpainted export byte-identical.
+    let s_only = Scene3D {}
+    s_only.begin(cam, Trace3D {})
+    s_only.instance(plain, Transform3D {}, Material3D {})
+    assert export_scene_glb(g, s_only)? == plain_bytes
+
+    // Empty scene with painted meshes in the bank still emits no COLOR_0 or BIN chunk.
+    let empty_bytes = export_scene_glb(g, Scene3D {})?
+    assert !glbe_check_header(empty_bytes.view_of(), false).contains("COLOR_0")
+
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(plain, Transform3D {}, Material3D {})
+    s.instance(painted, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D { roughness: 0.3 })
+    s.instance(painted, Transform3D.at(v3(4.0, 0.0, 0.0)), Material3D { roughness: 0.8 })
+    s.instance(shutter_painted, Transform3D.at(v3(6.0, 0.0, 0.0)), Material3D {})
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.nodes == 4 && stats.meshes == 4
+    let _ = glbe_check_header(bytes.view_of(), true)
+    let (doc, _) = glb_document(bytes.view_of())?
+    assert doc.meshes[0].primitives[0].attributes.COLOR_0 is .None
+    let c1 = doc.meshes[1].primitives[0].attributes.COLOR_0
+    let c2 = doc.meshes[2].primitives[0].attributes.COLOR_0
+    let c3 = doc.meshes[3].primitives[0].attributes.COLOR_0
+    assert c1 is .Some(_) && c1 == c2 && c3 is .Some(_) && c3 != c1
+    // 2 views for plain + 3 each for painted and shutter_painted (shared across both painted instances).
+    assert doc.bufferViews.len() == 8 && doc.accessors.len() == 14
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 4 && g2.spans.len() / 4 == 3
+    let sb0 = placed[0].part.mesh.index.to_u64() * 4
+    let sb1 = placed[1].part.mesh.index.to_u64() * 4
+    let sb3 = placed[3].part.mesh.index.to_u64() * 4
+    assert (g2.spans[sb0 + 1] & SPAN_PAINT) == 0u32
+    assert placed[1].part.mesh.index == placed[2].part.mesh.index
+    assert g2.spans[sb1 + 1] == (4u32 | SPAN_PAINT)
+    assert g2.spans[sb3 + 1] == (4u32 | SPAN_PAINT)
+    let p1_base = (g2.spans[sb1].to_u64() + 4) * 8
+    assert g2.vertices[p1_base] == 0.2f32 && g2.vertices[p1_base + 8] == 0.9f32
+    let p3_base = (g2.spans[sb3].to_u64() + 4) * 8
+    assert g2.vertices[p3_base] == 0.1f32 && g2.vertices[p3_base + 1] == 0.4f32 && g2.vertices[p3_base + 2] == 0.9f32
+}
+
+test "bloodshot.glb_export: rejects truncated paint spans and invalid vertex colors" {
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 2.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(MeshId { index: 0u32 }, Transform3D {}, Material3D {})
+
+    // SPAN_PAINT set without a trailing paint block.
+    let g_short = Geometry3D {}
+    let _ = g_short.add(Mesh3D.panel())
+    g_short.spans[1] = g_short.spans[1] | SPAN_PAINT
+    assert glbe_expect_io(g_short, s)
+
+    // SPAN_MOVING | SPAN_PAINT with only open + close poses and no paint block.
+    let g_mov = Geometry3D {}
+    let open = Mesh3D.panel()
+    let close = open.positions.clone()
+    let _ = g_mov.shutter_mesh(move open, close, [])?
+    g_mov.spans[1] = g_mov.spans[1] | SPAN_PAINT
+    assert glbe_expect_io(g_mov, s)
+
+    // Non-finite and out-of-range linear tint channels fail closed.
+    let ok = Paint3D { tint: v3(0.5, 0.5, 0.5), source: v3(0.0, 0.0, 0.0) }
+    for bad in [std.f32.NAN, std.f32.INFINITY, std.f32.NEG_INFINITY, -0.01f32, 1.01f32] {
+        let g_bad = Geometry3D {}
+        let _ = g_bad.painted_mesh(Mesh3D.panel(), [ok, ok, ok, ok])?
+        g_bad.vertices[4 * 8 + 1] = bad
+        assert glbe_expect_io(g_bad, s)
+    }
+
+    // Negative zero is in [0, 1] and canonicalizes to +0.0 in the exported BIN stream.
+    let g_nz = Geometry3D {}
+    let _ = g_nz.painted_mesh(Mesh3D.panel(), [ok, ok, ok, ok])?
+    g_nz.vertices[4 * 8] = -0.0f32
+    let nz_bytes = export_scene_glb(g_nz, s)?
+    let (nz_doc, nz_bin_off) = glb_document(nz_bytes.view_of())?
+    let .Some(nz_c) = nz_doc.meshes[0].primitives[0].attributes.COLOR_0 else {
+        fail err(ErrorKind.Verify, "expected COLOR_0 on negative-zero painted mesh")
+    }
+    let nz_view = nz_doc.bufferViews[nz_doc.accessors[nz_c].bufferView]
+    assert std.bytes.load_u32_le(nz_bytes.view_of(), nz_bin_off + nz_view.byteOffset) == 0u32
+}
+
+test "bloodshot.glb_export: exports coat_normal_strength and keeps distinct values separate" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let nm = g.image(1u32, 1u32, [128u8, 128u8, 255u8, 255u8])?
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 3.0 }
+
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D {
+        albedo: v3(0.4, 0.5, 0.6), roughness: 0.35
+        normal_map: nm, normal_strength: 0.3
+        clearcoat: 1.0, coat_roughness: 0.1, coat_normal_map: nm, coat_normal_strength: 0.8
+    })
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.materials == 1
+    let _ = glbe_check_header(bytes.view_of(), true)
+    let (doc, _) = glb_document(bytes.view_of())?
+    assert doc.materials.len() == 1
+    let .Some(base_nt) = doc.materials[0].normalTexture else {
+        fail err(ErrorKind.Verify, "expected normalTexture on exported material")
+    }
+    assert std.f32.abs(base_nt.scale - 0.3f32) < 1.0e-6f32
+    let .Some(exts) = doc.materials[0].extensions else {
+        fail err(ErrorKind.Verify, "expected material extensions on clearcoat material")
+    }
+    let .Some(coat) = exts.KHR_materials_clearcoat else {
+        fail err(ErrorKind.Verify, "expected KHR_materials_clearcoat extension")
+    }
+    let .Some(coat_nt) = coat.clearcoatNormalTexture else {
+        fail err(ErrorKind.Verify, "expected clearcoatNormalTexture on clearcoat material")
+    }
+    assert std.f32.abs(coat_nt.scale - 0.8f32) < 1.0e-6f32
+
+    let g_rt = Geometry3D {}
+    let placed = g_rt.glb_scene(bytes.view_of())?
+    assert placed.len() == 1
+    assert std.f32.abs(placed[0].part.material.normal_strength - 0.3f32) < 1.0e-6f32
+    assert std.f32.abs(placed[0].part.material.coat_normal_strength - 0.8f32) < 1.0e-6f32
+
+    // Two instances differing only in coat_normal_strength must not merge into one material.
+    let base_mat = Material3D {
+        albedo: v3(0.4, 0.5, 0.6), roughness: 0.35, normal_strength: 0.3
+        clearcoat: 0.8, coat_roughness: 0.1, coat_normal_map: nm, coat_normal_strength: 0.2
+    }
+    let s_pair = Scene3D {}
+    s_pair.begin(cam, Trace3D {})
+    s_pair.instance(panel, Transform3D {}, base_mat.clone())
+    s_pair.instance(panel, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D { coat_normal_strength: 0.9, ..base_mat.clone() })
+    let (pair_bytes, pair_stats) = export_scene_glb_stats(g, s_pair)?
+    assert pair_stats.materials == 2
+    let (pair_doc, _) = glb_document(pair_bytes.view_of())?
+    assert pair_doc.materials.len() == 2
+    let g_pair = Geometry3D {}
+    let pair_placed = g_pair.glb_scene(pair_bytes.view_of())?
+    assert pair_placed.len() == 2
+    assert std.f32.abs(pair_placed[0].part.material.coat_normal_strength - 0.2f32) < 1.0e-6f32
+    assert std.f32.abs(pair_placed[1].part.material.coat_normal_strength - 0.9f32) < 1.0e-6f32
+
+    // Unused base normal_strength (no normal_map) does not split clearcoat-only materials.
+    let s_dedup = Scene3D {}
+    s_dedup.begin(cam, Trace3D {})
+    s_dedup.instance(panel, Transform3D {}, Material3D { normal_strength: 0.2, ..base_mat.clone() })
+    s_dedup.instance(panel, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D { normal_strength: 0.9, ..base_mat })
+    let (_, dedup_stats) = export_scene_glb_stats(g, s_dedup)?
+    assert dedup_stats.materials == 1
+}
+
+test "bloodshot.glb_export: COLOR_0 VEC4 vertex alpha round-trips and OPAQUE stays VEC3" {
+    let dummy_png = make_raw_png(1u32, 1u32, 8u8, 6u8, [0u8, 255u8, 255u8, 255u8, 255u8])
+    let grad: [f32; 4] = [0.0f32, 0.25f32, 0.75f32, 1.0f32]
+
+    // White RGB (1, 1, 1) with varying COLOR_0.a under BLEND and MASK (import -> export -> import).
+    for (mat_json, want_mode, want_cut) in [
+        ("{\"alphaMode\":\"BLEND\"}", "BLEND", 0.0f32),
+        ("{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25}", "MASK", 0.25f32),
+    ] {
+        let g0 = Geometry3D {}
+        let src = build_color_alpha_glb(grad, 5126u64, mat_json, dummy_png.view_of(), false, true)
+        let p0 = g0.glb_scene(src.view_of())?[0]
+        let (bytes, stats) = glbmat_export_one(g0, p0.part.mesh, p0.part.material)?
+        assert stats.textures == 0
+        let json = glbe_check_header(bytes.view_of(), true)
+        assert json.contains("\"alphaMode\":\"$want_mode\"")
+        let (doc, bin_off) = glb_document(bytes.view_of())?
+        let .Some(c_idx) = doc.meshes[0].primitives[0].attributes.COLOR_0 else {
+            fail err(ErrorKind.Verify, "expected COLOR_0 on white-RGB varying-alpha mesh")
+        }
+        let acc = doc.accessors[c_idx]
+        assert acc.componentType == 5126 && acc.type == "VEC4" && acc.count == 4
+        let view = doc.bufferViews[acc.bufferView]
+        assert view.byteLength == 64 && view.byteStride == 0
+        let bin = bytes.view_of()[bin_off..bytes.len()]
+        for i in 0..4u64 {
+            let at = view.byteOffset + i * 16
+            assert std.f32.from_bits(std.bytes.load_u32_le(bin, at)) == 1.0f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(bin, at + 4)) == 1.0f32
+            assert std.f32.from_bits(std.bytes.load_u32_le(bin, at + 8)) == 1.0f32
+            assert std.f32.abs(std.f32.from_bits(std.bytes.load_u32_le(bin, at + 12)) - grad[i]) < 1.0e-6f32
+        }
+        let g1 = Geometry3D {}
+        let p1 = g1.glb_scene(bytes.view_of())?[0]
+        assert p1.part.material.alpha_map.index > 0u32
+        assert std.f32.abs(p1.part.material.alpha_cutoff - want_cut) < 1.0e-6f32
+        let sb = p1.part.mesh.index.to_u64() * 4
+        let pb = (g1.spans[sb].to_u64() + 4) * 8
+        for i in 0..4u64 {
+            assert std.f32.abs(g1.vertices[pb + i * 8 + 7] - (2.0f32 + grad[i])) < 1.0e-6f32
+        }
+    }
+
+    // Mixed word-7 (some < 2.0 default to alpha 1.0, > 3.0 clamps to 1.0) emits VEC4.
+    let gm = Geometry3D {}
+    let pt = Paint3D { tint: v3(0.5, 0.25, 0.75), source: v3(0.0, 0.0, 0.0), metallic_delta: 0.3 }
+    let pm = gm.painted_mesh(Mesh3D.panel(), [pt, pt, pt, pt])?
+    gm.vertices[(4 + 0) * 8 + 7] = 2.0f32
+    gm.vertices[(4 + 1) * 8 + 7] = 2.5f32
+    gm.vertices[(4 + 2) * 8 + 7] = 3.5f32
+    let (mb, _) = glbmat_export_one(gm, pm, Material3D {})?
+    let (mdoc, moff) = glb_document(mb.view_of())?
+    let .Some(mc) = mdoc.meshes[0].primitives[0].attributes.COLOR_0 else {
+        fail err(ErrorKind.Verify, "expected COLOR_0 on mixed-alpha mesh")
+    }
+    assert mdoc.accessors[mc].type == "VEC4"
+    let mv = mdoc.bufferViews[mdoc.accessors[mc].bufferView]
+    let mbin = mb.view_of()[moff..mb.len()]
+    let want_a: [f32; 4] = [0.0f32, 0.5f32, 1.0f32, 1.0f32]
+    for i in 0..4u64 {
+        assert std.f32.from_bits(std.bytes.load_u32_le(mbin, mv.byteOffset + i * 16 + 12)) == want_a[i]
+    }
+
+    // OPAQUE import with COLOR_0 VEC4 drops vertex alpha and stays VEC3 (12 B/vert) with no alphaMode.
+    let go = Geometry3D {}
+    let op_src = build_color_alpha_glb(grad, 5126u64, "{\"alphaMode\":\"OPAQUE\"}", dummy_png.view_of(), false, true)
+    let po = go.glb_scene(op_src.view_of())?[0]
+    let (ob, _) = glbmat_export_one(go, po.part.mesh, po.part.material)?
+    let oj = glbe_check_header(ob.view_of(), true)
+    assert !oj.contains("alphaMode") && !oj.contains("alphaCutoff") && oj.contains(",1],\"metallicFactor\":")
+    let (odoc, _) = glb_document(ob.view_of())?
+    let .Some(oc) = odoc.meshes[0].primitives[0].attributes.COLOR_0 else {
+        fail err(ErrorKind.Verify, "expected COLOR_0 on opaque painted mesh")
+    }
+    assert odoc.accessors[oc].type == "VEC3" && odoc.bufferViews[odoc.accessors[oc].bufferView].byteLength == 48
+}
+
+test "bloodshot.glb: direct export_scene_glb allows valid unsealed pending pose and rejects BadVertex" {
+    let g = Geometry3D {}
+    let dyn = g.add_dynamic_mesh(Mesh3D.panel(), false)?
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0 }
+
+    let s_ok = Scene3D {}
+    s_ok.begin(cam, Trace3D {})
+    s_ok.dynamic_instance(dyn, PanelPatchSource {}, 0, Transform3D {}, Material3D {})
+    assert s_ok.patch.state is .Pending
+    let bytes = export_scene_glb(g, s_ok)?
+    let (doc, _) = glb_document(bytes.view_of())?
+    assert doc.meshes.len() == 1 && doc.nodes.len() == 1
+
+    let s_bad = Scene3D {}
+    s_bad.begin(cam, Trace3D {})
+    s_bad.dynamic_instance(dyn, PanelPatchSource { bad_index: 2, nan_pos: true }, 0, Transform3D {}, Material3D {})
+    assert s_bad.patch.state is .BadVertex
+    let msg = try { let _ = export_scene_glb(g, s_bad)?; "" } catch {
+        Error { kind: ErrorKind.Verify, detail } => detail
+        other => fail other
+    }
+    assert msg.contains("record 0") && msg.contains("vertex 2") && msg.contains("position.x")
+}

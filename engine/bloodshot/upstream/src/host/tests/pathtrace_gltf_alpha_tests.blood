@@ -1,0 +1,337 @@
+/// End-to-end GPU tests for glTF 2.0 `alphaMode` (`MASK`, `BLEND`, `OPAQUE`)
+/// and packed `KHR_materials_clearcoat.clearcoatRoughnessTexture` (`.g` channel).
+namespace bloodshot
+
+priv fn make_quad_glb(img: [u8], mime: str, mat_json: str, has_uv: bool) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    // Full-facing quad in [-1, 1]^2 at z = 0 with glTF UV (0,0) top-left, (1,1) bottom-right.
+    let verts: [f32; 32] = [
+        -1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+         1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+         1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+        -1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+    ]
+    for v in verts { body.push_u32_le(v.to_bits()) }
+    for j in [0u16, 1u16, 2u16, 0u16, 2u16, 3u16] { body.push_u16_le(j) }
+    let img_off = body.len()
+    let img_len = img.len()
+    body.push_bytes(img)
+    while body.len() % 4 != 0 { body.push_byte(0u8) }
+    let out = std.bytes.Bytes.new()
+    for w in [0x46546c67u32, 2u32, 0u32, 0u32, 0x4e4f534au32] { out.push_u32_le(w) }
+    out.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${body.len()}}],")
+    out.push_str("\"bufferViews\":[{\"buffer\":0,\"byteLength\":128,\"byteStride\":32},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":128,\"byteLength\":12},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":$img_off,\"byteLength\":$img_len}],")
+    out.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},")
+    out.push_str("{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}],")
+    out.push_str("\"images\":[{\"bufferView\":2,\"mimeType\":\"$mime\"}],")
+    out.push_str("\"samplers\":[{\"wrapS\":33071,\"wrapT\":33071}],")
+    out.push_str("\"textures\":[{\"source\":0,\"sampler\":0}],")
+    out.push_str("\"materials\":[$mat_json],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    let attrs = if has_uv { "{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2}" } else { "{\"POSITION\":0,\"NORMAL\":1}" }
+    out.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":$attrs,\"indices\":3,\"material\":0}]}]}")
+    while out.len() % 4 != 0 { out.push_byte(32u8) }
+    out.put_u32_le(12, (out.len() - 20).to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0x004e4942u32)
+    out.push_bytes(body.view_of())
+    out.put_u32_le(8, out.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn trace_over_blue(g: Geometry3D, mesh: MeshId, mat: Material3D, spp: u32, w: u32, h: u32) -> Vec<f32>
+        needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 40.0
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(41u64), spp, bounces: 1u32, denoise_passes: 0u32
+        firefly_limit: 0.0, environment: v3(0.0, 0.0, 1.0)
+    })
+    s.instance(mesh, Transform3D {}, mat)
+    trace_size(g, s, w, h)?
+}
+
+priv fn tiny_valid_jpeg() -> Vec<u8> fails { std.Malformed } {
+    let hex = "ffd8ffe000104a46494600010100000100010000ffdb004300020101020101020202020202020203050303030303060404030507060707070607"
+    hex.push("0708090b0908080a0807070a0d0a0a0b0c0c0c0c07090e0f0d0c0e0b0c0c0cffdb004301020202030303060303060c0807080c0c0c0c0c0c0c0c")
+    hex.push("0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0cffc00011080002000203011100021101")
+    hex.push("031101ffc40014000100000000000000000000000000000007ffc40014100100000000000000000000000000000000ffc4001401010000000000")
+    hex.push("0000000000000000000008ffc40014110100000000000000000000000000000000ffda000c03010002110311003f003b2d04b7ffd9")
+    std.enc.hex_decode_vec(hex)?
+}
+
+test "bloodshot.gpu: glTF MASK, BLEND, and OPAQUE alphaMode render from PNG .a and baseColorFactor[3]" {
+    provide { Host } {
+        // 2x1 RGBA PNG where R != A: left (255, 0, 0, 0) transparent, right (0, 0, 0, 255) opaque.
+        // Emissive red card with base_ior=1, albedo=0 isolates pure coverage against blue env.
+        let split_png = embedpng_encode(2u32, 1u32, 8u8, 6u8, [0u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 255u8], .None, false)
+        let emit_red = "\"emissiveFactor\":[1,0,0],\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.0}}"
+        let g = Geometry3D {}
+
+        let mask_mat = "{\"alphaMode\":\"MASK\",$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_mask = g.glb_scene(make_quad_glb(split_png.view_of(), "image/png", mask_mat, true).view_of())?[0].part
+        let px = trace_over_blue(g, d_mask.mesh, d_mask.material, 8u32, 16u32, 16u32)?
+        let left_at = 4 * (8 * 16 + 1)
+        let right_at = 4 * (8 * 16 + 14)
+        assert px[left_at] < 0.01 && px[left_at + 2] > 0.99
+        assert px[right_at] > 0.99 && px[right_at + 2] < 0.01
+
+        // MASK with alphaCutoff = 0.0 is always opaque; > 1.0 is always discarded.
+        let m0_json = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.0,$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_m0 = g.glb_scene(make_quad_glb(split_png.view_of(), "image/png", m0_json, true).view_of())?[0].part
+        let mean_m0 = openpbr_mean(trace_over_blue(g, d_m0.mesh, d_m0.material, 4u32, 8u32, 8u32)?)
+        assert mean_m0.x > 0.99 && mean_m0.z < 0.01
+
+        let m2_json = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":1.5,$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_m2 = g.glb_scene(make_quad_glb(split_png.view_of(), "image/png", m2_json, true).view_of())?[0].part
+        let mean_m2 = openpbr_mean(trace_over_blue(g, d_m2.mesh, d_m2.material, 4u32, 8u32, 8u32)?)
+        assert mean_m2.x < 0.01 && mean_m2.z > 0.99
+
+        // MASK with baseColorFactor[3] = 0.8, alphaCutoff = 0.5 (eff 0.625): a=150/255 (0.588) dropped, a=180/255 (0.706) kept.
+        let lo_png = embedpng_encode(1u32, 1u32, 8u8, 6u8, [0u8, 255u8, 0u8, 0u8, 150u8], .None, false)
+        let hi_png = embedpng_encode(1u32, 1u32, 8u8, 6u8, [0u8, 0u8, 0u8, 0u8, 180u8], .None, false)
+        let mf_json = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,0.8],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_lo = g.glb_scene(make_quad_glb(lo_png.view_of(), "image/png", mf_json, true).view_of())?[0].part
+        let d_hi = g.glb_scene(make_quad_glb(hi_png.view_of(), "image/png", mf_json, true).view_of())?[0].part
+        assert openpbr_mean(trace_over_blue(g, d_lo.mesh, d_lo.material, 4u32, 4u32, 4u32)?).z > 0.99
+        assert openpbr_mean(trace_over_blue(g, d_hi.mesh, d_hi.material, 4u32, 4u32, 4u32)?).x > 0.99
+
+        // OPAQUE ignores a == 0 and baseColorFactor[3] == 0.
+        let op_json = "{\"alphaMode\":\"OPAQUE\",$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,0],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_op = g.glb_scene(make_quad_glb(split_png.view_of(), "image/png", op_json, true).view_of())?[0].part
+        let mean_op = openpbr_mean(trace_over_blue(g, d_op.mesh, d_op.material, 4u32, 8u32, 8u32)?)
+        assert mean_op.x > 0.99 && mean_op.z < 0.01
+
+        // BLEND RGBA PNG: R=255, A=128 (~0.502).
+        let half_png = embedpng_encode(1u32, 1u32, 8u8, 6u8, [0u8, 255u8, 0u8, 0u8, 128u8], .None, false)
+        let bl_json = "{\"alphaMode\":\"BLEND\",$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_bl = g.glb_scene(make_quad_glb(half_png.view_of(), "image/png", bl_json, true).view_of())?[0].part
+        let mean_bl = openpbr_mean(trace_over_blue(g, d_bl.mesh, d_bl.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mean_bl.x - 0.502f32) < 0.05 && std.f32.abs(mean_bl.z - 0.498f32) < 0.05
+
+        // BLEND scalar-only baseColorFactor[3] = 0.35 (no baseColorTexture, no TEXCOORD_0).
+        let sc_json = "{\"alphaMode\":\"BLEND\",$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,0.35],\"metallicFactor\":0}}"
+        let d_sc = g.glb_scene(make_quad_glb(half_png.view_of(), "image/png", sc_json, false).view_of())?[0].part
+        let mean_sc = openpbr_mean(trace_over_blue(g, d_sc.mesh, d_sc.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mean_sc.x - 0.35f32) < 0.05 && std.f32.abs(mean_sc.z - 0.65f32) < 0.05
+
+        // BLEND JPEG baseColorTexture (no alpha channel) with baseColorFactor[3] = 0.5.
+        let jpg = tiny_valid_jpeg()?
+        let jp_json = "{\"alphaMode\":\"BLEND\",$emit_red,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,0.5],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}}"
+        let d_jp = g.glb_scene(make_quad_glb(jpg.view_of(), "image/jpeg", jp_json, true).view_of())?[0].part
+        let mean_jp = openpbr_mean(trace_over_blue(g, d_jp.mesh, d_jp.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mean_jp.x - 0.5f32) < 0.05 && std.f32.abs(mean_jp.z - 0.5f32) < 0.05
+    }
+}
+
+test "bloodshot.gpu: glTF packed clearcoatRoughnessTexture reads green channel" {
+    provide { Host } {
+        // Inverted R and G: smooth_g has R=240, G=12; rough_g has R=12, G=240.
+        let smooth_png = embedpng_encode(1u32, 1u32, 8u8, 2u8, [0u8, 240u8, 12u8, 255u8], .None, false)
+        let rough_png = embedpng_encode(1u32, 1u32, 8u8, 2u8, [0u8, 12u8, 240u8, 0u8], .None, false)
+        let coat_json = "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"roughnessFactor\":0.8},\"extensions\":{\"KHR_materials_specular\":{\"specularFactor\":0},\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1,\"clearcoatRoughnessFactor\":1,\"clearcoatRoughnessTexture\":{\"index\":0}}}}"
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let m_smooth = g.glb_scene(make_quad_glb(smooth_png.view_of(), "image/png", coat_json, true).view_of())?[0].part.material
+        let m_rough = g.glb_scene(make_quad_glb(rough_png.view_of(), "image/png", coat_json, true).view_of())?[0].part.material
+        let light = OpenPbrLight { eye: v3(0.0, 0.0, 4.0), light_dir: v3(0.0, 0.0, -1.0), rad: v3(10.0, 10.0, 10.0) }
+        let sharp = openpbr_trace_dir(g, panel, light, m_smooth)?
+        let broad = openpbr_trace_dir(g, panel, light, m_rough)?
+        assert sharp.x > broad.x * 20.0
+    }
+}
+
+priv fn trace_side_lit_slab(g: Geometry3D, slab: MeshId, panel: MeshId, mat: Material3D) -> V3
+        needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 2.2), target: v3(0.0, 0.0, 0.0), focus_distance: 2.2, fov_y_deg: 28.0
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(73u64), spp: 64u32, bounces: 8u32, denoise_passes: 0u32
+        firefly_limit: 0.0, environment: v3(0.0, 0.0, 0.0)
+    })
+    s.instance(slab, Transform3D {}, mat)
+    // Large bright side softbox out of the direct camera sightline.
+    s.area_light(panel, v3(1.4, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 1.6, 1.6, v3(40.0, 40.0, 40.0))
+    openpbr_mean(trace_size(g, s, 16u32, 16u32)?)
+}
+
+test "bloodshot.gpu: glTF KHR_materials_scatter slab scatters side light brighter than pure absorption" {
+    provide { Host } {
+        let png = embedpng_encode(1u32, 1u32, 8u8, 2u8, [0u8, 255u8, 255u8, 255u8], .None, false)
+        let pbr = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,1],\"metallicFactor\":0,\"roughnessFactor\":0.0}"
+        let vol = "\"KHR_materials_transmission\":{\"transmissionFactor\":1},\"KHR_materials_ior\":{\"ior\":1.35},\"KHR_materials_volume\":{\"thicknessFactor\":0.5,\"attenuationDistance\":0.25,\"attenuationColor\":[0.2,0.2,0.2]}"
+        let abs_json = "{$pbr,\"extensions\":{$vol}}"
+        let sca_json = "{$pbr,\"extensions\":{$vol,\"KHR_materials_scatter\":{\"scatterStrengthFactor\":1,\"multiscatterColorFactor\":[0.0,0.9,0.0],\"scatterAnisotropy\":0.0}}}"
+        let g = Geometry3D {}
+        let slab = g.add(Mesh3D.slab(v3(0.8, 0.8, 0.5), 0.0))
+        let panel = g.add(Mesh3D.panel())
+        let m_abs = g.glb_scene(make_quad_glb(png.view_of(), "image/png", abs_json, true).view_of())?[0].part.material
+        let m_sca = g.glb_scene(make_quad_glb(png.view_of(), "image/png", sca_json, true).view_of())?[0].part.material
+        let c_abs = trace_side_lit_slab(g, slab, panel, m_abs)?
+        let c_sca = trace_side_lit_slab(g, slab, panel, m_sca)?
+        assert c_sca.y > c_abs.y + 0.05f32 && c_sca.y > c_sca.x * 5.0f32
+    }
+}
+
+priv fn make_colored_quad_glb(
+    img: [u8], mat_json: str, alphas: [f32; 4], comp_type: u64, has_uv: bool,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let verts: [f32; 32] = [
+        -1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+         1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+         1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+        -1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+    ]
+    for v in verts { body.push_u32_le(v.to_bits()) }
+    for j in [0u16, 1u16, 2u16, 0u16, 2u16, 3u16] { body.push_u16_le(j) }
+    let col_off = body.len()
+    for a in alphas {
+        if comp_type == 5121u64 {
+            let q = (a * 255.0f32 + 0.5f32).to_u8()
+            for c in [255u8, 255u8, 255u8, q] { body.push_byte(c) }
+        } else {
+            for c in [1.0f32, 1.0f32, 1.0f32, a] { body.push_u32_le(c.to_bits()) }
+        }
+    }
+    let col_len = body.len() - col_off
+    let img_off = body.len()
+    let img_len = img.len()
+    body.push_bytes(img)
+    while body.len() % 4 != 0 { body.push_byte(0u8) }
+    let norm = if comp_type == 5126u64 { "false" } else { "true" }
+    let attrs = if has_uv {
+        "{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":4}"
+    } else {
+        "{\"POSITION\":0,\"NORMAL\":1,\"COLOR_0\":4}"
+    }
+    let out = std.bytes.Bytes.new()
+    for w in [0x46546c67u32, 2u32, 0u32, 0u32, 0x4e4f534au32] { out.push_u32_le(w) }
+    out.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${body.len()}}],")
+    out.push_str("\"bufferViews\":[{\"buffer\":0,\"byteLength\":128,\"byteStride\":32},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":128,\"byteLength\":12},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":$col_off,\"byteLength\":$col_len},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":$img_off,\"byteLength\":$img_len}],")
+    out.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},")
+    out.push_str("{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},")
+    out.push_str("{\"bufferView\":2,\"componentType\":$comp_type,\"normalized\":$norm,\"count\":4,\"type\":\"VEC4\"}],")
+    out.push_str("\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\"}],")
+    out.push_str("\"samplers\":[{\"wrapS\":33071,\"wrapT\":33071}],")
+    out.push_str("\"textures\":[{\"source\":0,\"sampler\":0}],")
+    out.push_str("\"materials\":[$mat_json],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    out.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":$attrs,\"indices\":3,\"material\":0}]}]}")
+    while out.len() % 4 != 0 { out.push_byte(32u8) }
+    out.put_u32_le(12, (out.len() - 20).to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0x004e4942u32)
+    out.push_bytes(body.view_of())
+    out.put_u32_le(8, out.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn column_mean_rgb(px: [f32], w: u64, h: u64, x: u64) -> V3 {
+    let r = 0.0f32; let g = 0.0f32; let b = 0.0f32
+    for y in 0..h {
+        let at = 4 * (y * w + x)
+        r += px[at]; g += px[at + 1]; b += px[at + 2]
+    }
+    let inv = 1.0f32 / h.to_f32()
+    v3(r * inv, g * inv, b * inv)
+}
+
+test "bloodshot.gpu: glTF VEC4 COLOR_0 alpha renders uniform and varying MASK and BLEND coverage" {
+    provide { Host } {
+        let half_png = embedpng_encode(1u32, 1u32, 8u8, 6u8, [0u8, 255u8, 0u8, 0u8, 128u8], .None, false)
+        let emit_red = "\"emissiveFactor\":[1,0,0],\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.0}}"
+        let pbr_plain = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0}"
+        let pbr_half = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,0.5],\"metallicFactor\":0}"
+        let pbr_tex = "\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1],\"metallicFactor\":0,\"baseColorTexture\":{\"index\":0}}"
+        let g = Geometry3D {}
+
+        // 1. Untextured MASK and BLEND with uniform COLOR_0.a = 0.0 -> fully transparent over blue.
+        let zeros: [f32; 4] = [0.0f32, 0.0, 0.0, 0.0]
+        for mode in ["MASK", "BLEND"] {
+            let d = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"$mode\",$emit_red,$pbr_plain}", zeros, 5126u64, false).view_of())?[0].part
+            let m = openpbr_mean(trace_over_blue(g, d.mesh, d.material, 4u32, 8u32, 8u32)?)
+            assert m.x < 0.01 && m.z > 0.99
+        }
+
+        // 2. Uniform COLOR_0.a = 0.4: MASK (0.5 dropped, 0.3 kept), BLEND (~0.4), * baseColorFactor[3]=0.5 (~0.2), * tex.a (~0.201), and UNSIGNED_BYTE.
+        let a04: [f32; 4] = [0.4f32, 0.4, 0.4, 0.4]
+        let d_md = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,$emit_red,$pbr_plain}", a04, 5126u64, false).view_of())?[0].part
+        assert openpbr_mean(trace_over_blue(g, d_md.mesh, d_md.material, 4u32, 4u32, 4u32)?).z > 0.99
+        let d_mk = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.3,$emit_red,$pbr_plain}", a04, 5126u64, false).view_of())?[0].part
+        assert openpbr_mean(trace_over_blue(g, d_mk.mesh, d_mk.material, 4u32, 4u32, 4u32)?).x > 0.99
+
+        let d_b4 = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_plain}", a04, 5126u64, false).view_of())?[0].part
+        let mb4 = openpbr_mean(trace_over_blue(g, d_b4.mesh, d_b4.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mb4.x - 0.4f32) < 0.05 && std.f32.abs(mb4.z - 0.6f32) < 0.05
+
+        let d_u8 = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_plain}", a04, 5121u64, false).view_of())?[0].part
+        let mu8 = openpbr_mean(trace_over_blue(g, d_u8.mesh, d_u8.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mu8.x - 0.4f32) < 0.05 && std.f32.abs(mu8.z - 0.6f32) < 0.05
+
+        let d_bh = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_half}", a04, 5126u64, false).view_of())?[0].part
+        let mbh = openpbr_mean(trace_over_blue(g, d_bh.mesh, d_bh.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mbh.x - 0.2f32) < 0.05 && std.f32.abs(mbh.z - 0.8f32) < 0.05
+
+        let d_bt = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_tex}", a04, 5126u64, true).view_of())?[0].part
+        let mbt = openpbr_mean(trace_over_blue(g, d_bt.mesh, d_bt.material, 64u32, 16u32, 16u32)?)
+        assert std.f32.abs(mbt.x - 0.201f32) < 0.05 && std.f32.abs(mbt.z - 0.799f32) < 0.05
+
+        // 3. Per-vertex-varying COLOR_0.a gradient (left x=-1 -> 0.0, right x=+1 -> 1.0).
+        // At z=0, fov_y=40 deg, eye z=2: col 1 sits at u ~= 0.204, col 14 sits at u ~= 0.796.
+        let grad: [f32; 4] = [0.0f32, 1.0, 1.0, 0.0]
+        let d_gm = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,$emit_red,$pbr_plain}", grad, 5126u64, false).view_of())?[0].part
+        let px_gm = trace_over_blue(g, d_gm.mesh, d_gm.material, 8u32, 16u32, 16u32)?
+        let gm_l = column_mean_rgb(px_gm.view_of(), 16, 16, 1)
+        let gm_r = column_mean_rgb(px_gm.view_of(), 16, 16, 14)
+        assert gm_l.x < 0.01 && gm_l.z > 0.99 && gm_r.x > 0.99 && gm_r.z < 0.01
+
+        let d_gb = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_plain}", grad, 5126u64, false).view_of())?[0].part
+        let px_gb = trace_over_blue(g, d_gb.mesh, d_gb.material, 64u32, 16u32, 16u32)?
+        let gb_l = column_mean_rgb(px_gb.view_of(), 16, 16, 1)
+        let gb_r = column_mean_rgb(px_gb.view_of(), 16, 16, 14)
+        assert std.f32.abs(gb_l.x - 0.204f32) < 0.06 && std.f32.abs(gb_r.x - 0.796f32) < 0.06
+
+        // Textured varying gradient (tex.a = 128/255 ~= 0.502): col 1 ~= 0.102, col 14 ~= 0.399.
+        let d_gmt = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.3,$emit_red,$pbr_tex}", grad, 5126u64, true).view_of())?[0].part
+        let px_gmt = trace_over_blue(g, d_gmt.mesh, d_gmt.material, 8u32, 16u32, 16u32)?
+        assert column_mean_rgb(px_gmt.view_of(), 16, 16, 1).z > 0.99
+        assert column_mean_rgb(px_gmt.view_of(), 16, 16, 14).x > 0.99
+
+        let d_gbt = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"BLEND\",$emit_red,$pbr_tex}", grad, 5126u64, true).view_of())?[0].part
+        let px_gbt = trace_over_blue(g, d_gbt.mesh, d_gbt.material, 64u32, 16u32, 16u32)?
+        let gbt_l = column_mean_rgb(px_gbt.view_of(), 16, 16, 1)
+        let gbt_r = column_mean_rgb(px_gbt.view_of(), 16, 16, 14)
+        assert std.f32.abs(gbt_l.x - 0.102f32) < 0.06 && std.f32.abs(gbt_r.x - 0.399f32) < 0.06
+
+        // 4. Encoded vertex alpha must not leak into metallic_delta on lit dielectric surfaces.
+        let lit_mat = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.1,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.2,0.2,1],\"metallicFactor\":0,\"roughnessFactor\":0.25},\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.0}}}"
+        let d_lit = g.glb_scene(make_colored_quad_glb(half_png.view_of(), lit_mat, grad, 5126u64, false).view_of())?[0].part
+        let panel = g.add(Mesh3D.panel())
+        let sl = Scene3D {}
+        sl.begin(Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 40.0 },
+                 Trace3D { sample_key: .Some(41u64), spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 })
+        sl.instance(d_lit.mesh, Transform3D {}, d_lit.material)
+        sl.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(std.f32.PI, std.f32.PI, std.f32.PI))
+        let lit_px = trace_size(g, sl, 16u32, 16u32)?
+        let lit_r = column_mean_rgb(lit_px.view_of(), 16, 16, 14)
+        // Pure Lambertian (metallic=0, ior=1) reflects albedo 0.8 (metallic=1 would drop diffuse to ~0 and spike/miss GGX).
+        assert std.f32.abs(lit_r.x - 0.8f32) < 0.05 && std.f32.abs(lit_r.y - 0.2f32) < 0.05
+
+        // 5. OPAQUE with COLOR_0.a = 0.0 stays 100% opaque.
+        let d_op = g.glb_scene(make_colored_quad_glb(half_png.view_of(), "{\"alphaMode\":\"OPAQUE\",$emit_red,$pbr_plain}", zeros, 5126u64, false).view_of())?[0].part
+        let mop = openpbr_mean(trace_over_blue(g, d_op.mesh, d_op.material, 4u32, 8u32, 8u32)?)
+        assert mop.x > 0.99 && mop.z < 0.01
+    }
+}

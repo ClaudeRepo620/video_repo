@@ -1,0 +1,540 @@
+/// The motion command and the output modes that need audio.
+namespace bloodshot
+
+/// Command-line flags shared by every `bloodshot` scene executable.
+@derive(cli.Command)
+pub struct FilmCli {
+    @cli.Command(short: "o", long: "render", help: "Render video to path (.mp4, .mov, .rgb.mov lossless, .webm, .gif)")
+    pub render: Option<str>
+    @cli.Command(long: "still", help: "Render a single sRGB PNG still frame to path")
+    pub still: Option<str>
+    @cli.Command(long: "match-render", help: "With --still, use the video frame boundary, shutter and dither")
+    pub match_render: bool
+    @cli.Command(long: "stills", help: "Render selected video frames to dir/fN.png with one bake and the video shutter")
+    pub stills: Option<str>
+    @cli.Command(long: "negative", help: "With --stills, also save opaque linear Rec.709 plates (new fN.exr, before optics and titles)")
+    pub negative: bool
+    @cli.Command(long: "trace-detail", help: "MetalRT: trace and denoise at 1x or 2x per axis (1 or 2)")
+    pub trace_detail: Option<u64>
+    @cli.Command(long: "temporal-merge", help: "MetalRT: merge 0, 1 or 2 raw frames on each side before OIDN")
+    pub temporal_merge: Option<u64>
+    @cli.Command(long: "loop", help: "Treat film as a seamless loop (wrap shutter and temporal merge; check cyclic audio seam on --lint)")
+    pub temporal_loop: bool
+    @cli.Command(long: "views", help: "Scene3D cameras for --stills, e.g. -45,0,45; comma columns, semicolon rows. --size is one view.")
+    pub views: Option<str>
+    @cli.Command(long: "at", help: "Timestamp for --still or comma-separated frame picks for --stills", default: "0ms")
+    pub at: str
+    @cli.Command(long: "strip", help: "Render a labeled beat contact-sheet PNG to path")
+    pub strip: Option<str>
+    @cli.Command(long: "cols", help: "Columns in --strip contact sheet", default: "4")
+    pub cols: u64
+    @cli.Command(long: "frames", help: "Number of frames in --strip contact sheet", default: "12")
+    pub frames: u64
+    @cli.Command(long: "lint", help: "Run CPU pre-render motion/layout/contrast/LUFS verifier and exit")
+    pub lint: bool
+    @cli.Command(long: "scout", help: "Measure named subjects across the actual shot on the CPU; prints JSON with --stills picks")
+    pub scout: bool
+    @cli.Command(long: "fail-fast", help: "Stop --lint at the first frame that records a defect")
+    pub fail_fast: bool
+    @cli.Command(long: "json", help: "Emit machine-readable single-object JSON for --params, --stills, --lint, --pick or --dump-layout")
+    pub json: bool
+    @cli.Command(long: "params", help: "List editable film parameters and their resolved values, then exit")
+    pub params: bool
+    @cli.Command(long: "set", value_name: "NAME=VALUE", help: "Edit a cue (e.g. CUT=1500ms or CUT=+500ms); repeat in order")
+    pub sets: Vec<str>
+    @cli.Command(
+        long: "params-json",
+        value_name: "PATH|JSON",
+        help: "Load parameter overrides from a JSON file or inline '{...}' object (before --set)"
+    )
+    pub params_json: Option<str>
+    @cli.Command(long: "beats", help: "Render 1080p sRGB PNG stills for every beat & midpoint into directory")
+    pub beats: Option<str>
+    @cli.Command(long: "preview", help: "Open live native interactive WindowShell scrubber")
+    pub preview: bool
+    @cli.Command(long: "fps", help: "Override frame rate (1..=240)", default: "0")
+    pub fps: u64
+    @cli.Command(long: "size", help: "Override output pixel dimensions WxH (e.g. 1920x1080)")
+    pub size: Option<str>
+    @cli.Command(long: "scale", help: "Override backing scale (1 or 2), or integer upscale (1..=4) for --crop", default: "0")
+    pub scale: u64
+    @cli.Command(
+        long: "layout-size",
+        help: "Render at 1 pixel per layout point, keeping resolved framing, fps, shutter and audio (before --size/--scale)"
+    )
+    pub layout_size: bool
+    @cli.Command(long: "backend", help: "Encoder backend: auto | ffmpeg | vaapi | nvenc | mf | avfoundation", default: "auto")
+    pub backend: str
+    @cli.Command(long: "frame-hashes", help: "Print SHA-256 of each raw BGRA frame before encoding")
+    pub frame_hashes: bool
+    @cli.Command(long: "crf", help: "Encoder quality CRF (ffmpeg, default 17 or the chosen preset)")
+    pub crf: Option<u64>
+    @cli.Command(long: "film-grain", help: "AV1 film grain synthesis level 0..50 for .av1.mp4", default: "0")
+    pub film_grain: u64
+    @cli.Command(long: "beat", help: "Render only the named beat window")
+    pub beat: Option<str>
+    @cli.Command(long: "around", help: "Render or strip a resolved time control's action; explicit --from/--to override either boundary")
+    pub around: Option<CueTarget>
+    @cli.Command(long: "pad", require: "around", help: "Pre/post-roll on cue-derived edges (250ms, 0.25s or f12)")
+    pub padding: Option<str>
+    @cli.Command(long: "from", help: "Start timestamp override (e.g. 1.0s, 500ms, f30)")
+    pub from_at: Option<str>
+    @cli.Command(long: "to", help: "End timestamp override (e.g. 3.5s, 2000ms, f120)")
+    pub to_at: Option<str>
+    @cli.Command(long: "no-verify", help: "Skip pre-render CPU bloodshot.verify gate")
+    pub no_verify: bool
+    @cli.Command(long: "no-audio", help: "Omit audio tracks from rendered video and skip LUFS check")
+    pub no_audio: bool
+    @cli.Command(long: "audio-out", help: "Write the film's mixed 48 kHz stereo PCM WAV to path without rendering video")
+    pub audio_out: Option<str>
+    @cli.Command(long: "audio-copy", help: "Stream-copy an existing audio track into --render output without re-encoding")
+    pub audio_copy: Option<str>
+    @cli.Command(long: "audio-bitrate", help: "AAC/Opus audio bitrate in kbps, 32..512 (ffmpeg, default 256)")
+    pub audio_bitrate: Option<u64>
+    @cli.Command(long: "transparent", help: "Preserve alpha channel (ProRes 4444 MOV, VP9 WebM, and 2D PNG --still/--stills)")
+    pub transparent: bool
+    @cli.Command(long: "draft", help: "Fast preview: 960x540 @ 30fps, 1x scale, 1x shutter, no audio (pass --no-verify to skip CPU verify)")
+    pub draft: bool
+    @cli.Command(long: "previs", help: "Fast animatic: 960x540 @ 12fps, 1x scale, 1x shutter, H.264 MP4, no audio, no verify")
+    pub previs: bool
+    @cli.Command(
+        long: "preset",
+        help: "Named export preset: master | master-10bit | print | social-x | twitter | prores | web-vp9 | draft | previs"
+    )
+    pub preset: Option<str>
+    @cli.Command(long: "chunk", help: "Render GOP-aligned parallel chunk k/N (1-based k of N)")
+    pub chunk: Option<str>
+    @cli.Command(long: "resume", help: "Resume an interrupted --render or --stills run, skipping completed valid frames")
+    pub resume: bool
+    @cli.Command(long: "shutter-samples", help: "Motion blur sub-frame samples: 1..=16 or auto (default: auto for 2D renders)")
+    pub shutter_samples: Option<str>
+    @cli.Command(
+        long: "shutter-range",
+        value_name: "START..END:N",
+        help: "Override shutter samples (1..=16) on half-open 0-based frame range [START, END); repeatable or comma-separated"
+    )
+    pub shutter_ranges: Vec<str>
+    @cli.Command(long: "shutter-deg", help: "Motion blur shutter angle in degrees: 0..=360")
+    pub shutter_deg: Option<str>
+    @cli.Command(long: "shutter-kernel", help: "Shutter weighting kernel: box | trap | hann (default: hann)")
+    pub shutter_kernel: Option<str>
+    @cli.Command(long: "no-dither", help: "Disable motion-masked static TPDF IGN dither on blur resolve")
+    pub no_dither: bool
+    @cli.Command(
+        long: "dump-layout",
+        help: "Pure CPU layout dump of visible runs, boxes & tags at timestamp(s) or range (e.g. 2.5s, f0,f30, f0..f5, f0..=f5)"
+    )
+    pub dump_layout: Option<str>
+    @cli.Command(long: "crop", help: "Render full-res pixel ROI x,y,w,h@t (e.g. 120,80,320,180@2.5s)")
+    pub crop: Option<str>
+    @cli.Command(long: "out", help: "Output PNG path for --crop")
+    pub out: Option<str>
+    @cli.Command(long: "pick", help: "Inspect 3D hit, reflection ray, and per-light contribution at pixel x,y (uses --at, --json)")
+    pub pick: Option<str>
+    @cli.Command(long: "pick-dist", help: "Lamp distance(s) in meters for --pick aim_highlight (default: 1,2,3)")
+    pub pick_dist: Option<str>
+    @cli.Command(long: "export-glb", help: "Export static Scene3D geometry at --at as a binary glTF 2.0 (.glb) file")
+    pub export_glb: Option<str>
+    @cli.Command(
+        long: "view-worker",
+        arity: 2,
+        value_name: "WxH OUT",
+        help: "Run resident JSONL viewer worker on stdin/stdout, writing BGRA8 frames to OUT"
+    )
+    pub view_worker: Option<(str, str)>
+    @cli.Command(long: "session", help: "Run resident NDJSON lookdev session on stdin/stdout")
+    pub session: bool
+}
+
+/// Validated, half-open 0-based frame override `[start, end)` for `--shutter-range`.
+@derive(Copy, Eq, Show)
+priv struct ShutterRange {
+    priv start: u64
+    priv end: u64
+    priv samples: SubSamples
+}
+
+priv fn parse_shutter_range_item(raw: str) -> ShutterRange fails { Error } {
+    let item = raw.trim()
+    if item.is_empty() {
+        fail err(ErrorKind.Cli, "empty entry in --shutter-range (expected START..END:N)")
+    }
+    let colon = try { item.find(":")? } catch {
+        NotFound { .. } => fail err(ErrorKind.Cli, "invalid --shutter-range '$item' (expected START..END:N)")
+    }
+    let span = item[0..colon].clone()
+    let n_str = item[(colon + 1)..item.len()].clone()
+    let dots = try { span.find("..")? } catch {
+        NotFound { .. } => fail err(ErrorKind.Cli, "invalid --shutter-range '$item' (expected START..END:N)")
+    }
+    let start_str = span[0..dots].clone()
+    let end_str = span[(dots + 2)..span.len()].clone()
+    if start_str.is_empty() || end_str.is_empty() || n_str.is_empty() || n_str.trim().len() != n_str.len() {
+        fail err(ErrorKind.Cli, "invalid --shutter-range '$item' (expected START..END:N)")
+    }
+    let start = try { cli.read_u64(start_str)? } catch {
+        _ => fail err(ErrorKind.Cli, "invalid start frame in --shutter-range '$item' (expected 0-based integer)")
+    }
+    let end = try { cli.read_u64(end_str)? } catch {
+        _ => fail err(ErrorKind.Cli, "invalid end frame in --shutter-range '$item' (expected 0-based integer)")
+    }
+    if start >= end {
+        fail err(ErrorKind.Cli, "--shutter-range '$item' requires START < END (half-open [START, END))")
+    }
+    let mode = try { parse_shutter_samples(n_str)? } catch {
+        Error { .. } => fail err(ErrorKind.Cli, "invalid sample count in --shutter-range '$item' (expected 1..=16)")
+    }
+    let ShutterMode.Fixed { samples } = mode else {
+        fail err(ErrorKind.Cli, "invalid sample count in --shutter-range '$item' (expected integer 1..=16, not auto)")
+    }
+    ShutterRange { start, end, samples }
+}
+
+/// Parses repeatable and/or comma-separated `--shutter-range START..END:N` specs into a sorted,
+/// disjoint, coalesced canonical schedule. Rejects malformed, empty, or overlapping ranges.
+priv fn parse_shutter_ranges(raws: [str]) -> Vec<ShutterRange> fails { Error } {
+    let parsed: Vec<ShutterRange> = []
+    for raw in raws {
+        for part in raw.split(",") {
+            parsed.push(parse_shutter_range_item(part)?)
+        }
+    }
+    // Insertion sort by (start, end) so canonical order never depends on flag order.
+    for i in 1..parsed.len() {
+        let key = parsed[i]
+        let j = i
+        while j > 0 && (parsed[j - 1].start > key.start || (parsed[j - 1].start == key.start && parsed[j - 1].end > key.end)) {
+            let prev = parsed[j - 1]
+            parsed[j] = prev
+            j -= 1
+        }
+        parsed[j] = key
+    }
+    let out: Vec<ShutterRange> = []
+    for r in parsed {
+        if out.len() > 0 {
+            let last_ix = out.len() - 1
+            let prev = out[last_ix]
+            if r.start < prev.end {
+                fail err(
+                    ErrorKind.Cli,
+                    "overlapping --shutter-range '${prev.start}..${prev.end}:${prev.samples.to_u64()}' and '${r.start}..${r.end}:${r.samples.to_u64()}'",
+                )
+            }
+            if r.start == prev.end && r.samples == prev.samples {
+                out[last_ix] = ShutterRange { start: prev.start, end: r.end, samples: prev.samples }
+                continue
+            }
+        }
+        out.push(r)
+    }
+    out
+}
+
+/// Canonical manifest encoding of a sorted, disjoint `ShutterRange` schedule (`""` when empty).
+priv fn format_shutter_ranges(ranges: [ShutterRange]) -> str {
+    let out: str = ""
+    for i in 0..ranges.len() {
+        if i > 0 { out.push(",") }
+        let r = ranges[i]
+        out.push("${r.start}..${r.end}:${r.samples.to_u64()}")
+    }
+    out
+}
+
+priv fn shutter_ranges_cover(ranges: [ShutterRange], frame: u64) -> bool {
+    for r in ranges {
+        if frame < r.start { return false }
+        if frame < r.end { return true }
+    }
+    false
+}
+
+/// Upper bound on frames expanded by a single multi-frame `--dump-layout` request.
+priv const DUMP_LAYOUT_MAX_FRAMES: u64 = 4096
+
+/// Parsed `--dump-layout` timestamps. `multi` is true whenever the input used `,` or `..`,
+/// keeping bare single-timestamp dumps on the original single-object JSON schema.
+priv struct LayoutDumpSpec {
+    priv times_ns: Vec<u64>
+    priv multi: bool
+}
+
+priv fn parse_layout_range(item: str, dots: u64, fps: Fps, total: u64, mut out: Vec<u64>) fails { Error } {
+    let lo_s = item[0..dots].trim()
+    let rest = item[(dots + 2)..item.len()]
+    let inclusive = rest.starts_with("=")
+    let hi_s = if inclusive { rest[1..rest.len()].trim() } else { rest.trim() }
+    if lo_s.is_empty() || hi_s.is_empty() {
+        fail err(ErrorKind.Cli, "invalid range '$item' in --dump-layout (expected START..END or START..=END)")
+    }
+    let lo = ns_to_frame(parse_time_ns(lo_s, fps)?, fps)
+    let hi = ns_to_frame(parse_time_ns(hi_s, fps)?, fps)
+    let end_excl = if inclusive {
+        if lo > hi { fail err(ErrorKind.Cli, "--dump-layout range '$item' requires START <= END") }
+        if hi >= total { fail err(ErrorKind.Cli, "frame $hi is outside this $total-frame film") }
+        hi + 1
+    } else {
+        if lo >= hi { fail err(ErrorKind.Cli, "--dump-layout range '$item' requires START < END (half-open [START, END))") }
+        if hi > total { fail err(ErrorKind.Cli, "frame ${hi - 1} is outside this $total-frame film") }
+        hi
+    }
+    let count = end_excl - lo
+    if count > DUMP_LAYOUT_MAX_FRAMES || out.len() > DUMP_LAYOUT_MAX_FRAMES - count {
+        fail err(ErrorKind.Cli, "--dump-layout exceeds $DUMP_LAYOUT_MAX_FRAMES frames")
+    }
+    for f in lo..end_excl {
+        out.push(frame_to_ns(f, fps))
+    }
+}
+
+/// Parses `--dump-layout` into one exact timestamp (backward-compatible single mode) or an
+/// ordered list of comma-separated timestamps and `START..END` / `START..=END` frame ranges.
+priv fn parse_layout_times(raw: str, fps: Fps, total: u64) -> LayoutDumpSpec fails { Error } {
+    if !raw.contains(",") && !raw.contains("..") {
+        let t_ns = parse_time_ns(raw, fps)?
+        require_frame_in_bounds(ns_to_frame(t_ns, fps), total)?
+        return LayoutDumpSpec { times_ns: [t_ns], multi: false }
+    }
+    let times_ns: Vec<u64> = []
+    for part in raw.split(",") {
+        let item = part.trim()
+        if item.is_empty() {
+            fail err(ErrorKind.Cli, "missing timestamp in --dump-layout '$raw'")
+        }
+        let dots_opt: Option<u64> = try { .Some(item.find("..")?) } catch { NotFound { .. } => .None }
+        if dots_opt is .Some(dots) {
+            parse_layout_range(item, dots, fps, total, mut times_ns)?
+        } else {
+            let t_ns = parse_time_ns(item, fps)?
+            require_frame_in_bounds(ns_to_frame(t_ns, fps), total)?
+            if times_ns.len() >= DUMP_LAYOUT_MAX_FRAMES {
+                fail err(ErrorKind.Cli, "--dump-layout exceeds $DUMP_LAYOUT_MAX_FRAMES frames")
+            }
+            times_ns.push(t_ns)
+        }
+    }
+    LayoutDumpSpec { times_ns, multi: true }
+}
+
+priv fn blur_for_frame(base: BlurConfig, ranges: [ShutterRange], frame: u64) -> BlurConfig {
+    for r in ranges {
+        if frame < r.start { break }
+        if frame < r.end {
+            return BlurConfig { mode: ShutterMode.Fixed { samples: r.samples }, yield_to_scene3d: false, ..base }
+        }
+    }
+    base
+}
+
+/// Resizes `spec` to one physical pixel per logical layout point (`BackingScale.OneX`),
+/// preserving the point grid, fps, shutter and all other canvas fields.
+priv fn canvas_at_layout_size(spec: CanvasSpec) -> CanvasSpec fails { Error } {
+    let factor = spec.scale.factor().to_u64()
+    if factor == 1 { return spec }
+    let w = spec.width_px.to_u64()
+    let h = spec.height_px.to_u64()
+    if w % factor != 0 || h % factor != 0 {
+        fail err(
+            ErrorKind.Cli,
+            "--layout-size requires even integer layout dimensions in 16..=7680 (canvas ${w}x${h} px at ${factor}x is ${spec.logical_w()}x${spec.logical_h()} pt)",
+        )
+    }
+    let lw = (w / factor).to_u32()
+    let lh = (h / factor).to_u32()
+    if lw >= 16u32 && lw <= 7680u32 && lw % 2u32 == 0u32 && lh >= 16u32 && lh <= 7680u32 && lh % 2u32 == 0u32 {
+        CanvasSpec { width_px: EvenPx(lw), height_px: EvenPx(lh), scale: BackingScale.OneX, ..spec }
+    } else {
+        fail err(
+            ErrorKind.Cli,
+            "--layout-size requires even integer layout dimensions in 16..=7680 (canvas ${w}x${h} px at ${factor}x is ${lw}x${lh} pt)",
+        )
+    }
+}
+
+priv fn apply_cli_spec_overrides(
+    mut opts_cli: FilmCli, duration_ns: u64, is_crop: bool, mut spec: CanvasSpec, mut blur: BlurConfig,
+) fails { Error } {
+    if opts_cli.trace_detail is .Some(detail) {
+        if detail != 1 && detail != 2 { fail err(ErrorKind.Cli, "--trace-detail must be 1 or 2") }
+        spec.trace_detail = detail.to_u32()
+    }
+    if opts_cli.temporal_merge is .Some(radius) {
+        if radius > 2 { fail err(ErrorKind.Cli, "temporal merge radius must be 0, 1 or 2") }
+        spec.temporal_merge = radius.to_u8()
+    }
+    if opts_cli.temporal_loop { spec.temporal_loop = true }
+    if opts_cli.fps > 0 {
+        if opts_cli.fps > 240 { fail err(ErrorKind.Cli, "--fps must be in 1..=240") }
+        let f_u32 = opts_cli.fps.to_u32()
+        if f_u32 >= 1u32 && f_u32 <= 240u32 { spec = CanvasSpec { fps: Fps(f_u32), ..spec } }
+    }
+    opts_cli.resolve_around(spec.fps, duration_ns)?
+    if opts_cli.layout_size {
+        spec = if stray_is_set(opts_cli.size) {
+            CanvasSpec { scale: BackingScale.OneX, ..spec }
+        } else {
+            canvas_at_layout_size(spec)?
+        }
+    }
+    if opts_cli.size is .Some(sz) && sz.len > 0 {
+        let wh = parse_size_px(sz)?
+        spec = spec.with_size_px(wh.0, wh.1)
+    }
+    if !is_crop && opts_cli.scale > 0 {
+        if opts_cli.scale == 1 { spec = CanvasSpec { scale: BackingScale.OneX, ..spec } }
+        else if opts_cli.scale == 2 { spec = CanvasSpec { scale: BackingScale.Retina2x, ..spec } }
+        else { fail err(ErrorKind.Cli, "--scale must be 1 or 2 (or 1..=4 with --crop)") }
+    }
+    if opts_cli.shutter_samples is .Some(ss) && ss.len > 0 {
+        let mode = parse_shutter_samples(ss)?
+        blur = BlurConfig { mode, yield_to_scene3d: false, ..blur }
+        let samples = match mode {
+            ShutterMode.Fixed { samples } => samples
+            ShutterMode.Auto => SubSamples(1u8)
+        }
+        spec = CanvasSpec { shutter_samples: samples, ..spec }
+    }
+    if opts_cli.shutter_deg is .Some(sd) && sd.len > 0 {
+        let deg = parse_shutter_deg(sd)?
+        spec = CanvasSpec { shutter_deg: deg, ..spec }
+        if deg == 0u16 && !stray_is_set(opts_cli.shutter_samples) {
+            blur = BlurConfig { mode: ShutterMode.Fixed { samples: SubSamples(1u8) }, yield_to_scene3d: false, ..blur }
+        }
+    }
+}
+
+priv fn parse_request(args: Vec<str>) -> Result<FilmCli, cli.Usage> {
+    try {
+        Result.Ok(cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", args)?)
+    } catch {
+        u => Result.Err(u)
+    }
+}
+
+// The same request controls whether the director prints a score and whether
+// the runner reads it. In particular, bare --lint measures the actual mix.
+pub fn FilmCli.uses_audio(c: FilmCli) -> bool {
+    if c.session || c.view_worker is .Some(_) { return false }
+    if stray_is_set(c.audio_out) { return !c.no_audio }
+    if stray_is_set(c.audio_copy) { return false }
+    if c.no_audio || c.draft || c.previs || (c.preset is .Some(p) && (p == "draft" || p == "previs")) { return false }
+    if c.params || c.scout || stray_is_set(c.dump_layout) || stray_is_set(c.export_glb) || stray_is_set(c.pick) { return false }
+    if c.lint { return true }
+    !(stray_is_set(c.crop) || stray_is_set(c.beats) || stray_is_set(c.stills) ||
+      stray_is_set(c.strip) || stray_is_set(c.still))
+}
+
+/// Native-rate output picks in the order in which the reader will see them.
+/// A film using sparse geometry must cover all its sub-samples and probes too.
+/// A mixed request, changed cadence, render or verification requires the full path.
+pub fn FilmCli.still_frames(c: FilmCli, fps: Fps, duration_ns: u64) -> Option<Vec<u64>> fails { Error } {
+    if c.lint || c.scout || c.draft || c.previs || c.preset is .Some(_) || c.dump_layout is .Some(_) || c.export_glb is .Some(_) ||
+        c.pick is .Some(_) ||
+       c.crop is .Some(_) || c.beats is .Some(_) || c.render is .Some(_) || c.around is .Some(_) ||
+       (c.fps!=0 && c.fps!=fps.to_u64()) { return .None }
+    if c.session || c.view_worker is .Some(_) || c.audio_out is .Some(_) || c.preview || c.strip is .Some(_) { return .None }
+    let total=total_frames_for(duration_ns,fps)
+    if stray_is_set(c.stills) {
+        if stray_is_set(c.still) { return .None }
+        return .Some(pick_frames(c.at,fps,total)?)
+    }
+    if !stray_is_set(c.still) { return .None }
+    // A single still normally freezes a precise nanosecond. Never turn a
+    // fractional pose into a different shutter just to save preparation.
+    let at=parse_time_ns(c.at,fps)?
+    let frame=ns_to_frame(at,fps)
+    if frame>=total || (!c.match_render && frame_to_ns(frame,fps)!=at) { return .None }
+    .Some([frame])
+}
+
+/// A causal recording can stop after the last dependency of this picture.
+/// For non-monotone source clocks, inspect the complete set of still_frames.
+pub fn FilmCli.last_still(c: FilmCli, fps: Fps, duration_ns: u64) -> Option<u64> fails { Error } {
+    let .Some(frames)=c.still_frames(fps,duration_ns)? else { return .None }
+    let last=0u64
+    for frame in frames { last=std.num.max<u64>(last,frame) }
+    .Some(last)
+}
+
+/// Ask before synthesising an expensive soundtrack inside a scene constructor.
+/// Help and usage errors need no audio; run_cli owns the diagnostic.
+pub fn score_requested() -> bool needs { std.sys.Env } {
+    match parse_request(std.os.args()) {
+        .Ok(c) => c.uses_audio()
+        .Err(_) => false
+    }
+}
+
+test "bloodshot.runner: only listening and audio checks need the score" {
+    let cases: Vec<Vec<str>> = [
+        ["--no-audio"], ["--stills", "frames", "--at", "f1,f7"],
+        ["--scout"], ["--preset", "draft", "--render", "proxy.mp4"],
+        ["--previs", "--render", "anim.mp4"], ["--preset", "previs", "--render", "anim.mp4"],
+        ["--lint", "--no-audio"], ["--dump-layout", "f0"], ["--export-glb", "out.glb"], [
+            "--crop", "0,0,64,64", "--out", "shot.png"
+        ], ["--pick", "10,20"]
+    ]
+    for args in cases {
+        assert parse_request(args) is .Ok(c) && !c.uses_audio()
+    }
+    assert parse_request(["--lint"]) is .Ok(lint) && lint.uses_audio()
+    assert parse_request(["--render", "print.mp4"]) is .Ok(video) && video.uses_audio()
+    assert parse_request(["--audio-out", "mix.wav"]) is .Ok(ao)
+        && ao.audio_out is .Some("mix.wav") && ao.uses_audio()
+        && ao.still_frames(Fps(60u32), 1_000_000_000u64)? is .None
+    assert parse_request(["--audio-out", "mix.wav", "--no-audio"]) is .Ok(ao_off) && !ao_off.uses_audio()
+    assert parse_request(["--render", "out.mp4", "--audio-copy", "song.m4a"]) is .Ok(ac)
+        && ac.audio_copy is .Some("song.m4a") && !ac.uses_audio()
+    assert parse_request(["--view-worker", "256x256", "out.bgra"]) is .Ok(vw)
+        && vw.view_worker is .Some(("256x256", "out.bgra")) && !vw.uses_audio()
+        && vw.still_frames(Fps(60u32), 1_000_000_000u64)? is .None
+    assert parse_request(["--view-worker", "256x256"]) is .Err(_)
+    assert parse_request(["--session", "--size", "320x180", "--scale", "1"]) is .Ok(ss)
+        && ss.session && !ss.uses_audio()
+        && ss.still_frames(Fps(60u32), 1_000_000_000u64)? is .None
+    assert parse_request(["--params-json", "{\"K\":1}", "--set", "K=2"]) is .Ok(pj)
+        && pj.params_json is .Some("{\"K\":1}") && pj.sets.len() == 1
+    assert parse_request(["--params-json", "params.json"]) is .Ok(pf)
+        && pf.params_json is .Some("params.json")
+}
+
+test "bloodshot.runner: a still batch bounds preparation only on its native clock" {
+    let fps=Fps(60u32)
+    let span=3_000_000_000u64
+    let .Ok(batch)=parse_request(["--stills","target/stills","--at","f23,2s,f0,10ms"]) else { assert false; return }
+    let .Some(last)=batch.last_still(fps,span)? else { assert false; return }
+    assert last==120
+    let .Some(order)=batch.still_frames(fps,span)? else { assert false; return }
+    assert order.len()==4 && order[0]==23 && order[1]==120 && order[2]==0 && order[3]==0
+    let .Ok(still)=parse_request(["--still","target/lock.png","--at","f89"]) else { assert false; return }
+    assert still.last_still(fps,span)? is .Some(89)
+    let .Ok(pose)=parse_request(["--still","target/pose.png","--at","1492ms"]) else { assert false; return }
+    assert pose.still_frames(fps,span)? is .None
+    let .Ok(lock)=parse_request(["--still","target/pose.png","--at","1492ms","--match-render"]) else { assert false; return }
+    assert lock.last_still(fps,span)? is .Some(89)
+    for flag in ["--scout","--lint","--draft","--previs","--preview"] {
+        let .Ok(c)=parse_request([flag.clone(),"--stills","target/stills","--at","f20"]) else { assert false; return }
+        assert c.last_still(fps,span)? is .None
+    }
+    let .Ok(remap)=parse_request(["--fps","24","--stills","target/stills","--at","f20"]) else { assert false; return }
+    assert remap.last_still(fps,span)? is .None
+}
+
+test "bloodshot.runner: render.sh forwards every single-value FilmCli flag with its value" {
+    provide { std.sys.SystemFs } {
+        let script = std.sys.Fs.read_text("scripts/lib/render.sh")?
+        let start = script.find("run_render()")?
+        let body = script[start..script.len()]
+        let value_flags = [
+            "--render", "--still", "--stills", "--trace-detail", "--temporal-merge", "--views", "--at", "--strip", "--cols", "--frames",
+            "--set", "--params-json", "--beats", "--fps", "--size", "--scale", "--backend", "--crf",
+            "--film-grain", "--beat", "--around", "--pad", "--from", "--to", "--audio-out", "--audio-copy", "--preset",
+            "--chunk", "--shutter-samples", "--shutter-range", "--shutter-deg", "--shutter-kernel", "--dump-layout",
+            "--crop", "--out", "--pick", "--pick-dist", "--export-glb",
+        ]
+        for flag in value_flags {
+            assert body.contains("${flag}|") || body.contains("${flag})")
+        }
+    }
+}

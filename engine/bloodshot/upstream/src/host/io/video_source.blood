@@ -1,0 +1,97 @@
+/// Open a video once, pull whole BGRA8 frames into reusable storage at exact film times, then
+/// close it. `video_reader_mac.m` uses the same presentation index for playback and scrubbing.
+namespace bloodshot
+
+/// First video track, at its encoded dimensions and orientation. `pixel_format` is the decoded
+/// CoreVideo FourCC ('BGRA'); `codec` is the compressed FourCC. Alpha follows the file's mode.
+/// The rate is the reduced exact cadence, or frame count / duration for variable-rate video.
+/// `duration_ns` and all picture starts round down, as `frame_to_ns` does.
+@derive(Copy)
+pub struct VideoMetadata {
+    pub width: u32
+    pub height: u32
+    pub fps_num: u64
+    pub fps_den: u64
+    pub duration_ns: u64
+    pub frame_count: u64
+    pub pixel_format: u32
+    pub has_alpha: bool
+    pub codec: u32
+    pub variable_rate: bool
+    // Size after preferredTransform, or 0 x 0 when oriented_plate would reject it.
+    pub display_width: u32
+    pub display_height: u32
+}
+
+pub fn VideoMetadata.frame_bytes(info: VideoMetadata) -> u64 {
+    info.width.to_u64() * info.height.to_u64() * 4
+}
+
+pub fn probe_project_pictures(path: str) needs { Host, std.sys.Stdio } fails { Error } {
+    let words: u64 = 1 + 1_048_576 // duration, then one start per visible picture
+    let timeline = std.buf.filled<u64>(words, 0)
+    let fields = std.buf.slice_mut<u64>(mut timeline, 0, words)
+    let count = Host.video_probe(path, mut fields)
+    if count == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot probe video pictures"))
+    }
+    let json: str = "{\"starts_ns\":["
+    for i in 0..count {
+        if i > 0 { json.push(",") }
+        json.push_u64(timeline.get(i + 1))
+    }
+    json.push("],\"duration_ns\":")
+    json.push_u64(timeline.get(0))
+    json.push("}\n")
+    if !bloodshot.write_stdout(json) { fail err(ErrorKind.Io, "cannot report video pictures") }
+}
+
+/// Linear like `Encoder`: the handle must end in `close`, even on an error path.
+pub linear struct VideoSource {
+    priv handle: u64
+    priv orientation: u32
+    pub info: VideoMetadata
+}
+
+pub fn VideoSource.open(path: str) -> VideoSource needs { Host } fails { Error } {
+    let meta: buf<u64> = std.buf.filled<u64>(13, 0)
+    let fields = std.buf.slice_mut<u64>(mut meta, 0, 13)
+    let handle = Host.video_open(path, mut fields)
+    if handle == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to open video '$path'"))
+    }
+    VideoSource {
+        handle
+        orientation: meta.get(12).to_u32()
+        info: VideoMetadata {
+            width: meta.get(0).to_u32()
+            height: meta.get(1).to_u32()
+            fps_num: meta.get(2)
+            fps_den: meta.get(3)
+            duration_ns: meta.get(4)
+            frame_count: meta.get(5)
+            pixel_format: meta.get(6).to_u32()
+            has_alpha: meta.get(7) != 0
+            codec: meta.get(8).to_u32()
+            variable_rate: meta.get(9) != 0
+            display_width: meta.get(10).to_u32()
+            display_height: meta.get(11).to_u32()
+        }
+    }
+}
+
+/// Fill `info.frame_bytes()` tightly packed bytes and return the zero-based picture number.
+/// Time is local to the visible video. Each frame holds until the next presentation timestamp
+/// (also for VFR); the final frame holds at and beyond the end.
+pub fn VideoSource.frame_bgra(mut source: VideoSource, t_ns: u64, mut out: [u8]) -> u64 needs { Host } fails { Error } {
+    let ordinal = Host.video_frame_bgra(source.handle, t_ns, mut out)
+    if ordinal == 0 {
+        fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "failed to decode video at $t_ns ns"))
+    }
+    ordinal - 1
+}
+
+pub fn VideoSource.close(move source: VideoSource) needs { Host } {
+    let VideoSource { handle, .. } = move source
+    Host.video_close(handle)
+}

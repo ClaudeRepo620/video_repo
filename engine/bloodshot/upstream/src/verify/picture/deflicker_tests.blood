@@ -1,0 +1,582 @@
+/// Pure VM-runnable unit tests for `src/verify/deflicker.blood`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct DftRgbaSpec { r: u8, g: u8, b: u8, a: u8 }
+
+priv fn dft_rgba(r: u8, g: u8, b: u8, a: u8) -> DftRgbaSpec { DftRgbaSpec { r, g, b, a } }
+
+priv fn dft_solid_rgba(w: u32, h: u32, c: DftRgbaSpec) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n {
+        out.push(c.r)
+        out.push(c.g)
+        out.push(c.b)
+        out.push(c.a)
+    }
+    out
+}
+
+priv fn dft_textured_edge_rgba(w: u32, h: u32, lin_scale: f64) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * hu * 4)
+    for y in 0..hu {
+        for x in 0..wu {
+            // Sharp vertical step edge at x = w / 2 plus a small checkerboard texture.
+            let base = if x < wu / 2 { 0.08 } else { 0.36 }
+            let checker = if ((x + y) % 2) == 0 { 0.02 } else { -0.02 }
+            let lin = std.num.clamp<f64>((base + checker) * lin_scale, 0.0, 1.0)
+            let v = df_lin_to_srgb_u8(lin)
+            let alpha = ((x * 7 + y * 13 + 3) % 256).to_u8()
+            out.push(v)
+            out.push(v)
+            out.push(v)
+            out.push(alpha)
+        }
+    }
+    out
+}
+
+priv fn dft_mean_luma(rgba: [u8]) -> f64 {
+    let n = rgba.len() / 4
+    if n == 0 { return 0.0 }
+    let sum: f64 = 0.0
+    for i in 0..n {
+        let o = i * 4
+        sum += 0.2126 * rgba[o].to_f64() + 0.7152 * rgba[o + 1].to_f64() + 0.0722 * rgba[o + 2].to_f64()
+    }
+    sum / n.to_f64()
+}
+
+priv fn dft_abs_diff_u8(a: u8, b: u8) -> u32 {
+    if a >= b { (a - b).to_u32() } else { (b - a).to_u32() }
+}
+
+test "deflicker: constant sequence stays within 1 LSB, exact 0 diff outside ROI, alpha preserved" {
+    let w: u32 = 24u32
+    let h: u32 = 20u32
+    let base: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            base.push(((x * 11 + y * 3) % 256).to_u8())
+            base.push(((x * 5 + y * 17) % 256).to_u8())
+            base.push(((x * 19 + y * 7) % 256).to_u8())
+            base.push(((x * 29 + y * 11) % 256).to_u8())
+        }
+    }
+    let seq: Vec<Vec<u8>> = []
+    for _ in 0..5u64 { seq.push(base.clone()) }
+    let roi = bloodshot.measure.RectI { x0: 4u32, y0: 4u32, x1: 20u32, y1: 16u32 }
+    let spec = DeflickerSpec {
+        radius_frames: 2u32,
+        sigma_px: 8.0,
+        roi: .Some(roi),
+        feather_px: 4u32,
+        strength: 1.0,
+        blend: 0.25,
+        max_gain_ratio: 2.0,
+    }
+    let no_cuts: [u64; 0] = []
+    let out = deflicker_sequence_rgba8(seq.view_of(), w, h, spec, no_cuts)
+    assert out.len() == 5
+    for t in 0..5u64 {
+        let fr = out[t]
+        assert fr.len() == base.len()
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let o = (y * w.to_u64() + x) * 4
+                let inside = x >= 4 && x < 20 && y >= 4 && y < 16
+                assert fr[o + 3] == base[o + 3]
+                if inside {
+                    assert dft_abs_diff_u8(fr[o], base[o]) <= 1u32
+                    assert dft_abs_diff_u8(fr[o + 1], base[o + 1]) <= 1u32
+                    assert dft_abs_diff_u8(fr[o + 2], base[o + 2]) <= 1u32
+                } else {
+                    assert fr[o] == base[o]
+                    assert fr[o + 1] == base[o + 1]
+                    assert fr[o + 2] == base[o + 2]
+                }
+            }
+        }
+    }
+}
+
+test "deflicker: 30 Hz alternating flicker drops sharply while preserving sharp edge and alpha" {
+    let w: u32 = 32u32
+    let h: u32 = 16u32
+    let n: u64 = 9
+    let seq: Vec<Vec<u8>> = []
+    for t in 0..n {
+        let scale = if (t % 2) == 0 { 0.72 } else { 1.28 }
+        seq.push(dft_textured_edge_rgba(w, h, scale))
+    }
+    let spec = DeflickerSpec {
+        radius_frames: 3u32,
+        sigma_px: 12.0,
+        roi: .None,
+        feather_px: 0u32,
+        strength: 1.0,
+        blend: 0.0,
+        max_gain_ratio: 2.0,
+    }
+    let no_cuts: [u64; 0] = []
+    let out = deflicker_sequence_rgba8(seq.view_of(), w, h, spec, no_cuts)
+    assert out.len() == n
+
+    // Compare interior frame-to-frame luma delta (frames 3..=5 have full [t-3, t+3] support).
+    let raw_delta = (dft_mean_luma(seq[4].view_of()) - dft_mean_luma(seq[3].view_of())).abs()
+    let out_delta = (dft_mean_luma(out[4].view_of()) - dft_mean_luma(out[3].view_of())).abs()
+    assert raw_delta > 25.0
+    assert out_delta < raw_delta * 0.1
+
+    // Sharp vertical step edge at x = 15 -> 16 stays crisp on row y = 8.
+    let left_o = (8u64 * 32 + 15) * 4
+    let right_o = (8u64 * 32 + 16) * 4
+    let ref_mid = dft_textured_edge_rgba(w, h, 1.0)
+    let ref_step = ref_mid[right_o].to_f64() - ref_mid[left_o].to_f64()
+    let out_step = out[4][right_o].to_f64() - out[4][left_o].to_f64()
+    assert ref_step > 60.0
+    assert (out_step - ref_step).abs() < 4.0
+
+    // Alpha preserved verbatim everywhere.
+    for i in 0..(w.to_u64() * h.to_u64()) {
+        assert out[4][i * 4 + 3] == seq[4][i * 4 + 3]
+    }
+}
+
+test "deflicker: shot boundary in cuts prevents bleed in both directions" {
+    let w: u32 = 16u32
+    let h: u32 = 16u32
+    let seq: Vec<Vec<u8>> = []
+    // Shot A (0..4): dark 30; Shot B (4..8): bright 230.
+    for t in 0..8u64 {
+        let v = if t < 4 { 30u8 } else { 230u8 }
+        seq.push(dft_solid_rgba(w, h, dft_rgba(v, v, v, 200u8)))
+    }
+    let spec = DeflickerSpec {
+        radius_frames: 3u32,
+        sigma_px: 8.0,
+        roi: .None,
+        feather_px: 0u32,
+        strength: 1.0,
+        blend: 0.5,
+        max_gain_ratio: 4.0,
+    }
+    // Include unsorted duplicate and out-of-range cut indices to verify robustness.
+    let cuts: [u64; 4] = [99u64, 4u64, 0u64, 4u64]
+    let out = deflicker_sequence_rgba8(seq.view_of(), w, h, spec, cuts)
+    assert out.len() == 8
+    // Frame 3 (cut - 1) must stay at 30 (+-1 LSB); frame 4 (cut) must stay at 230 (+-1 LSB).
+    assert dft_abs_diff_u8(out[3][0], 30u8) <= 1u32
+    assert dft_abs_diff_u8(out[4][0], 230u8) <= 1u32
+    assert out[3][3] == 200u8
+    assert out[4][3] == 200u8
+
+    // Without the cut, both frames visibly pull toward each other.
+    let no_cuts: [u64; 0] = []
+    let bled = deflicker_sequence_rgba8(seq.view_of(), w, h, spec, no_cuts)
+    assert bled[3][0] > 60u8
+    assert bled[4][0] < 200u8
+}
+
+test "deflicker: feathered ROI leaves outside byte-identical and ramps smoothly inward" {
+    let w: u32 = 40u32
+    let h: u32 = 40u32
+    // Center frame (t = 1) is dim (100); neighbors (t = 0, 2) are bright (200).
+    let seq: Vec<Vec<u8>> = [
+        dft_solid_rgba(w, h, dft_rgba(200u8, 200u8, 200u8, 177u8)),
+        dft_solid_rgba(w, h, dft_rgba(100u8, 100u8, 100u8, 177u8)),
+        dft_solid_rgba(w, h, dft_rgba(200u8, 200u8, 200u8, 177u8)),
+    ]
+    let roi = bloodshot.measure.RectI { x0: 8u32, y0: 8u32, x1: 32u32, y1: 32u32 }
+    let spec = DeflickerSpec {
+        radius_frames: 1u32,
+        sigma_px: 8.0,
+        roi: .Some(roi),
+        feather_px: 8u32,
+        strength: 1.0,
+        blend: 0.0,
+        max_gain_ratio: 4.0,
+    }
+    let no_cuts: [u64; 0] = []
+    let out = deflicker_sequence_rgba8(seq.view_of(), w, h, spec, no_cuts)
+    let mid = out[1]
+
+    // Strictly outside ROI is byte-identical to frame 1 (100, 100, 100, 177).
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let inside = x >= 8 && x < 32 && y >= 8 && y < 32
+            if !inside {
+                let o = (y * 40 + x) * 4
+                assert mid[o] == 100u8
+                assert mid[o + 1] == 100u8
+                assert mid[o + 2] == 100u8
+                assert mid[o + 3] == 177u8
+            }
+        }
+    }
+
+    // Along y = 20 (well inside vertical feather), x = 7..=16 increases monotonically from 100.
+    let prev = mid[(20u64 * 40 + 7) * 4]
+    assert prev == 100u8
+    for x in 8..=16u64 {
+        let cur = mid[(20u64 * 40 + x) * 4]
+        assert cur >= prev
+        prev = cur
+    }
+    let edge_in = mid[(20u64 * 40 + 8) * 4]
+    let half_in = mid[(20u64 * 40 + 12) * 4]
+    let full_in = mid[(20u64 * 40 + 20) * 4]
+    assert edge_in <= 105u8
+    assert half_in > edge_in + 10u8
+    assert full_in > half_in + 10u8
+}
+
+test "deflicker: invalid, empty, zero-size, pure-black, and non-finite inputs stay safe" {
+    let no_cuts: [u64; 0] = []
+    let empty_seq: Vec<Vec<u8>> = []
+    let def = DeflickerSpec {}
+    assert deflicker_sequence_rgba8(empty_seq.view_of(), 8u32, 8u32, def, no_cuts).is_empty()
+
+    let one: Vec<Vec<u8>> = [dft_solid_rgba(4u32, 4u32, dft_rgba(80u8, 80u8, 80u8, 255u8))]
+    assert deflicker_sequence_rgba8(one.view_of(), 0u32, 4u32, def, no_cuts).is_empty()
+    assert deflicker_sequence_rgba8(one.view_of(), 4u32, 0u32, def, no_cuts).is_empty()
+    assert deflicker_sequence_rgba8(one.view_of(), std.u32.MAX, std.u32.MAX, def, no_cuts).is_empty()
+
+    // Truncated frame yields empty output for that slot without panicking.
+    let bad: Vec<Vec<u8>> = [[1u8, 2u8, 3u8], dft_solid_rgba(4u32, 4u32, dft_rgba(80u8, 80u8, 80u8, 255u8))]
+    let bad_out = deflicker_sequence_rgba8(bad.view_of(), 4u32, 4u32, def, no_cuts)
+    assert bad_out.len() == 2
+    assert bad_out[0].is_empty()
+    assert bad_out[1].len() == 64
+
+    // Inverted / out-of-bounds ROI returns exact copy.
+    let inv_spec = DeflickerSpec {
+        roi: .Some(bloodshot.measure.RectI { x0: 10u32, y0: 2u32, x1: 3u32, y1: 4u32 }),
+    }
+    let pair: Vec<Vec<u8>> = [
+        dft_solid_rgba(4u32, 4u32, dft_rgba(0u8, 0u8, 0u8, 12u8)),
+        dft_solid_rgba(4u32, 4u32, dft_rgba(255u8, 255u8, 255u8, 34u8)),
+    ]
+    let inv_out = deflicker_sequence_rgba8(pair.view_of(), 4u32, 4u32, inv_spec, no_cuts)
+    assert inv_out[0][0] == 0u8 && inv_out[1][0] == 255u8
+
+    // Pure black next to pure white with extreme radius and NaN/Inf spec fields never panics or corrupts alpha.
+    let nan_f = std.f32.from_bits(0x7fc0_0001u32)
+    let inf_f = std.f32.from_bits(0x7f80_0000u32)
+    let weird = DeflickerSpec {
+        radius_frames: std.u32.MAX,
+        sigma_px: nan_f,
+        roi: .None,
+        feather_px: 0u32,
+        strength: inf_f,
+        blend: nan_f,
+        max_gain_ratio: -5.0,
+    }
+    let weird_out = deflicker_sequence_rgba8(pair.view_of(), 4u32, 4u32, weird, no_cuts)
+    assert weird_out.len() == 2
+    assert weird_out[0][0] == 0u8 && weird_out[0][3] == 12u8
+    assert weird_out[1][0] == 255u8 && weird_out[1][3] == 34u8
+
+    // Direct blend + pure black envelope clamping stays bounded and finite.
+    let blk_spec = DeflickerSpec {
+        radius_frames: 1u32,
+        sigma_px: 0.0,
+        strength: 1.0,
+        blend: 0.5,
+        max_gain_ratio: 2.0,
+    }
+    let blk_out = deflicker_sequence_rgba8(pair.view_of(), 4u32, 4u32, blk_spec, no_cuts)
+    assert blk_out[0][0] > 0u8 && blk_out[0][3] == 12u8
+    assert blk_out[1][0] < 255u8 && blk_out[1][3] == 34u8
+
+    // Out-of-range shot window and bad LUT length return cleanly.
+    let (lo, hi) = df_shot_window(5u64, 5u64, 3u32, no_cuts)
+    assert lo == 0 && hi == 0
+    let empty_win: [DeflickerFrame; 0] = []
+    let bad_lut: [f32; 2] = [0.0f32, 1.0f32]
+    let q = DfQuery { frame_idx: 0, total_frames: 1, width: 4u32, height: 4u32 }
+    assert deflicker_window_rgba8(empty_win, q, def, no_cuts, bad_lut).is_empty()
+}
+
+test "deflicker: rotated ring window and cyclic loop padding are bit-identical" {
+    let w: u32 = 32u32
+    let h: u32 = 32u32
+    let period: u64 = 12
+    let radius: u64 = 4
+    let spec = DeflickerSpec {
+        radius_frames: 4u32,
+        sigma_px: 7.5,
+        roi: .None,
+        feather_px: 0u32,
+        strength: 0.98,
+        blend: 0.0,
+        max_gain_ratio: 2.45,
+    }
+    let lut = df_srgb_lut()
+    let no_cuts: [u64; 0] = []
+
+    // Deterministic seamless 12-frame loop with asymmetric bright/dark bursts so
+    // non-associative f32 summation in ring-slot order shifts rounding.
+    let base: Vec<Vec<u8>> = Vec.with_capacity(period)
+    let scales: [u64; 12] = [17, 241, 3, 199, 83, 251, 11, 163, 229, 7, 131, 211]
+    for t in 0..period {
+        let px: Vec<u8> = Vec.with_capacity((w * h * 4u32).to_u64())
+        let sc = scales[t]
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                let r = ((x * 37 + y * 13 + sc * 5 + t * 29) % 256).to_u8()
+                let g = ((x * 19 + y * 43 + sc * 11 + t * 7) % 256).to_u8()
+                let b = ((x * 53 + y * 23 + sc * 3 + t * 17) % 256).to_u8()
+                let a = ((x * 7 + y * 11 + 19) % 256).to_u8()
+                px.push(r)
+                px.push(g)
+                px.push(b)
+                px.push(a)
+            }
+        }
+        base.push(move px)
+    }
+
+    // 1. Direct rotated-window check across all 9 ring rotations (including blend > 0).
+    let win_len: u64 = radius * 2 + 1
+    let need = (w * h * 4u32).to_u64()
+    let q = DfQuery { frame_idx: radius, total_frames: win_len, width: w, height: h }
+    let ref_win: Vec<DeflickerFrame> = Vec.with_capacity(win_len)
+    for k in 0..win_len {
+        let src = (period - radius + k) % period
+        ref_win.push(df_make_frame(k, base[src].clone(), w, h, spec, lut.view_of()))
+    }
+    let .Some(ref_act) = df_collect_active(ref_win.view_of(), q, (0, win_len), need, 4u32) else {
+        assert false
+        return
+    }
+    let .Some(ref_env) = df_accumulate_env(ref_win.view_of(), ref_act, ref_win[ref_act.cur_slot].env.grid) else {
+        assert false
+        return
+    }
+    let ref_out = deflicker_window_rgba8(ref_win.view_of(), q, spec, no_cuts, lut.view_of())
+    let blend_spec = DeflickerSpec { blend: 0.35, ..spec }
+    let ref_blend = deflicker_window_rgba8(ref_win.view_of(), q, blend_spec, no_cuts, lut.view_of())
+
+    for rot in 1..win_len {
+        let rot_win: Vec<DeflickerFrame> = Vec.with_capacity(win_len)
+        for slot in 0..win_len {
+            let k = (slot + rot) % win_len
+            let src = (period - radius + k) % period
+            rot_win.push(df_make_frame(k, base[src].clone(), w, h, spec, lut.view_of()))
+        }
+        let .Some(act) = df_collect_active(rot_win.view_of(), q, (0, win_len), need, 4u32) else {
+            assert false
+            return
+        }
+        let .Some(env) = df_accumulate_env(rot_win.view_of(), act, rot_win[act.cur_slot].env.grid) else {
+            assert false
+            return
+        }
+        for p in 0..ref_env.r.len() {
+            assert env.r[p].to_bits() == ref_env.r[p].to_bits()
+            assert env.g[p].to_bits() == ref_env.g[p].to_bits()
+            assert env.b[p].to_bits() == ref_env.b[p].to_bits()
+        }
+        let out = deflicker_window_rgba8(rot_win.view_of(), q, spec, no_cuts, lut.view_of())
+        let out_b = deflicker_window_rgba8(rot_win.view_of(), q, blend_spec, no_cuts, lut.view_of())
+        assert out.len() == ref_out.len() && out_b.len() == ref_blend.len()
+        for i in 0..ref_out.len() {
+            assert out[i] == ref_out[i]
+            assert out_b[i] == ref_blend[i]
+        }
+    }
+
+    // 2. Streamed cyclic-padded loop: period 12 has 12 % 9 == 3 (same ring rotation as 120 % 9 == 3).
+    //    Padded layout: [N-4..N, 0..N, 0, 1..5], so index 4 (frame 0) and index 4+N (frame N) share
+    //    identical raw 9-frame neighborhoods stored at different ring-buffer rotations.
+    let total = period + 1 + radius * 2
+    let padded: Vec<Vec<u8>> = Vec.with_capacity(total)
+    for i in 0..total {
+        let src = (i + period - radius) % period
+        padded.push(base[src].clone())
+    }
+    let filtered = deflicker_sequence_rgba8(padded.view_of(), w, h, spec, no_cuts)
+    assert filtered.len() == total
+    let f0 = filtered[radius]
+    let fn_ = filtered[radius + period]
+    assert f0.len() == fn_.len()
+    let max_diff: u32 = 0u32
+    for i in 0..f0.len() {
+        let d = dft_abs_diff_u8(f0[i], fn_[i])
+        if d > max_diff { max_diff = d }
+    }
+    assert max_diff == 0u32
+}
+
+priv fn dft_disc_frame(w: u32, h: u32, cx: i64, cy: i64, rad: i64, bg: DftRgbaSpec, fg: DftRgbaSpec) -> Vec<u8> {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(wu * hu * 4)
+    let r2 = rad * rad
+    for y in 0..hu {
+        let dy = y.to_i64() - cy
+        for x in 0..wu {
+            let dx = x.to_i64() - cx
+            let c = if dx * dx + dy * dy <= r2 { fg } else { bg }
+            out.push(c.r)
+            out.push(c.g)
+            out.push(c.b)
+            out.push(c.a)
+        }
+    }
+    out
+}
+
+test "deflicker: motion_guard 0.0 (and non-finite/negative) is bit-identical to default" {
+    let w: u32 = 24u32
+    let h: u32 = 20u32
+    let seq: Vec<Vec<u8>> = []
+    for t in 0..5u64 {
+        let cx = (4 + t * 4).to_i64()
+        seq.push(dft_disc_frame(w, h, cx, 10, 4, dft_rgba(40u8, 40u8, 40u8, 255u8), dft_rgba(240u8, 220u8, 200u8, 255u8)))
+    }
+    let no_cuts: [u64; 0] = []
+    let base_spec = DeflickerSpec {
+        radius_frames: 2u32, sigma_px: 6.0, strength: 1.0, blend: 0.25, max_gain_ratio: 4.0,
+    }
+    let zero_spec = DeflickerSpec { motion_guard: 0.0, ..base_spec }
+    let neg_spec = DeflickerSpec { motion_guard: -0.2, ..base_spec }
+    let nan_spec = DeflickerSpec { motion_guard: std.f32.from_bits(0x7fc0_0001u32), ..base_spec }
+    let out_base = deflicker_sequence_rgba8(seq.view_of(), w, h, base_spec, no_cuts)
+    let out_zero = deflicker_sequence_rgba8(seq.view_of(), w, h, zero_spec, no_cuts)
+    let out_neg = deflicker_sequence_rgba8(seq.view_of(), w, h, neg_spec, no_cuts)
+    let out_nan = deflicker_sequence_rgba8(seq.view_of(), w, h, nan_spec, no_cuts)
+    for t in 0..5u64 {
+        for i in 0..out_base[t].len() {
+            assert out_zero[t][i] == out_base[t][i]
+            assert out_neg[t][i] == out_base[t][i]
+            assert out_nan[t][i] == out_base[t][i]
+        }
+    }
+}
+
+test "deflicker: motion_guard suppresses moving bright/dark/chroma disc ghosts while damping static glints" {
+    let w: u32 = 48u32
+    let h: u32 = 24u32
+    let no_cuts: [u64; 0] = []
+    let bg_dark = dft_rgba(40u8, 40u8, 40u8, 255u8)
+    let fg_bright = dft_rgba(245u8, 245u8, 245u8, 255u8)
+
+    // 1. Bright falling/crossing disc (radius 4) moving 10 px/frame so neighbor discs sit cleanly
+    //    over static background in the center frame (t = 2, cx = 24; t = 3, cx = 34; t = 1, cx = 14).
+    let bright_seq: Vec<Vec<u8>> = []
+    let dark_seq: Vec<Vec<u8>> = []
+    let chroma_seq: Vec<Vec<u8>> = []
+    let bg_green = dft_rgba(20u8, 170u8, 20u8, 255u8)
+    let fg_red = dft_rgba(240u8, 70u8, 20u8, 255u8)
+    for t in 0..5u64 {
+        let cx = (4 + t * 10).to_i64()
+        bright_seq.push(dft_disc_frame(w, h, cx, 12, 4, bg_dark, fg_bright))
+        dark_seq.push(dft_disc_frame(w, h, cx, 12, 4, fg_bright, bg_dark))
+        chroma_seq.push(dft_disc_frame(w, h, cx, 12, 4, bg_green, fg_red))
+    }
+
+    // Pure-blend check: ghost at neighbor disc center (34, 12) drops to exact 0.
+    let blend_off = DeflickerSpec {
+        radius_frames: 2u32, sigma_px: 6.0, strength: 0.0, blend: 0.30, max_gain_ratio: 4.0,
+    }
+    let blend_on = DeflickerSpec { motion_guard: 0.08, ..blend_off }
+    let ahead = (12u64 * 48 + 34) * 4
+
+    let b_off = deflicker_sequence_rgba8(bright_seq.view_of(), w, h, blend_off, no_cuts)
+    let b_on = deflicker_sequence_rgba8(bright_seq.view_of(), w, h, blend_on, no_cuts)
+    let b_ghost_off = dft_abs_diff_u8(b_off[2][ahead], 40u8)
+    let b_ghost_on = dft_abs_diff_u8(b_on[2][ahead], 40u8)
+    assert b_ghost_off >= 30u32
+    assert b_ghost_on <= 1u32
+
+    let d_off = deflicker_sequence_rgba8(dark_seq.view_of(), w, h, blend_off, no_cuts)
+    let d_on = deflicker_sequence_rgba8(dark_seq.view_of(), w, h, blend_on, no_cuts)
+    assert dft_abs_diff_u8(d_off[2][ahead], 245u8) >= 6u32
+    assert dft_abs_diff_u8(d_on[2][ahead], 245u8) <= 1u32
+
+    let c_off = deflicker_sequence_rgba8(chroma_seq.view_of(), w, h, blend_off, no_cuts)
+    let c_on = deflicker_sequence_rgba8(chroma_seq.view_of(), w, h, blend_on, no_cuts)
+    assert dft_abs_diff_u8(c_off[2][ahead], 20u8) >= 30u32
+    assert dft_abs_diff_u8(c_on[2][ahead], 20u8) <= 1u32
+
+    // Combined envelope + blend (matching liquid-showcase regime: sigma 6, strength 1, max_gain 4, blend 0.13).
+    let full_off = DeflickerSpec {
+        radius_frames: 2u32, sigma_px: 6.0, strength: 1.0, blend: 0.13, max_gain_ratio: 4.0,
+    }
+    let full_on = DeflickerSpec { motion_guard: 0.08, ..full_off }
+    let f_off = deflicker_sequence_rgba8(bright_seq.view_of(), w, h, full_off, no_cuts)
+    let f_on = deflicker_sequence_rgba8(bright_seq.view_of(), w, h, full_on, no_cuts)
+    let f_ghost_off = dft_abs_diff_u8(f_off[2][ahead], 40u8)
+    let f_ghost_on = dft_abs_diff_u8(f_on[2][ahead], 40u8)
+    assert f_ghost_off >= 20u32
+    assert f_ghost_on * 4u32 < f_ghost_off
+
+    // 2. Static-position isolated 1 px flickering glint and gentle broad flicker stay damped.
+    let gw: u32 = 16u32
+    let gh: u32 = 16u32
+    let glint_seq: Vec<Vec<u8>> = []
+    let glint_off = (8u64 * 16 + 8) * 4
+    for t in 0..7u64 {
+        let base_v = if (t % 2) == 0 { 95u8 } else { 110u8 }
+        let fr = dft_solid_rgba(gw, gh, dft_rgba(base_v, base_v, base_v, 255u8))
+        let gv = if (t % 2) == 0 { 100u8 } else { 220u8 }
+        fr[glint_off] = gv
+        fr[glint_off + 1] = gv
+        fr[glint_off + 2] = gv
+        glint_seq.push(move fr)
+    }
+    let g_spec = DeflickerSpec {
+        radius_frames: 2u32, sigma_px: 6.0, strength: 1.0, blend: 0.6, max_gain_ratio: 2.0,
+        motion_guard: 0.10,
+    }
+    let g_out = deflicker_sequence_rgba8(glint_seq.view_of(), gw, gh, g_spec, no_cuts)
+    let raw_glint = dft_abs_diff_u8(glint_seq[3][glint_off], glint_seq[2][glint_off])
+    let damp_glint = dft_abs_diff_u8(g_out[3][glint_off], g_out[2][glint_off])
+    assert raw_glint == 120u32
+    assert damp_glint < raw_glint / 2u32
+    let bg_off = (2u64 * 16 + 2) * 4
+    let raw_bg = dft_abs_diff_u8(glint_seq[3][bg_off], glint_seq[2][bg_off])
+    let damp_bg = dft_abs_diff_u8(g_out[3][bg_off], g_out[2][bg_off])
+    assert raw_bg == 15u32
+    assert damp_bg <= 3u32
+}
+
+test "deflicker: motion_guard keeps rotated ring window and cyclic loop bit-identical" {
+    let w: u32 = 24u32
+    let h: u32 = 24u32
+    let period: u64 = 10
+    let radius: u64 = 3
+    let spec = DeflickerSpec {
+        radius_frames: 3u32, sigma_px: 5.0, strength: 0.9, blend: 0.25,
+        max_gain_ratio: 3.0, motion_guard: 0.12,
+    }
+    let no_cuts: [u64; 0] = []
+    let base: Vec<Vec<u8>> = Vec.with_capacity(period)
+    for t in 0..period {
+        let cx = ((t * 5 + 3) % 24).to_i64()
+        let bg_v = (50 + (t * 17) % 40).to_u8()
+        let fg_v = (180 + (t * 23) % 70).to_u8()
+        base.push(dft_disc_frame(w, h, cx, 12, 4, dft_rgba(bg_v, bg_v, 60u8, 255u8), dft_rgba(fg_v, 190u8, 120u8, 255u8)))
+    }
+    // Streamed cyclic-padded loop: 10 % 7 == 3 so frame 0 and frame 10 sit at different ring rotations.
+    let total = period + 1 + radius * 2
+    let padded: Vec<Vec<u8>> = Vec.with_capacity(total)
+    for i in 0..total {
+        padded.push(base[(i + period - radius) % period].clone())
+    }
+    let filtered = deflicker_sequence_rgba8(padded.view_of(), w, h, spec, no_cuts)
+    let f0 = filtered[radius]
+    let fn_ = filtered[radius + period]
+    assert f0.len() == fn_.len()
+    let max_diff: u32 = 0u32
+    for i in 0..f0.len() {
+        let d = dft_abs_diff_u8(f0[i], fn_[i])
+        if d > max_diff { max_diff = d }
+    }
+    assert max_diff == 0u32
+}

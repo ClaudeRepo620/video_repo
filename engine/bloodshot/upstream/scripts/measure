@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Standalone wrapper for the pure-Blood offline measurement harness (`src/cli/measure.blood`).
+# Rebuilds `target/measure` only when missing or older than its direct Blood inputs.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# shellcheck source=scripts/lib/build.sh
+source "$ROOT/scripts/lib/build.sh"
+bs_init_launcher_host
+
+# shellcheck source=scripts/resolve-blood.sh
+source "$ROOT/scripts/resolve-blood.sh"
+# shellcheck source=scripts/lib/wgpu.sh
+source "$ROOT/scripts/lib/wgpu.sh"
+
+BIN="$ROOT/target/measure$BIN_SUFFIX"
+shopt -s nullglob
+INPUTS=(
+  "$ROOT/src/shading/grade/cinema.blood"
+  "$ROOT/src/shading/grade/cinema_math.blood"
+  "$ROOT/src/cli/measure.blood"
+  "$ROOT"/src/verify/measure/*.blood
+  "$ROOT"/src/host/measure/measure*.blood
+)
+shopt -u nullglob
+
+if bs_launcher_stale "$BIN" "${INPUTS[@]}"; then
+  echo "measure: building target/measure..." >&2
+  bs_build_launcher measure measure "$ROOT" bloodshot.measure_cli.main
+fi
+
+exec "$BIN" "$@"

@@ -1,0 +1,477 @@
+/// Bit-exact, versioned little-endian binary checkpoint format and decoding
+/// for `AvbdWorld`, including persistent ALM `(k, lambda)` duals and `2HB`
+/// `(rest_angle, hyst_angle)` hinge state, ready for `SimCache.read_frame`.
+/// Encoding (`AvbdWorld.encode_state`) lives in `codec_encode.blood`.
+namespace bloodshot
+
+priv const AVBD_STATE_BASE_VERSION: u32 = 4u32
+priv const AVBD_STATE_BDF2_VERSION: u32 = 5u32
+priv const AVBD_STATE_CHAMBER_VERSION: u32 = 6u32
+priv const AVBD_STATE_MESH_VERSION: u32 = 7u32
+priv const AVBD_STATE_STITCH_VERSION: u32 = 8u32
+priv const AVBD_STATE_VERSION: u32 = 9u32
+priv const AVBD_STATE_MAX_ITEMS: u64 = 16_000_000
+priv const AVBD_STATE_MAX_SUBSTEPS: u32 = 1024u32
+priv const AVBD_STATE_MAX_ITERS: u32 = 4096u32
+priv const AVBD_STATE_MAX_STEP_ITERS: u64 = 65_536u64
+priv const AVBD_STATE_MAX_ABS_F64: f64 = 1.0e100
+
+@derive(Copy)
+priv struct AvbdReader {
+    priv off: u64
+}
+
+@inline
+priv fn AvbdReader.need(r: AvbdReader, data: [u8], n: u64) fails { Error } {
+    if n > data.len() || r.off > data.len() - n {
+        fail err(ErrorKind.Io, "avbd decode: truncated state buffer")
+    }
+}
+
+@inline
+priv fn AvbdReader.u8(mut r: AvbdReader, data: [u8]) -> u8 fails { Error } {
+    r.need(data, 1)?; let v = data[r.off]; r.off += 1; v
+}
+
+@inline
+priv fn AvbdReader.bool(mut r: AvbdReader, data: [u8]) -> bool fails { Error } {
+    r.u8(data)? != 0u8
+}
+
+@inline
+priv fn AvbdReader.u32(mut r: AvbdReader, data: [u8]) -> u32 fails { Error } {
+    r.need(data, 4)?; let v = std.bytes.load_u32_le(data, r.off); r.off += 4; v
+}
+
+@inline
+priv fn AvbdReader.u64(mut r: AvbdReader, data: [u8]) -> u64 fails { Error } {
+    r.need(data, 8)?; let v = std.bytes.load_u64_le(data, r.off); r.off += 8; v
+}
+
+@inline
+priv fn AvbdReader.count(mut r: AvbdReader, data: [u8]) -> u64 fails { Error } {
+    let n = r.u64(data)?
+    if n > AVBD_STATE_MAX_ITEMS || n > data.len() - r.off {
+        fail err(ErrorKind.Io, "avbd decode: invalid section count")
+    }
+    n
+}
+
+@inline
+priv fn AvbdReader.f32(mut r: AvbdReader, data: [u8]) -> f32 fails { Error } {
+    let v = std.f32.from_bits(r.u32(data)?)
+    if !std.f32.is_finite(v) { fail err(ErrorKind.Io, "avbd decode: non-finite f32") }
+    v
+}
+
+@inline
+priv fn AvbdReader.f64(mut r: AvbdReader, data: [u8]) -> f64 fails { Error } {
+    let v = std.f64.from_bits(r.u64(data)?)
+    if !std.f64.is_finite(v) || std.f64.abs(v) > AVBD_STATE_MAX_ABS_F64 {
+        fail err(ErrorKind.Io, "avbd decode: non-finite or out-of-range f64")
+    }
+    v
+}
+
+@inline
+priv fn AvbdReader.v3(mut r: AvbdReader, data: [u8]) -> V3 fails { Error } {
+    let x = r.f32(data)?; let y = r.f32(data)?; let z = r.f32(data)?
+    v3(x, y, z)
+}
+
+@inline
+priv fn AvbdReader.v3d(mut r: AvbdReader, data: [u8]) -> space3d.Vec3 fails { Error } {
+    let x = r.f64(data)?; let y = r.f64(data)?; let z = r.f64(data)?
+    space3d.Vec3 { x, y, z }
+}
+
+@inline
+priv fn AvbdReader.quat(mut r: AvbdReader, data: [u8]) -> RigidQuat fails { Error } {
+    let x = r.f32(data)?; let y = r.f32(data)?; let z = r.f32(data)?; let w = r.f32(data)?
+    RigidQuat { x, y, z, w }
+}
+
+priv fn AvbdReader.shape(mut r: AvbdReader, data: [u8]) -> XpbdShape fails { Error } {
+    let tag = r.u8(data)?
+    if tag == 0u8 { .Box { half: r.v3(data)? } }
+    else if tag == 1u8 { .Sphere { radius: r.f32(data)? } }
+    else if tag == 2u8 {
+        let radius = r.f32(data)?; let half_height = r.f32(data)?
+        .Cylinder { radius, half_height }
+    } else if tag == 3u8 {
+        let radius = r.f32(data)?; let half_height = r.f32(data)?
+        .Capsule { radius, half_height }
+    } else if tag == 4u8 {
+        let normal = r.v3(data)?; let offset = r.f32(data)?
+        .Plane { normal, offset }
+    } else {
+        fail err(ErrorKind.Io, "avbd decode: unknown collider shape tag")
+    }
+}
+
+/// Decode a state payload produced by `AvbdWorld.encode_state` for bit-identical resume.
+pub fn AvbdWorld.decode_state(data: [u8]) -> AvbdWorld fails { Error } {
+    let r = AvbdReader { off: 0 }
+    r.need(data, 8)?
+    let magic = b"BSAVBD01"
+    for i in 0..8 {
+        if data[i] != magic[i] { fail err(ErrorKind.Io, "avbd decode: bad magic header") }
+    }
+    r.off = 8
+    let ver = r.u32(data)?
+    if ver < AVBD_STATE_BASE_VERSION || ver > AVBD_STATE_VERSION {
+        fail err(ErrorKind.Io, "avbd decode: unsupported state version")
+    }
+    let cfg = AvbdConfig {
+        gravity: r.v3(data)?, substeps: r.u32(data)?, iterations: r.u32(data)?,
+        damping: r.f32(data)?, air_density: r.f32(data)?,
+        alpha: r.f32(data)?, beta: r.f32(data)?, gamma: r.f32(data)?,
+        chebyshev_rho: r.f32(data)?, self_friction: r.f32(data)?,
+        max_speed: r.f32(data)?, self_collision: r.bool(data)?, deform_damping: r.f32(data)?,
+        bend_friction_share: r.f32(data)?,
+        speed_tol: if ver >= AVBD_STATE_BDF2_VERSION { r.f32(data)? } else { 0.0 },
+        bdf2: if ver >= AVBD_STATE_BDF2_VERSION { r.bool(data)? } else { false },
+    }
+    if cfg.substeps == 0u32 || cfg.substeps > AVBD_STATE_MAX_SUBSTEPS
+        || cfg.iterations == 0u32 || cfg.iterations > AVBD_STATE_MAX_ITERS
+        || cfg.substeps.to_u64() * cfg.iterations.to_u64() > AVBD_STATE_MAX_STEP_ITERS {
+        fail err(ErrorKind.Io, "avbd decode: substeps or iterations out of range")
+    }
+    let w = AvbdWorld.new(cfg)
+    w.time_s = r.f64(data)?; w.step_count = r.u32(data)?; w.substep_count = r.u64(data)?
+
+    let n_bodies = r.count(data)?
+    for _ in 0..n_bodies {
+        let first_vertex = r.u32(data)?; let vertex_count = r.u32(data)?
+        let shear_damp = r.f64(data)?; let drag = r.f64(data)?; let lift = r.f64(data)?
+        let c11 = r.f64(data)?; let c22 = r.f64(data)?; let c12 = r.f64(data)?
+        let shear_g = r.f64(data)?; let shear_lock_rad = r.f64(data)?; let shear_lock_k = r.f64(data)?
+        let comp_ratio = r.f64(data)?; let stretch_damp = r.f64(data)?
+        let bow = r.f64(data)?
+        let end_u = r.f64(data)?
+        let end_v = r.f64(data)?
+        let buckle_b = r.f64(data)?
+        let buckle_floor = r.f64(data)?
+        if shear_damp < 0.0 || drag < 0.0 || lift < 0.0 || c11 < 0.0 || c22 < 0.0
+            || shear_g < 0.0 || shear_lock_k < 0.0 || comp_ratio < 0.0 || stretch_damp < 0.0 {
+            fail err(ErrorKind.Io, "avbd decode: negative body material constant")
+        }
+        w.bodies.push(AvbdBodyMeta { first_vertex, vertex_count, shear_damp, drag, lift })
+        w.membranes.push(AvbdMembrane { c11, c22, c12, shear_g, shear_lock_rad, shear_lock_k, comp_ratio, stretch_damp })
+        w.crimps.push(AvbdCrimp { bow, end_u, end_v, buckle_b, buckle_floor })
+    }
+
+    let np = r.count(data)?
+    for bi in 0..n_bodies {
+        let bm = w.bodies[bi]
+        if bm.first_vertex.to_u64() > np || bm.vertex_count.to_u64() > np - bm.first_vertex.to_u64() {
+            fail err(ErrorKind.Io, "avbd decode: body vertex range out of bounds")
+        }
+    }
+    for _ in 0..np {
+        w.pos.push(r.v3d(data)?); w.vel.push(r.v3d(data)?); w.prev_vel.push(r.v3d(data)?)
+        let u = r.f32(data)?; let v = r.f32(data)?
+        w.uv.push(UV3D { u, v })
+        let m = r.f64(data)?; let rm = r.f64(data)?
+        let rad = r.f64(data)?; let fric = r.f64(data)?
+        if m < 0.0 || rm < 0.0 || rad < 0.0 || fric < 0.0 {
+            fail err(ErrorKind.Io, "avbd decode: negative vertex attribute")
+        }
+        w.mass.push(m); w.rest_mass.push(rm); w.radius.push(rad); w.friction.push(fric)
+        let vb = r.u32(data)?
+        if vb.to_u64() >= n_bodies { fail err(ErrorKind.Io, "avbd decode: vertex body out of range") }
+        w.vert_body.push(vb)
+    }
+
+    let nt = r.count(data)?
+    for _ in 0..nt {
+        let a = r.u32(data)?; let b = r.u32(data)?; let c = r.u32(data)?; let body = r.u32(data)?
+        if a.to_u64() >= np || b.to_u64() >= np || c.to_u64() >= np || body.to_u64() >= n_bodies {
+            fail err(ErrorKind.Io, "avbd decode: triangle index out of range")
+        }
+        let bm = w.bodies[body.to_u64()]
+        if a < bm.first_vertex || a - bm.first_vertex >= bm.vertex_count
+            || b < bm.first_vertex || b - bm.first_vertex >= bm.vertex_count
+            || c < bm.first_vertex || c - bm.first_vertex >= bm.vertex_count {
+            fail err(ErrorKind.Io, "avbd decode: triangle vertex outside owning body")
+        }
+        let g1u = r.f64(data)?; let g1v = r.f64(data)?; let g2u = r.f64(data)?; let g2v = r.f64(data)?
+        let area = r.f64(data)?; let sqrt_area = r.f64(data)?
+        let k_u = r.f64(data)?; let lam_u = r.f64(data)?; let k_v = r.f64(data)?; let lam_v = r.f64(data)?
+        if area < 0.0 || sqrt_area < 0.0 || k_u < 0.0 || k_v < 0.0 {
+            fail err(ErrorKind.Io, "avbd decode: negative triangle area or penalty")
+        }
+        w.tris.push(AvbdTri { a, b, c, body, g1u, g1v, g2u, g2v, area, sqrt_area })
+        w.tri_duals.push(AvbdTriDual { k_u, lam_u, k_v, lam_v })
+    }
+
+    let nb = r.count(data)?
+    for _ in 0..nb {
+        let a = r.u32(data)?; let b = r.u32(data)?; let c = r.u32(data)?; let d = r.u32(data)?
+        if a.to_u64() >= np || b.to_u64() >= np || c.to_u64() >= np || d.to_u64() >= np {
+            fail err(ErrorKind.Io, "avbd decode: bend index out of range")
+        }
+        let stiffness = r.f64(data)?; let damping = r.f64(data)?; let hysteresis = r.f64(data)?
+        let yield_rad = r.f64(data)?; let creep = r.f64(data)?
+        if stiffness < 0.0 || damping < 0.0 || hysteresis < 0.0 || yield_rad < 0.0 || creep < 0.0 {
+            fail err(ErrorKind.Io, "avbd decode: negative bend parameter")
+        }
+        let rest_angle = r.f64(data)?; let hyst_angle = r.f64(data)?
+        w.bends.push(AvbdBend { a, b, c, d, stiffness, damping, hysteresis, yield_rad, creep })
+        w.bend_state.push(AvbdBendState { rest_angle, hyst_angle })
+    }
+
+    let ne = r.count(data)?
+    for _ in 0..ne {
+        let a = r.u32(data)?; let b = r.u32(data)?
+        if a.to_u64() >= np || b.to_u64() >= np { fail err(ErrorKind.Io, "avbd decode: edge index out of range") }
+        let rest_len = r.f64(data)?; let is_yarn = r.bool(data)?
+        if rest_len < 0.0 { fail err(ErrorKind.Io, "avbd decode: negative edge rest length") }
+        w.edges.push(AvbdEdge { a, b, rest_len }); w.edge_is_yarn.push(is_yarn)
+    }
+
+    let n_pins = r.count(data)?
+    for _ in 0..n_pins {
+        let vertex = r.u32(data)?
+        if vertex.to_u64() >= np { fail err(ErrorKind.Io, "avbd decode: pin index out of range") }
+        w.pins.push(AvbdPin { vertex, target: r.v3d(data)? })
+    }
+
+    let nc = r.count(data)?
+    for _ in 0..nc {
+        let id = r.u32(data)?; let shape = r.shape(data)?
+        let pos = r.v3(data)?; let rot = r.quat(data)?
+        let linear_vel = r.v3(data)?; let angular_vel = r.v3(data)?
+        let friction = r.f32(data)?; let static_friction = r.f32(data)?; let restitution = r.f32(data)?
+        if friction < 0.0 || static_friction < 0.0 || restitution < 0.0 {
+            fail err(ErrorKind.Io, "avbd decode: negative collider material constant")
+        }
+        let col = XpbdCollider { id, shape, position: pos, rotation: rot, linear_vel, angular_vel, friction, static_friction, restitution }
+        w.prev_colliders.push(clone_xpbd_collider(col))
+        w.colliders.push(move col)
+    }
+
+    let n_sd = r.count(data)?
+    if n_sd != np * nc { fail err(ErrorKind.Io, "avbd decode: solid dual count mismatch") }
+    for _ in 0..n_sd { w.solid_duals.push(r.solid_dual_checked(data)?) }
+    let n_tsd = r.count(data)?
+    for _ in 0..n_tsd {
+        let key = r.u64(data)?
+        let ti = (key >> 4) & 0xFFFF_FFFFu64
+        let ci = key >> 36
+        if ti >= nt || ci >= nc { fail err(ErrorKind.Io, "avbd decode: tri solid dual key out of range") }
+        w.tri_solid_duals.push(AvbdTriSolidEntry { key, dual: r.solid_dual_checked(data)? })
+    }
+    let n_self = r.count(data)?
+    let prev_self_key: u64 = 0u64
+    for si in 0..n_self {
+        let key = r.u64(data)?
+        if si > 0 && key <= prev_self_key {
+            fail err(ErrorKind.Io, "avbd decode: self dual keys not strictly sorted")
+        }
+        prev_self_key = key
+        let kind = key >> 60
+        let ka = (key >> 30) & 0x3FFF_FFFFu64
+        let kb = key & 0x3FFF_FFFFu64
+        let ok = if kind == AVBD_SELF_VV.to_u64() { ka < kb && kb < np }
+            else if kind == AVBD_SELF_VT.to_u64() { ka < nt && kb < np }
+            else if kind == AVBD_SELF_EE.to_u64() { ka < kb && kb < ne }
+            else { false }
+        if !ok { fail err(ErrorKind.Io, "avbd decode: self dual key out of range") }
+        w.self_duals.push(AvbdTriSolidEntry { key, dual: r.solid_dual_checked(data)? })
+    }
+    if ver >= AVBD_STATE_BDF2_VERSION && w.cfg.bdf2 {
+        let prev_h = r.f64(data)?
+        if !(prev_h >= 0.0) || !std.f64.is_finite(prev_h) {
+            fail err(ErrorKind.Io, "avbd decode: invalid bdf2 prev_h")
+        }
+        let nh = r.count(data)?
+        if nh > np { fail err(ErrorKind.Io, "avbd decode: bdf2 history count out of range") }
+        w.bdf2.prev_h = prev_h
+        for _ in 0..nh {
+            let px = r.v3d(data)?; let pv = r.v3d(data)?; let pa = r.v3d(data)?
+            let st = r.u8(data)?
+            if st > 2u8 { fail err(ErrorKind.Io, "avbd decode: invalid bdf2 stage") }
+            if st > 0u8 && (!px.finite() || !pv.finite() || !pa.finite()) {
+                fail err(ErrorKind.Io, "avbd decode: non-finite bdf2 history")
+            }
+            w.bdf2.prev_x.push(px); w.bdf2.prev_v.push(pv); w.bdf2.prev_a.push(pa)
+            w.bdf2.stage.push(st)
+        }
+    }
+    if ver >= AVBD_STATE_CHAMBER_VERSION {
+        let n_ch = r.count(data)?
+        if n_ch > n_bodies { fail err(ErrorKind.Io, "avbd decode: chamber count out of range") }
+        let seen_body = Vec.filled<bool>(n_bodies, false)
+        for _ in 0..n_ch {
+            let body = r.u32(data)?
+            let spec = AvbdChamberSpec {
+                pressure_pa: r.f32(data)?,
+                gas_pa: r.f32(data)?,
+                target_ratio: r.f32(data)?,
+                fill_density: r.f32(data)?,
+            }
+            let sign = r.f64(data)?
+            let rest_vol = r.f64(data)?
+            push_decoded_chamber(mut w, mut seen_body, body, spec, sign, rest_vol)?
+        }
+    }
+    if ver >= AVBD_STATE_MESH_VERSION {
+        r.decode_mesh_colliders(data, mut w, np, ver >= AVBD_STATE_VERSION)?
+    }
+    if ver >= AVBD_STATE_STITCH_VERSION { r.decode_stitches(data, mut w, np)? }
+    if r.off != data.len() { fail err(ErrorKind.Io, "avbd decode: trailing bytes") }
+    rebuild_avbd_topology(mut w)
+    if !w.mesh_colliders.is_empty() { avbdmc_reserve_scratch(mut w) }
+    w
+}
+
+priv fn AvbdReader.solid_dual_checked(mut r: AvbdReader, data: [u8]) -> AvbdSolidDual fails { Error } {
+    let k_n = r.f64(data)?; let lam_n = r.f64(data)?; let k_t = r.f64(data)?; let lam_t = r.v3d(data)?
+    if !std.f64.is_finite(k_n) || k_n < 0.0 || !std.f64.is_finite(k_t) || k_t < 0.0
+        || !std.f64.is_finite(lam_n) || lam_n > 0.0 || !lam_t.finite() {
+        fail err(ErrorKind.Io, "avbd decode: invalid mesh collider dual")
+    }
+    AvbdSolidDual { k_n, lam_n, k_t, lam_t }
+}
+
+/// Rebuild a `MeshCollider` at `prev_pos` from a validated canonical `weld_rep`
+/// so rest-pose seam adjacency is preserved instead of re-welded from `prev_pos`.
+priv fn avbd_restore_mesh_collider(
+    move prev_pos: Vec<space3d.Vec3>, move tris: Vec<ContactTri>, move weld_rep: Vec<u32>,
+    side: MeshColSide, margin: f64,
+) -> MeshCollider {
+    let m = if std.f64.is_finite(margin) && margin > 0.0 { margin } else { 0.0 }
+    let nv = prev_pos.len(); let nt = tris.len()
+    let curr_pos = prev_pos.clone()
+    let (tri_edges, ne, edge_tri_off, edge_tri_idx) = meshcol_build_edges(tris, weld_rep, nv)
+    let (vert_tri_off, vert_tri_idx) = meshcol_build_vert_tris(tris, weld_rep, nv)
+    let z = meshcol_zero()
+    let bvh = bvh_build_tris(curr_pos, tris, m)
+    let col = MeshCollider {
+        prev_pos, curr_pos, tris, weld_rep, tri_edges,
+        edge_tri_off, edge_tri_idx, vert_tri_off, vert_tri_idx,
+        face_normals: Vec.filled(nt, z),
+        edge_normals: Vec.filled(ne, z),
+        vert_normals: Vec.filled(nv, z),
+        bvh, side, margin: m,
+    }
+    meshcol_recompute_normals(mut col)
+    col
+}
+
+/// Decode and validate the v7-v9 mesh-collider section into `w`.
+priv fn AvbdReader.decode_mesh_colliders(
+    mut r: AvbdReader, data: [u8], mut w: AvbdWorld, np: u64, has_weld: bool,
+) fails { Error } {
+    let n_mc = r.count(data)?
+    for _ in 0..n_mc {
+        let friction = r.f32(data)?; let margin = r.f32(data)?
+        let .Some(side) = avbdmc_side_from_tag(r.u8(data)?) else {
+            fail err(ErrorKind.Io, "avbd decode: unknown mesh collider side tag")
+        }
+        let mov_b = r.u8(data)?
+        if mov_b > 1u8 { fail err(ErrorKind.Io, "avbd decode: invalid mesh collider moving flag") }
+        let moving = mov_b == 1u8
+        let spec = AvbdMeshColliderSpec { friction, margin, side }
+        if !avbdmc_spec_valid(spec) { fail err(ErrorKind.Io, "avbd decode: invalid mesh collider spec") }
+        let nv = r.count(data)?
+        let vert_stride: u64 = if has_weld { 52 } else { 48 }
+        if nv < 3 || nv > (data.len() - r.off) / vert_stride {
+            fail err(ErrorKind.Io, "avbd decode: invalid mesh collider vertex count")
+        }
+        let prev_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        for _ in 0..nv {
+            let p = r.v3d(data)?
+            if !p.finite() { fail err(ErrorKind.Io, "avbd decode: non-finite mesh collider vertex") }
+            prev_pos.push(p)
+        }
+        let curr_pos = Vec.with_capacity<space3d.Vec3>(nv)
+        let moved = false
+        for i in 0..nv {
+            let p = r.v3d(data)?
+            if !p.finite() { fail err(ErrorKind.Io, "avbd decode: non-finite mesh collider vertex") }
+            let q = prev_pos[i]
+            if p.x.to_bits() != q.x.to_bits() || p.y.to_bits() != q.y.to_bits() || p.z.to_bits() != q.z.to_bits() {
+                moved = true
+            }
+            curr_pos.push(p)
+        }
+        if moved && !moving { fail err(ErrorKind.Io, "avbd decode: static mesh collider pose mismatch") }
+        let nt = r.count(data)?
+        if nt == 0 || nt > (data.len() - r.off) / 12 {
+            fail err(ErrorKind.Io, "avbd decode: invalid mesh collider triangle count")
+        }
+        let tris = Vec.with_capacity<ContactTri>(nt)
+        for _ in 0..nt {
+            let t = ContactTri { a: r.u32(data)?, b: r.u32(data)?, c: r.u32(data)? }
+            if !meshcol_tri_valid(t, nv) { fail err(ErrorKind.Io, "avbd decode: invalid mesh collider triangle") }
+            tris.push(t)
+        }
+        let weld_rep = if has_weld {
+            if nv > (data.len() - r.off) / 4 {
+                fail err(ErrorKind.Io, "avbd decode: truncated mesh collider weld map")
+            }
+            let rep = Vec.with_capacity<u32>(nv)
+            for i in 0..nv {
+                let v = r.u32(data)?
+                let vi = v.to_u64()
+                if vi > i || (vi < i && rep[vi] != v) {
+                    fail err(ErrorKind.Io, "avbd decode: invalid mesh collider weld representative")
+                }
+                rep.push(v)
+            }
+            rep
+        } else {
+            meshcol_build_weld_rep(prev_pos.view_of())
+        }
+        let md = spec.margin.to_f64()
+        let col = avbd_restore_mesh_collider(move prev_pos, move tris, move weld_rep, avbdmc_to_col_side(side), md)
+        if moving && !meshcol_update(mut col, curr_pos.view_of(), md) {
+            fail err(ErrorKind.Io, "avbd decode: failed to restore mesh collider pose")
+        }
+        w.mesh_colliders.push(AvbdMeshCollider { col: move col, spec, moving })
+    }
+    let n_md = r.count(data)?
+    if n_mc > 0 && np > AVBD_STATE_MAX_ITEMS / n_mc {
+        fail err(ErrorKind.Io, "avbd decode: mesh collider dual count overflow")
+    }
+    if n_md != np * n_mc { fail err(ErrorKind.Io, "avbd decode: mesh collider dual count mismatch") }
+    for _ in 0..n_md { w.mesh_duals.push(r.solid_dual_checked(data)?) }
+    let n_mfd = r.count(data)?
+    let prev_key: u64 = 0
+    for i in 0..n_mfd {
+        let key = r.u64(data)?
+        if i > 0 && key <= prev_key { fail err(ErrorKind.Io, "avbd decode: unsorted mesh feature dual key") }
+        let (mi, kind, idx) = (key >> 36, (key >> 32) & 0xFu64, key & 0xFFFF_FFFFu64)
+        let ok_elem = (kind == 0 && idx < w.edges.len()) || (kind == 1 && idx < w.tris.len())
+        if mi >= n_mc || !ok_elem { fail err(ErrorKind.Io, "avbd decode: mesh feature dual key out of range") }
+        let dual = r.solid_dual_checked(data)?
+        w.mesh_feat_duals.push(AvbdTriSolidEntry { key, dual })
+        prev_key = key
+    }
+}
+
+/// Decode and validate the v8 stitch section into `w`.
+priv fn AvbdReader.decode_stitches(mut r: AvbdReader, data: [u8], mut w: AvbdWorld, np: u64) fails { Error } {
+    let n_st = r.count(data)?
+    if n_st > (data.len() - r.off) / 26 {
+        fail err(ErrorKind.Io, "avbd decode: invalid stitch count")
+    }
+    for _ in 0..n_st {
+        let a = r.u32(data)?
+        let b = r.u32(data)?
+        let rest_len = r.f32(data)?
+        let stiffness = r.f32(data)?
+        let max_force = r.f32(data)?
+        let break_force = r.f32(data)?
+        let tw_b = r.u8(data)?
+        let br_b = r.u8(data)?
+        if tw_b > 1u8 { fail err(ErrorKind.Io, "avbd decode: invalid stitch two_way flag") }
+        if br_b > 1u8 { fail err(ErrorKind.Io, "avbd decode: invalid stitch broken flag") }
+        let spec = AvbdStitchSpec {
+            rest_len, stiffness, max_force, break_force, two_way: tw_b == 1u8,
+        }
+        avbdseam_push_decoded(mut w, np, a, b, spec, br_b == 1u8)?
+    }
+}

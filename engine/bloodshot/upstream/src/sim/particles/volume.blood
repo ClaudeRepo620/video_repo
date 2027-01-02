@@ -1,0 +1,442 @@
+/// First-class, composable, boundaryless participating-medium `Volume` AST,
+/// `VoxelBudget` / `Overflow` sizing, and pure-Blood lowering to `Scene3D`.
+///
+/// `Volume` forms a monoid under `Volume.empty()` and `Volume.merged(a, b)`,
+/// preserving each operand's own `Medium` and `VoxelBudget`. Calling
+/// `Volume.bake(mut g, t)` computes tight bounds, enforces the engine's 3D
+/// texture caps (`512` per axis, `67_108_864` voxels per record, `64` active 3D
+/// volumes per frame), uploads voxel records, and builds implicit bounding-box
+/// hulls. `Scene3D.volume` draws a `BakedVolume` with zero caller-side `VolId`,
+/// hull mesh, or `ior: 1.0` material boilerplate.
+namespace bloodshot
+
+/// Policy when a volume's requested `min_cell_m` exceeds `VoxelBudget` or GPU 3D texture caps.
+@derive(Copy, Eq, Show)
+pub enum Overflow {
+    /// Uniformly grow the voxel cell size to the tightest valid size and report `coarsened: true`.
+    Coarsen
+    /// Split the bounds into disjoint axis-aligned tiles at `min_cell_m`, each within `max_axis`
+    /// and the per-record GPU voxel cap, skipping empty tiles.
+    Tile
+    /// Abort baking with `ErrorKind.BudgetExceeded`.
+    Fail
+}
+
+/// Voxel resolution and memory budget for baking a `Volume`.
+///
+/// Effective per-grid caps are always clamped to the engine's 3D texture limits
+/// (`512` voxels per axis and `67_108_864` voxels per record).
+@derive(Copy, Eq, Show)
+pub struct VoxelBudget {
+    /// Target minimum voxel edge length in metres (must be finite and `> 0`).
+    pub min_cell_m: f32 = 0.01
+    /// Maximum voxels (per grid for `.Coarsen`/`.Fail`; total active voxels for `.Tile`).
+    pub max_voxels: u64 = 32_000_000u64
+    /// Maximum voxels along any single axis (clamped to `1..=512`).
+    pub max_axis: u32 = 512u32
+    /// Policy when `min_cell_m` exceeds `max_axis` or `max_voxels`.
+    pub overflow: Overflow = .Coarsen
+    /// Snap baked `lo`/`hi` (and tile boundaries) outward to exact integer multiples
+    /// of `min_cell_m` so animated clouds expand without sub-voxel grid swimming.
+    pub world_locked: bool = false
+}
+
+/// Summary of voxel sizing and uploads produced by `Volume.bake`.
+@derive(Copy, Eq, Show)
+pub struct BakeReport {
+    /// `true` when `Overflow.Coarsen` grew at least one grid's cell size past `min_cell_m`.
+    pub coarsened: bool = false
+    /// Largest effective voxel edge length (m) across baked voxel grids (`0.0` if none).
+    pub cell_m: f32 = 0.0
+    /// Number of baked volume parts (voxel tiles plus homogeneous boxes).
+    pub tiles: u32 = 0u32
+    /// Total voxels uploaded across all baked grids.
+    pub voxels: u64 = 0u64
+}
+
+priv enum VolumeSource {
+    Homogeneous
+    Billows { puffs: Vec<Puff>, spec: BillowSpec }
+    Field { density: Field }
+}
+
+priv struct VolumeLeaf {
+    priv source: VolumeSource
+    priv bounds: Bounds
+    priv medium: Medium
+    priv budget: VoxelBudget
+    priv mask: Option<Field>
+}
+
+/// Declarative, boundaryless participating-medium volume (monoid under `empty` and `merged`).
+pub struct Volume {
+    priv leaves: Vec<VolumeLeaf>
+}
+
+priv struct BakedPart {
+    priv hull: MeshId
+    priv medium: Medium3D
+    priv bounds: Bounds
+    priv dims: (u32, u32, u32)
+}
+
+/// GPU-uploaded volume ready to submit with `Scene3D.volume`.
+pub struct BakedVolume {
+    priv parts: Vec<BakedPart>
+    priv bounds: Bounds
+    priv report: BakeReport
+}
+
+/// Returns the empty volume (identity of `Volume.merged`; bakes to zero uploads and draws).
+pub fn Volume.empty() -> Volume {
+    Volume { leaves: [] }
+}
+
+/// Returns a uniform participating medium filling `bounds` (never densely voxelized unless masked).
+///
+/// Returns `Volume.empty()` when `bounds` is empty.
+pub fn Volume.homogeneous(bounds: Bounds, medium: Medium) -> Volume {
+    if bounds.is_empty() { return Volume.empty() }
+    Volume {
+        leaves: [VolumeLeaf {
+            source: .Homogeneous,
+            bounds,
+            medium,
+            budget: VoxelBudget {},
+            mask: .None,
+        }],
+    }
+}
+
+/// Returns a heterogeneous volume whose density in `[0, 1]` is sampled from `density` over `bounds`.
+///
+/// Returns `Volume.empty()` when `bounds` is empty. Tiles whose quantized voxels are all zero
+/// are skipped at bake time and emit zero uploads or draws.
+pub fn Volume.field(bounds: Bounds, density: Field, medium: Medium) -> Volume {
+    if bounds.is_empty() { return Volume.empty() }
+    Volume {
+        leaves: [VolumeLeaf {
+            source: .Field { density: density.clone() },
+            bounds,
+            medium,
+            budget: VoxelBudget {},
+            mask: .None,
+        }],
+    }
+}
+
+/// Returns a pyroclastic puff volume with tight bounds derived from `puffs` and `spec`.
+///
+/// Degenerate puffs are ignored; returns `Volume.empty()` when no valid puff remains.
+pub fn Volume.billows(puffs: [Puff], spec: BillowSpec, medium: Medium) -> Volume {
+    if puffs.len() == 0 { return Volume.empty() }
+    let clean = billow_clean_spec(spec)
+    let kept = Vec.with_capacity<Puff>(puffs.len())
+    let bounds = Bounds.empty()
+    for i in 0..puffs.len() {
+        let p = puffs[i]
+        let .Some(pp) = billow_prepare_puff(p, clean) else { continue }
+        let pb = Bounds.new(pp.center.sub(pp.half), pp.center.add(pp.half))
+        if pb.is_empty() { continue }
+        bounds = bounds.union(pb)
+        kept.push(p)
+    }
+    if kept.is_empty() || bounds.is_empty() { return Volume.empty() }
+    Volume {
+        leaves: [VolumeLeaf {
+            source: .Billows { puffs: move kept, spec },
+            bounds,
+            medium,
+            budget: VoxelBudget {},
+            mask: .None,
+        }],
+    }
+}
+
+/// Multiplies every contained part's density by `clamp(mask, 0, 1)` at bake time.
+///
+/// Chained calls multiply their masks together. Tiles whose masked density quantizes to all
+/// zeros are skipped and emit zero uploads or draws.
+pub fn Volume.masked(v: Volume, mask: Field) -> Volume {
+    if v.leaves.is_empty() { return Volume.empty() }
+    let clamped = mask.clamp(0.0f32, 1.0f32)
+    let out = Vec.with_capacity<VolumeLeaf>(v.leaves.len())
+    for i in 0..v.leaves.len() {
+        let leaf = v.leaves[i]
+        let next_mask = match leaf.mask {
+            .None => clamped.clone()
+            .Some(prev) => prev.mul(clamped)
+        }
+        out.push(VolumeLeaf {
+            source: leaf.source.clone(),
+            bounds: leaf.bounds,
+            medium: leaf.medium,
+            budget: leaf.budget,
+            mask: .Some(move next_mask),
+        })
+    }
+    Volume { leaves: move out }
+}
+
+/// Restricts `v` to `bounds`, dropping any part that becomes empty or has no overlapping puffs.
+pub fn Volume.clipped(v: Volume, bounds: Bounds) -> Volume {
+    if bounds.is_empty() || v.leaves.is_empty() { return Volume.empty() }
+    let out: Vec<VolumeLeaf> = []
+    for i in 0..v.leaves.len() {
+        let leaf = v.leaves[i]
+        let clipped = leaf.bounds.intersect(bounds)
+        if clipped.is_empty() { continue }
+        let keep = match leaf.source {
+            .Homogeneous => true
+            .Field => true
+            .Billows { puffs, spec } => {
+                let boxes = volume_puff_boxes(puffs.view_of(), spec)
+                volume_any_overlaps(boxes.view_of(), clipped)
+            }
+        }
+        if !keep { continue }
+        out.push(VolumeLeaf {
+            source: leaf.source.clone(),
+            bounds: clipped,
+            medium: leaf.medium,
+            budget: leaf.budget,
+            mask: leaf.mask.clone(),
+        })
+    }
+    Volume { leaves: move out }
+}
+
+/// Returns `v` with `budget` applied to every contained volume part.
+pub fn Volume.with_budget(v: Volume, budget: VoxelBudget) -> Volume {
+    let out = Vec.with_capacity<VolumeLeaf>(v.leaves.len())
+    for i in 0..v.leaves.len() {
+        let leaf = v.leaves[i]
+        out.push(VolumeLeaf {
+            source: leaf.source.clone(),
+            bounds: leaf.bounds,
+            medium: leaf.medium,
+            budget,
+            mask: leaf.mask.clone(),
+        })
+    }
+    Volume { leaves: move out }
+}
+
+/// Returns `v` with `medium` applied to every contained volume part, preserving bounds and density.
+pub fn Volume.with_medium(v: Volume, medium: Medium) -> Volume {
+    let out = Vec.with_capacity<VolumeLeaf>(v.leaves.len())
+    for i in 0..v.leaves.len() {
+        let leaf = v.leaves[i]
+        out.push(VolumeLeaf {
+            source: leaf.source.clone(),
+            bounds: leaf.bounds,
+            medium,
+            budget: leaf.budget,
+            mask: leaf.mask.clone(),
+        })
+    }
+    Volume { leaves: move out }
+}
+
+/// Combines `a` and `b`, preserving each operand's own `Medium` and `VoxelBudget`.
+pub fn Volume.merged(a: Volume, b: Volume) -> Volume {
+    let out = Vec.with_capacity<VolumeLeaf>(a.leaves.len() + b.leaves.len())
+    for i in 0..a.leaves.len() { out.push(a.leaves[i].clone()) }
+    for i in 0..b.leaves.len() { out.push(b.leaves[i].clone()) }
+    Volume { leaves: move out }
+}
+
+/// Combines all volumes in `items` in order (`Volume.empty()` when `items` is empty).
+pub fn Volume.all(items: [Volume]) -> Volume {
+    let total: u64 = 0u64
+    for i in 0..items.len() { total += items[i].leaves.len() }
+    let out = Vec.with_capacity<VolumeLeaf>(total)
+    for i in 0..items.len() {
+        for j in 0..items[i].leaves.len() {
+            out.push(items[i].leaves[j].clone())
+        }
+    }
+    Volume { leaves: move out }
+}
+
+/// Tight world-space union of all contained parts (`Bounds.empty()` when empty).
+pub fn Volume.bounds(v: Volume) -> Bounds {
+    let acc = Bounds.empty()
+    for i in 0..v.leaves.len() { acc = acc.union(v.leaves[i].bounds) }
+    acc
+}
+
+/// Returns `true` when `v` contains no non-empty parts.
+@inline
+pub fn Volume.is_empty(v: Volume) -> bool { v.leaves.is_empty() }
+
+/// Bakes and uploads `v` (voxel records plus implicit bounding-box hulls) into `g` at timestamp `t`.
+///
+/// Empty volumes and all-zero field/masked tiles are a no-op (zero meshes, zero uploads).
+/// On failure, `g` is rewound to its state before the call so no partial uploads remain.
+pub fn Volume.bake(
+    v: Volume, mut g: Geometry3D, t: std.time.Duration = std.time.Duration { ns: 0 },
+) -> BakedVolume needs { std.tasks.Tasks } fails { Error } {
+    if v.leaves.is_empty() { return BakedVolume.empty() }
+    let mark = g.mark()
+    let st = BakeState {
+        parts: [],
+        bounds: Bounds.empty(),
+        report: BakeReport {},
+        unit_vol: .None,
+        active_maps: 0u64,
+    }
+    try {
+        for i in 0..v.leaves.len() {
+            volume_bake_leaf(mut st, mut g, v.leaves[i], t)?
+        }
+    } catch {
+        Error { kind, detail } => {
+            let _ = g.rewind(mark)
+            fail Error { kind, detail }
+        }
+    }
+    BakedVolume { parts: move st.parts, bounds: st.bounds, report: st.report }
+}
+
+/// Returns an empty `BakedVolume` that draws nothing.
+pub fn BakedVolume.empty() -> BakedVolume {
+    BakedVolume { parts: [], bounds: Bounds.empty(), report: BakeReport {} }
+}
+
+/// Returns `true` when `v` has no baked parts to draw.
+@inline
+pub fn BakedVolume.is_empty(v: BakedVolume) -> bool { v.parts.is_empty() }
+
+/// Union of all baked part bounds (`Bounds.empty()` when empty).
+@inline
+pub fn BakedVolume.bounds(v: BakedVolume) -> Bounds { v.bounds }
+
+/// Returns the `BakeReport` recorded when `v` was baked.
+@inline
+pub fn BakedVolume.report(v: BakedVolume) -> BakeReport { v.report }
+
+/// Draws `vol` into `s` as boundaryless, index-matched participating-medium instances.
+///
+/// Empty volumes emit zero draw records.
+pub fn Scene3D.volume(mut s: Scene3D, vol: BakedVolume, xform: Transform3D = Transform3D {}) {
+    for i in 0..vol.parts.len() {
+        s.instance(vol.parts[i].hull, xform, Material3D {
+            ior: 1.0,
+            transmission: 1.0,
+            medium: vol.parts[i].medium.clone(),
+        })
+    }
+}
+
+/// Continuously sources a `DustSim` from a baked `RigidTrack` across `window = (t0, t1)`.
+///
+/// Defined in the `scene` batch (alongside `Scene3D.volume`) to bridge `core`-batch
+/// `DustSim` with `RigidTrack` without inverting the batch DAG. Broken glue bonds
+/// release dust through a smooth `C^1` finite-duration envelope (`spec.release_s`)
+/// rather than a 1-frame impulse, and fast-moving `bodies` shed continuous swept
+/// capsule trails between their `t0` and `t1` poses.
+pub fn DustSim.source_track(
+    mut s: DustSim,
+    track: RigidTrack,
+    bodies: [u32],
+    window: (f32, f32),
+    spec: DustSourceSpec = DustSourceSpec {},
+) {
+    let (t0, t1) = window
+    if !std.f32.is_finite(t0) || !std.f32.is_finite(t1) || t1 <= t0 { return }
+    let dt = t1 - t0
+    let mass_per_m2 = dustsim_nonneg(spec.bond_mass_per_m2, 0.0f32)
+    let bond_spd = dustsim_nonneg(spec.bond_speed_mps, 0.0f32)
+    let bond_r = dustsim_nonneg(spec.bond_radius_m, s.cell_m)
+    if mass_per_m2 > 0.0f32 {
+        let breaks = track.glue_breaks.view_of()
+        for i in 0u64..breaks.len() {
+            let e = breaks[i]
+            let frac = dustsim_release_fraction(e.t, spec.release_s, t0, t1)
+            if frac <= 0.0f32 { continue }
+            let area = dustsim_nonneg(e.area, 0.0f32)
+            let mass = area * mass_per_m2 * frac
+            if mass <= 0.0f32 { continue }
+            let key = noise_pcg1(e.a, e.b ^ 0x9e37_79b9u32)
+            let dir = dustsim_burst_dir(e.position, e.normal, spec, key)
+            let vel = dir.mul(bond_spd)
+            let r = std.f32.max(bond_r, 0.5f32 * std.f32.sqrt(area))
+            s.inject_swept(DustSweep {
+                p0: e.position, p1: e.position, v0: vel, v1: vel, r0: r, r1: r,
+                mass_rate: mass / dt, dt, vel_blend: 0.75f32,
+            })
+        }
+    }
+
+    let shed_rate = dustsim_nonneg(spec.shed_mass_rate, 0.0f32)
+    let min_spd = dustsim_nonneg(spec.shed_min_speed, 0.0f32)
+    let shed_r = dustsim_nonneg(spec.shed_radius_m, s.cell_m)
+    let v_scale = if std.f32.is_finite(spec.shed_vel_scale) {
+        std.f32.clamp(spec.shed_vel_scale, 0.0f32, 1.0f32)
+    } else { 0.45f32 }
+    if shed_rate <= 0.0f32 || bodies.len() == 0u64 { return }
+    let inv_dt = 1.0f32 / dt
+    for i in 0u64..bodies.len() {
+        let bid = bodies[i]
+        let pose0 = track.sample(bid, t0)
+        let pose1 = track.sample(bid, t1)
+        if !dustsim_finite_v3(pose0.position) || !dustsim_finite_v3(pose1.position) { continue }
+        let chord = pose1.position.sub(pose0.position).mul(inv_dt)
+        let has_vel = dustsim_finite_v3(pose0.velocity) && dustsim_finite_v3(pose1.velocity) &&
+            (pose0.velocity.length() > 1.0e-5f32 || pose1.velocity.length() > 1.0e-5f32)
+        let v0 = if has_vel { pose0.velocity } else { chord }
+        let v1 = if has_vel { pose1.velocity } else { chord }
+        let spd = 0.5f32 * (v0.length() + v1.length())
+        if !std.f32.is_finite(spd) || spd <= min_spd { continue }
+        let rate = (spd - min_spd) * shed_rate
+        s.inject_swept(DustSweep {
+            p0: pose0.position, p1: pose1.position,
+            v0: v0.mul(v_scale), v1: v1.mul(v_scale),
+            r0: shed_r, r1: shed_r,
+            mass_rate: rate, dt, vel_blend: 0.65f32,
+        })
+    }
+}
+
+/// Exports and uploads the active world-locked `DustSim` sub-box directly into `g`
+/// as a `BakedVolume` ready for `Scene3D.volume` (zero hull or `ior: 1.0` boilerplate).
+///
+/// Returns `BakedVolume.empty()` (zero uploads, zero draws) when empty or when all
+/// voxels quantize to zero. Rewinds `g` on failure so no partial uploads remain.
+pub fn DustSim.bake(
+    s: DustSim,
+    mut g: Geometry3D,
+    medium: Medium,
+    options: DustExportOptions = DustExportOptions {},
+) -> BakedVolume fails { Error } {
+    let .Some(grid) = s.export(options)? else { return BakedVolume.empty() }
+    let any_live = for i in 0u64..grid.density.len() {
+        if vol3d_u8(grid.density[i]) > 0u8 { break true }
+    } else { false }
+    if !any_live { return BakedVolume.empty() }
+    let tile = Bounds.new(grid.lo, grid.hi)
+    if tile.is_empty() { return BakedVolume.empty() }
+    let cell_m = grid.cell_m
+    let cloud = BillowVolume {
+        nx: grid.nx, ny: grid.ny, nz: grid.nz,
+        lo: grid.lo, hi: grid.hi, density: move grid.density,
+    }
+    let mark = g.mark()
+    let st = BakeState {
+        parts: [],
+        bounds: Bounds.empty(),
+        report: BakeReport {},
+        unit_vol: .None,
+        active_maps: 0u64,
+    }
+    try {
+        volume_commit_cloud(mut st, mut g, medium, tile, cloud, cell_m)?
+    } catch {
+        Error { kind, detail } => {
+            let _ = g.rewind(mark)
+            fail Error { kind, detail }
+        }
+    }
+    BakedVolume { parts: move st.parts, bounds: st.bounds, report: st.report }
+}

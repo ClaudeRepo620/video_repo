@@ -1,0 +1,583 @@
+/// Hermetic default, determinism, and auto-fit tests for the 2D declarative draw `*Spec` helpers.
+namespace bloodshot
+
+@derive(Copy)
+priv struct SpecParityRig {
+    explicit_defaults: bool
+}
+
+impl Painter for SpecParityRig {
+    fn draw(rig: SpecParityRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let bg = ui.Color.srgb(20u8, 24u8, 34u8, 1.0)
+        let rim = ui.Color.srgb(112u8, 198u8, 168u8, 0.85)
+        let ink = ui.Color.srgb(244u8, 246u8, 250u8, 1.0)
+        let old_ink = ui.Color.srgb(190u8, 196u8, 210u8, 1.0)
+        let card_r = ui.Rect.new(40.0, 60.0, 420.0, 180.0)
+        let pill_r = ui.Rect.new(40.0, 16.0, 140.0, 28.0)
+        let bar_r = ui.Rect.new(56.0, 218.0, 180.0, 4.0)
+        let empty_r = ui.Rect.new(10.0, 10.0, 0.0, 20.0)
+
+        if !rig.explicit_defaults {
+            let card_mask = draw_panel(mut v, "card", card_r, PanelSpec {
+                radius: 14.0, fill: bg, border: rim, border_w: 1.5, shadow_alpha: 0.35
+            })
+            let _ = draw_panel(mut v, "bar", bar_r, PanelSpec { fill: rim })
+            let _ = draw_panel(mut v, "zero_panel", empty_r, PanelSpec { fill: rim })
+            let _ = draw_pill(mut v, "pill", pill_r, PillSpec { fill: bg, border: rim, border_w: 1.0 })
+            let _ = draw_pill(mut v, "zero_pill", empty_r, PillSpec { fill: rim })
+            draw_text(mut v, mut stage, "txt", "Masked line", TextSpec {
+                x: 56.0, y: 78.0, size_pt: 16.0, face: ui.FACE_SEMIBOLD, ink, loose: 0.6, mask_bits: card_mask
+            })
+            draw_text(mut v, mut stage, "empty_txt", "", TextSpec {})
+            draw_masked_rise(mut v, mut stage, "rise", "Rising", MaskedRiseSpec {
+                x: 56.0, y: 112.0, size_pt: 22.0, face: ui.FACE_BOLD, ink, progress: 0.65, lift_pt: 24.0, loose: 0.4
+            })
+            draw_masked_rise(mut v, mut stage, "hidden_rise", "Hidden", MaskedRiseSpec {
+                x: 56.0, y: 140.0, progress: 0.001
+            })
+            draw_slot_roll(mut v, mut stage, "roll", SlotRollSpec {
+                old_text: "OLD", new_text: "NEW", x: 56.0, y: 156.0, size_pt: 14.0,
+                face: ui.FACE_TABULAR_MONO, old_ink, new_ink: rim, progress: 0.35, roll_pt: 22.0, loose: 0.8
+            })
+            draw_slot_roll(mut v, mut stage, "empty_roll", SlotRollSpec {})
+            stage.bleed_begin(v)
+            draw_masked_rise(mut v, mut stage, "bled_rise", "Edge", MaskedRiseSpec {
+                x: -12.0, y: -6.0, size_pt: 14.0, ink, progress: 0.5, lift_pt: 10.0
+            })
+            stage.bleed_end(v)
+        } else {
+            let card_mask = draw_panel(mut v, "card", card_r, PanelSpec {
+                radius: 14.0, fill: bg, border: rim, border_w: 1.5, shadow_alpha: 0.35
+            })
+            let _ = draw_panel(mut v, "bar", bar_r, PanelSpec {
+                radius: 0.0, fill: rim, border: ui.Color.clear(), border_w: 0.0, shadow_alpha: 0.0
+            })
+            let _ = draw_panel(mut v, "zero_panel", empty_r, PanelSpec {
+                radius: 0.0, fill: rim, border: ui.Color.clear(), border_w: 0.0, shadow_alpha: 0.0
+            })
+            let _ = draw_pill(mut v, "pill", pill_r, PillSpec { fill: bg, border: rim, border_w: 1.0 })
+            let _ = draw_pill(mut v, "zero_pill", empty_r, PillSpec { fill: rim, border: ui.Color.clear(), border_w: 0.0 })
+            draw_text(mut v, mut stage, "txt", "Masked line", TextSpec {
+                x: 56.0, y: 78.0, size_pt: 16.0, face: ui.FACE_SEMIBOLD, ink, loose: 0.6, mask_bits: card_mask
+            })
+            draw_text(mut v, mut stage, "empty_txt", "", TextSpec {
+                x: 0.0, y: 0.0, size_pt: 14.0, face: ui.FACE_REGULAR, ink, loose: 0.0, mask_bits: 0u64
+            })
+            draw_masked_rise(mut v, mut stage, "rise", "Rising", MaskedRiseSpec {
+                x: 56.0, y: 112.0, size_pt: 22.0, face: ui.FACE_BOLD, ink, progress: 0.65, lift_pt: 24.0, loose: 0.4
+            })
+            draw_masked_rise(mut v, mut stage, "hidden_rise", "Hidden", MaskedRiseSpec {
+                x: 56.0, y: 140.0, size_pt: 14.0, face: ui.FACE_REGULAR, ink, progress: 0.001, lift_pt: 24.0, loose: 0.0
+            })
+            draw_slot_roll(mut v, mut stage, "roll", SlotRollSpec {
+                old_text: "OLD", new_text: "NEW", x: 56.0, y: 156.0, size_pt: 14.0,
+                face: ui.FACE_TABULAR_MONO, old_ink, new_ink: rim, progress: 0.35, roll_pt: 22.0, loose: 0.8
+            })
+            draw_slot_roll(mut v, mut stage, "empty_roll", SlotRollSpec {
+                old_text: "", new_text: "", x: 0.0, y: 0.0, size_pt: 14.0, face: ui.FACE_REGULAR,
+                old_ink: ink, new_ink: ink, progress: 0.0, roll_pt: 22.0, loose: 0.0
+            })
+            stage.bleed_begin(v)
+            draw_masked_rise(mut v, mut stage, "bled_rise", "Edge", MaskedRiseSpec {
+                x: -12.0, y: -6.0, size_pt: 14.0, face: ui.FACE_REGULAR, ink, progress: 0.5, lift_pt: 10.0, loose: 0.0
+            })
+            stage.bleed_end(v)
+        }
+        let _ = sample
+        v.end(move root)
+    }
+}
+
+priv fn parity_f32x4_eq(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let xa = std.simd.f32x4.to_array(a)
+    let xb = std.simd.f32x4.to_array(b)
+    xa[0] == xb[0] && xa[1] == xb[1] && xa[2] == xb[2] && xa[3] == xb[3]
+}
+
+priv fn parity_f16x4_eq(a: simd<f16, 4>, b: simd<f16, 4>) -> bool {
+    let xa = std.simd.f16x4.to_array(a)
+    let xb = std.simd.f16x4.to_array(b)
+    xa[0] == xb[0] && xa[1] == xb[1] && xa[2] == xb[2] && xa[3] == xb[3]
+}
+
+priv fn parity_scene(explicit_defaults: bool) -> Scene<SpecParityRig> {
+    Scene<SpecParityRig> {
+        title: "SpecParity"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(100)
+        rig: SpecParityRig { explicit_defaults }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+        audio: []
+    }
+}
+
+test "bloodshot.stage_specs: defaulted draw specs match explicit fields across nodes, quads, runs, styles, glides and masks" {
+    let sc_spec = parity_scene(true)
+    let sc_leg = parity_scene(false)
+    let h_spec = EvalHarness.new(sc_spec)
+    let h_leg = EvalHarness.new(sc_leg)
+    h_spec.frame(sc_spec, 0)
+    h_leg.frame(sc_leg, 0)
+
+    let ds = h_spec.slab.v.decl
+    let dl = h_leg.slab.v.decl
+    assert ds.len() == dl.len() && ds.len() > 10
+    assert ds.bytes == dl.bytes
+    assert ds.styles.len() == dl.styles.len()
+    for i in 0..ds.len() {
+        assert ds.id[i] == dl.id[i]
+        assert ds.style[i] == dl.style[i]
+        assert ds.style_of(i) == dl.style_of(i)
+        assert h_spec.stage.is_bled(ds, i) == h_leg.stage.is_bled(dl, i)
+    }
+
+    assert h_spec.fb.quads.len() == h_leg.fb.quads.len() && h_spec.fb.quads.len() >= 3
+    for i in 0..h_spec.fb.quads.len() {
+        let qs = h_spec.fb.quads[i]
+        let ql = h_leg.fb.quads[i]
+        assert parity_f32x4_eq(qs.rect, ql.rect)
+        assert parity_f32x4_eq(qs.clip, ql.clip)
+        assert qs.kind == ql.kind && qs.flags == ql.flags
+        assert parity_f16x4_eq(qs.radii, ql.radii)
+        assert parity_f16x4_eq(qs.border, ql.border)
+        assert parity_f16x4_eq(qs.fill, ql.fill)
+        assert parity_f16x4_eq(qs.second_ink, ql.second_ink)
+        assert parity_f16x4_eq(qs.shadow, ql.shadow)
+    }
+
+    assert h_spec.fb.runs.len() == h_leg.fb.runs.len() && h_spec.fb.runs.len() == 5
+    for i in 0..h_spec.fb.runs.len() {
+        let rs = h_spec.fb.runs[i]
+        let rl = h_leg.fb.runs[i]
+        assert parity_f32x4_eq(rs.rect, rl.rect)
+        assert parity_f32x4_eq(rs.clip, rl.clip)
+        assert rs.byte_off == rl.byte_off && rs.byte_len == rl.byte_len
+        assert rs.size_milli == rl.size_milli && rs.face == rl.face && rs.align == rl.align
+        assert rs.rgba == rl.rgba && rs.loose == rl.loose && rs.fade_y == rl.fade_y
+    }
+
+    assert h_spec.stage.glides == h_leg.stage.glides && h_spec.stage.glides.len() == 4
+    assert h_spec.stage.glide_loose == h_leg.stage.glide_loose
+    assert h_spec.stage.mask_text == h_leg.stage.mask_text && h_spec.stage.mask_text.len() == 5
+    assert h_spec.stage.mask_box == h_leg.stage.mask_box
+}
+
+test "bloodshot.stage_specs: default struct values are sensible and panel/pill return matching node bits" {
+    let p = PanelSpec {}
+    assert p.radius == 0.0 && p.fill == ui.Color.clear() && p.border == ui.Color.clear()
+    assert p.border_w == 0.0 && p.shadow_alpha == 0.0
+
+    let pill = PillSpec {}
+    assert pill.fill == ui.Color.clear() && pill.border == ui.Color.clear() && pill.border_w == 0.0
+
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let txt = TextSpec {}
+    assert txt.x == 0.0 && txt.y == 0.0 && txt.size_pt == 14.0
+    assert txt.face == ui.FACE_REGULAR && txt.ink == white && txt.loose == 0.0 && txt.mask_bits == 0u64
+
+    let rise = MaskedRiseSpec {}
+    assert rise.progress == 1.0 && rise.lift_pt == 24.0 && rise.size_pt == 14.0 && rise.face == ui.FACE_REGULAR
+
+    let roll = SlotRollSpec {}
+    assert roll.old_text == "" && roll.new_text == ""
+    assert roll.progress == 0.0 && roll.roll_pt == 22.0 && roll.old_ink == white && roll.new_ink == white
+
+    let f1 = ui.engine.Frame.new<PreviewMsg>(64, 320.0, 200.0)
+    let f2 = ui.engine.Frame.new<PreviewMsg>(64, 320.0, 200.0)
+    f1.v.begin()
+    f2.v.begin()
+    let r1 = f1.v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    let r2 = f2.v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+    let box = ui.Rect.new(10.0, 10.0, 80.0, 30.0)
+    let b_ps = draw_panel(mut f1.v, "p", box, PanelSpec { fill: white })
+    let b_pl = draw_panel(mut f2.v, "p", box, PanelSpec { radius: 0.0, fill: white, border: ui.Color.clear(), border_w: 0.0, shadow_alpha: 0.0 })
+    let b_is = draw_pill(mut f1.v, "i", box, PillSpec { fill: white })
+    let b_il = draw_pill(mut f2.v, "i", box, PillSpec { fill: white, border: ui.Color.clear(), border_w: 0.0 })
+    assert b_ps != 0u64 && b_ps == b_pl
+    assert b_is != 0u64 && b_is == b_il
+    assert draw_panel(mut f1.v, "empty", ui.Rect.new(0.0, 0.0, 0.0, 10.0), PanelSpec {}) == 0u64
+    assert draw_pill(mut f1.v, "empty_i", ui.Rect.new(0.0, 0.0, 10.0, 0.0), PillSpec {}) == 0u64
+    f1.v.end(move r1)
+    f2.v.end(move r2)
+}
+
+/// Pure `TextSystem` returning a fixed single-line advance so tests can model a host font
+/// wider (e.g. Windows Segoe UI Bold vs. SF Pro Display) or narrower than `SfText`.
+@derive(Copy)
+priv struct FixedAdvanceText {
+    adv: f32
+}
+
+impl ui.engine.TextSystem for FixedAdvanceText {
+    fn line(t: FixedAdvanceText, font: ui.Font, _bytes: Vec<u8>, _at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let w = if len == 0u32 { 0.0 } else { t.adv }
+        ui.engine.GlyphMetrics { w, h: line_height(pt), base: pt * 0.9230769 }
+    }
+
+    fn wrap(t: FixedAdvanceText, font: ui.Font, _bytes: Vec<u8>, _at: u32, len: u32, _width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let w = if len == 0u32 { 0.0 } else { t.adv }
+        ui.engine.GlyphMetrics { w, h: line_height(pt), base: pt * 0.9230769 }
+    }
+
+    fn empty(_t: FixedAdvanceText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        ui.engine.GlyphMetrics { w: 0.0, h: line_height(pt), base: pt * 0.9230769 }
+    }
+}
+
+@derive(Copy)
+priv struct AutoWidthRig {
+    seed: u8
+}
+
+priv const AW_WORDS: str = "Mira el punto"
+priv const AW_PT: f32 = 39.0
+/// DirectWrite Segoe UI Bold advance for `AW_WORDS` at 39 pt on Windows 11 (issue #28).
+priv const AW_WIN_ADV: f32 = 248.85352
+
+impl Painter for AutoWidthRig {
+    fn draw(rig: AutoWidthRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let _ = rig.seed
+        let _ = sample
+        let ink = ui.Color.srgb(16u8, 52u8, 52u8, 1.0)
+        let card = ui.Color.srgb(220u8, 224u8, 218u8, 1.0)
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        // 0: plain title matching issue #28.
+        draw_text(mut v, mut stage, "auto", AW_WORDS, TextSpec {
+            x: 100.0, y: 144.0, size_pt: AW_PT, face: ui.FACE_BOLD, ink
+        })
+        // 1: caller-supplied panel mask must never be widened.
+        let card_mask = draw_panel(mut v, "card", ui.Rect.new(100.0, 220.0, 120.0, 60.0), PanelSpec { fill: card })
+        draw_text(mut v, mut stage, "masked", AW_WORDS, TextSpec {
+            x: 100.0, y: 224.0, size_pt: AW_PT, face: ui.FACE_BOLD, ink, mask_bits: card_mask
+        })
+        // 2 & 3: bleed-scope lines crossing the right and left edges keep their full width.
+        stage.bleed_begin(v)
+        draw_text(mut v, mut stage, "right_bleed", AW_WORDS, TextSpec {
+            x: 900.0, y: 300.0, size_pt: AW_PT, face: ui.FACE_BOLD, ink
+        })
+        draw_masked_rise(mut v, mut stage, "left_rise", AW_WORDS, MaskedRiseSpec {
+            x: -20.0, y: 360.0, size_pt: AW_PT, face: ui.FACE_BOLD, ink, progress: 0.5, lift_pt: 12.0
+        })
+        stage.bleed_end(v)
+        // 4 & 5: slot roll's auto-sized mask widens with its measured runs.
+        draw_slot_roll(mut v, mut stage, "roll", SlotRollSpec {
+            old_text: "OLD", new_text: "NEW", x: 40.0, y: 420.0, size_pt: 18.0,
+            face: ui.FACE_BOLD, old_ink: ink, new_ink: ink, progress: 0.5, roll_pt: 20.0
+        })
+        // 6: explicit fixed-width `text_box` stays untouched.
+        let fg = stage.place_at(mut v, "fixed", ui.Rect.new(100.0, 470.0, 200.0, line_height(AW_PT)))
+        let fst = v.style(ui.Style { font: ui.Font.sized(AW_PT, ui.FACE_BOLD), color: .Some(ink) })
+        v.text_box("t", AW_WORDS, ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: line_height(AW_PT) }, fst)
+        v.end(move fg)
+        v.end(move root)
+    }
+}
+
+priv fn aw_rect(v: simd<f32, 4>) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(v)
+    ui.Rect.new(a[0], a[1], a[2], a[3])
+}
+
+test "bloodshot.stage_specs: draw_text fits measured layout advance without clamping bleed or explicit boxes" {
+    let sc = Scene<AutoWidthRig> {
+        title: "AutoWidth"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(100)
+        rig: AutoWidthRig { seed: 0u8 }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+        audio: []
+    }
+    let est = text_w(AW_WORDS, AW_PT, ui.FACE_BOLD)
+    // Confirm the SF Pro estimate + 4 pt falls short of the Windows advance by more than 1 pt.
+    assert est + 4.0 + 1.0 < AW_WIN_ADV
+
+    let h = EvalHarness.new(sc)
+    let win_text = FixedAdvanceText { adv: AW_WIN_ADV }
+    eval_scene_frame_into(sc, 0, 0, win_text, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    assert h.stage.dropped == 0 && h.fb.runs.len() == 7
+
+    let want_w = AW_WIN_ADV + 4.0
+    let auto_r = aw_rect(h.fb.runs[0].rect)
+    assert auto_r.x == 100.0 && auto_r.y == 144.0 && auto_r.w == want_w
+
+    let masked_r = aw_rect(h.fb.runs[1].rect)
+    let masked_c = aw_rect(h.fb.runs[1].clip)
+    assert masked_r.w == want_w && masked_c == ui.Rect.new(100.0, 220.0, 120.0, 60.0)
+
+    let right_r = aw_rect(h.fb.runs[2].rect)
+    assert right_r.x == 900.0 && right_r.w == want_w
+
+    let rise_r = aw_rect(h.fb.runs[3].rect)
+    let rise_c = aw_rect(h.fb.runs[3].clip)
+    assert rise_r.x == -20.0 && rise_r.w == want_w
+    assert rise_c.x == -22.0 && rise_c.w == want_w + 4.0
+
+    let roll_old_c = aw_rect(h.fb.runs[4].clip)
+    let roll_new_c = aw_rect(h.fb.runs[5].clip)
+    assert roll_old_c == roll_new_c && roll_old_c.x == 38.0 && roll_old_c.w == want_w + 4.0
+
+    let fixed_r = aw_rect(h.fb.runs[6].rect)
+    assert fixed_r.w == 200.0
+
+    // Re-encoding a pass reuses the fitted `slab.laid` widths.
+    eval_scene_pass_into(sc, 0, bloodshot.gpu.LayerPass.Base, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    assert aw_rect(h.fb.runs[0].rect).w == want_w
+
+    // Narrower host metrics tighten the box to `adv + 4.0` without keeping SF Pro inflation.
+    let narrow_text = FixedAdvanceText { adv: 180.0 }
+    eval_scene_frame_into(sc, 0, 0, narrow_text, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    assert aw_rect(h.fb.runs[0].rect).w == 184.0
+    assert aw_rect(h.fb.runs[3].clip).w == 188.0
+    assert aw_rect(h.fb.runs[4].clip).w == 188.0 && aw_rect(h.fb.runs[5].clip).w == 188.0
+    assert aw_rect(h.fb.runs[6].rect).w == 200.0
+
+    // `apply_auto_text` itself allocates zero heap blocks on a warm frame.
+    let a0 = std.perf.heap_allocs()
+    stage_apply_auto_text(h.stage, h.slab.v.decl, mut h.slab.laid)
+    assert std.perf.heap_allocs() == a0
+}
+
+test "bloodshot.stage_specs: fit_auto_text_targets widens, tightens, and guards invalid advances (pure VM)" {
+    let est = text_w(AW_WORDS, AW_PT, ui.FACE_BOLD)
+    let est_w = est + 4.0
+    // Issue #28: SF Pro Display estimate + 4 pt is > 1 pt narrower than Windows Segoe UI Bold.
+    assert est_w + 1.0 < AW_WIN_ADV
+
+    let col = ui.engine.Kind.Col { align: ui.Align.Start }
+    let txt = ui.engine.Kind.Text
+    // 0/1: plain title wrapper + text (wider host advance)
+    // 2/3: auto-sized mask wrapper + mask box (paired with 5)
+    // 4/5: right-edge bleed wrapper + text (wider host advance, past 960 pt canvas)
+    // 6/7: narrower host advance (tightens box and wrapper)
+    // 8/9: invalid (0.0 and NaN) advances keep initial width; 10: explicit fixed text untouched
+    let kinds: [ui.engine.Kind; 11] = [col, txt, col, col, col, txt, col, txt, txt, txt, txt]
+    let parents: [u32; 11] = [
+        ui.NO_NODE, 0u32,
+        ui.NO_NODE, 2u32,
+        ui.NO_NODE, 4u32,
+        ui.NO_NODE, 6u32,
+        ui.NO_NODE, ui.NO_NODE, ui.NO_NODE,
+    ]
+    let lines: [f32; 11] = [0.0, AW_WIN_ADV, 0.0, 0.0, 0.0, 300.0, 0.0, 180.0, 0.0, std.f32.NAN, 400.0]
+    let targets: Vec<ui.Rect> = [
+        ui.Rect.new(0.0, 0.0, 100.0 + est_w, 192.0),
+        ui.Rect.new(100.0, 144.0, est_w, 48.0),
+        ui.Rect.new(0.0, 0.0, 898.0 + est_w + 4.0, 54.0),
+        ui.Rect.new(898.0, 0.0, est_w + 4.0, 54.0),
+        ui.Rect.new(0.0, 0.0, 900.0 + est_w, 48.0),
+        ui.Rect.new(900.0, 0.0, est_w, 48.0),
+        ui.Rect.new(0.0, 0.0, 50.0 + est_w, 48.0),
+        ui.Rect.new(50.0, 0.0, est_w, 48.0),
+        ui.Rect.new(10.0, 0.0, 80.0, 20.0),
+        ui.Rect.new(10.0, 0.0, 80.0, 20.0),
+        ui.Rect.new(10.0, 0.0, 200.0, 48.0),
+    ]
+    let fits: [AutoTextFit; 5] = [
+        AutoTextFit { node: 1u32, mask: ui.NO_NODE },
+        AutoTextFit { node: 5u32, mask: 3u32 },
+        AutoTextFit { node: 7u32, mask: ui.NO_NODE },
+        AutoTextFit { node: 8u32, mask: ui.NO_NODE },
+        AutoTextFit { node: 9u32, mask: ui.NO_NODE },
+    ]
+    fit_auto_text_targets(fits, kinds, parents, lines, mut targets)
+
+    let want_win = AW_WIN_ADV + 4.0
+    assert targets[1].w == want_win && targets[0].w == 100.0 + want_win
+    assert targets[5].w == 304.0 && targets[4].w == 1204.0
+    assert targets[3].w == 308.0 && targets[2].w == 1206.0
+    assert targets[7].w == 184.0 && targets[6].w == 234.0
+    assert targets[8].w == 80.0 && targets[9].w == 80.0
+    assert targets[10].w == 200.0
+}
+
+@derive(Copy)
+priv struct TallMetricText {
+    adv: f32
+    ascent_em: f32
+    descent_em: f32
+    leading_em: f32 = 0.0
+}
+
+impl ui.engine.TextSystem for TallMetricText {
+    fn line(t: TallMetricText, font: ui.Font, _bytes: Vec<u8>, _at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let w = if len == 0u32 { 0.0 } else { t.adv }
+        let h = (t.ascent_em + t.descent_em + t.leading_em) * pt
+        let base = (t.leading_em * 0.5 + t.ascent_em) * pt
+        ui.engine.GlyphMetrics { w, h, base }
+    }
+
+    fn wrap(t: TallMetricText, font: ui.Font, _bytes: Vec<u8>, _at: u32, len: u32, _width: f32) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let w = if len == 0u32 { 0.0 } else { t.adv }
+        let h = (t.ascent_em + t.descent_em + t.leading_em) * pt
+        let base = (t.leading_em * 0.5 + t.ascent_em) * pt
+        ui.engine.GlyphMetrics { w, h, base }
+    }
+
+    fn empty(t: TallMetricText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        let pt = font.effective_pt()
+        let h = (t.ascent_em + t.descent_em + t.leading_em) * pt
+        let base = (t.leading_em * 0.5 + t.ascent_em) * pt
+        ui.engine.GlyphMetrics { w: 0.0, h, base }
+    }
+}
+
+priv const DESC_WORDS: str = "Happy glyphs, every day"
+priv const DESC_PT: f32 = 64.0
+/// Windows 11 Segoe UI metrics: ascent 2210/2048, descent 514/2048 (sum 2724/2048 = 1.330078125 em).
+priv const SEGOE_ASC_EM: f32 = 2210.0 / 2048.0
+priv const SEGOE_DESC_EM: f32 = 514.0 / 2048.0
+
+priv struct DescenderRig {
+    table: FaceTable
+}
+
+impl Painter for DescenderRig {
+    fn draw(rig: DescenderRig, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let ink = ui.Color.srgb(240u8, 240u8, 244u8, 1.0)
+        let card = ui.Color.srgb(30u8, 32u8, 36u8, 1.0)
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        // 0..2: draw_text across Regular, Semibold, Bold.
+        draw_text(mut v, mut stage, "reg", DESC_WORDS, TextSpec {
+            x: 60.0, y: 60.0, size_pt: DESC_PT, face: ui.FACE_REGULAR, ink
+        })
+        draw_text(mut v, mut stage, "semi", DESC_WORDS, TextSpec {
+            x: 60.0, y: 160.0, size_pt: DESC_PT, face: ui.FACE_SEMIBOLD, ink
+        })
+        draw_text(mut v, mut stage, "bold", DESC_WORDS, TextSpec {
+            x: 60.0, y: 260.0, size_pt: DESC_PT, face: ui.FACE_BOLD, ink
+        })
+        // 3: caller-supplied mask stays untouched while the text box expands.
+        let cm = draw_panel(mut v, "card", ui.Rect.new(60.0, 360.0, 500.0, 90.0), PanelSpec { fill: card })
+        draw_text(mut v, mut stage, "masked", DESC_WORDS, TextSpec {
+            x: 60.0, y: 360.0, size_pt: DESC_PT, face: ui.FACE_SEMIBOLD, ink, mask_bits: cm
+        })
+        // 4: draw_masked_rise auto-mask expands symmetrically with the line.
+        draw_masked_rise(mut v, mut stage, "rise", DESC_WORDS, MaskedRiseSpec {
+            x: 60.0, y: 400.0, size_pt: 24.0, face: ui.FACE_SEMIBOLD, ink, progress: 1.0, lift_pt: 12.0
+        })
+        // 5 & 6: draw_slot_roll shared auto-mask expands only once.
+        draw_slot_roll(mut v, mut stage, "roll", SlotRollSpec {
+            old_text: "pyg", new_text: "gyp", x: 60.0, y: 440.0, size_pt: 24.0,
+            face: ui.FACE_SEMIBOLD, old_ink: ink, new_ink: ink, progress: 0.5, roll_pt: 16.0
+        })
+        // 7: FaceTable.draw_text keeps its exact measured width while expanding height.
+        rig.table.draw_text(mut v, mut stage, "ft", "pyg", TextSpec { x: 60.0, y: 480.0, size_pt: 24.0, ink })
+        // 8: explicit View.text_box stays untouched.
+        let fg = stage.place_at(mut v, "fixed", ui.Rect.new(60.0, 500.0, 200.0, line_height(24.0)))
+        let fst = v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(ink) })
+        v.text_box("t", "pyg", ui.Sizing.Fixed { pt: 200.0 }, ui.Sizing.Fixed { pt: line_height(24.0) }, fst)
+        v.end(move fg)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.stage_specs: draw_text grows line box symmetrically for tall faces without shifting baselines" {
+    let table = FaceTable {
+        face: 20u8
+        adv_em: [0.5; 99]
+        kern_key: []
+        kern_em: []
+        caret_em: []
+    }
+    let want_ft_w = table.advance("pyg", 24.0) + 4.0
+    let sc = Scene<DescenderRig> {
+        title: "DescenderFit"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(100)
+        rig: DescenderRig { table }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
+        audio: []
+    }
+    let h = EvalHarness.new(sc)
+    let lh64 = line_height(DESC_PT)
+    let lh24 = line_height(24.0)
+
+    // 1. Segoe UI metrics (1.3301 em > 16/13 em): descenders fit with 1 pt slack and exact baseline.
+    let segoe = TallMetricText { adv: 420.0, ascent_em: SEGOE_ASC_EM, descent_em: SEGOE_DESC_EM }
+    eval_scene_frame_into(sc, 0, 0, segoe, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    assert h.stage.dropped == 0 && h.fb.runs.len() == 9
+
+    let asc64 = SEGOE_ASC_EM * DESC_PT
+    let desc64 = SEGOE_DESC_EM * DESC_PT
+    let want_h64 = asc64 + desc64 + 2.0
+    let ys: [f32; 3] = [60.0, 160.0, 260.0]
+    for i in 0..3 {
+        let r = aw_rect(h.fb.runs[i].rect)
+        let y0 = ys[i]
+        assert r.h >= DESC_PT * 1.33 && r.h < DESC_PT * ui.engine.RUN_WRAP_HEIGHT_RATIO
+        assert (r.h - want_h64).abs() < 0.001
+        let old_base = y0 + (lh64 + asc64 - desc64) * 0.5
+        let new_base = r.y + (r.h + asc64 - desc64) * 0.5
+        assert (new_base - old_base).abs() < 0.001
+        assert r.bottom() >= new_base + desc64 + 0.99
+        assert r.y <= new_base - asc64 - 0.99
+    }
+
+    // Caller-supplied mask is untouched.
+    assert (aw_rect(h.fb.runs[3].rect).h - want_h64).abs() < 0.001
+    assert aw_rect(h.fb.runs[3].clip) == ui.Rect.new(60.0, 360.0, 500.0, 90.0)
+
+    // Auto-sized rise mask and shared slot-roll mask expand symmetrically once.
+    let want_h24 = (SEGOE_ASC_EM + SEGOE_DESC_EM) * 24.0 + 2.0
+    let dh24 = want_h24 - lh24
+    let pad24 = dh24 * 0.5
+    let edge24 = SLOT_EDGE_EM * 24.0
+    let rise_c = aw_rect(h.fb.runs[4].clip)
+    assert (rise_c.y - (396.0 - edge24 - pad24)).abs() < 0.001
+    assert (rise_c.h - (lh24 + 6.0 + 2.0 * edge24 + dh24)).abs() < 0.001
+    let roll_c0 = aw_rect(h.fb.runs[5].clip)
+    let roll_c1 = aw_rect(h.fb.runs[6].clip)
+    assert roll_c0 == roll_c1
+    assert (roll_c0.y - (438.0 - edge24 - pad24)).abs() < 0.001
+    assert (roll_c0.h - (lh24 + 4.0 + 2.0 * edge24 + dh24)).abs() < 0.001
+
+    // FaceTable.draw_text keeps its exact width (not overwritten by adv=420) and grows height.
+    let ft_r = aw_rect(h.fb.runs[7].rect)
+    assert (ft_r.w - want_ft_w).abs() < 0.001
+    assert (ft_r.h - want_h24).abs() < 0.001
+    assert (ft_r.y - (480.0 - pad24)).abs() < 0.001
+
+    // Explicit View.text_box stays untouched.
+    let fixed_r = aw_rect(h.fb.runs[8].rect)
+    assert fixed_r.y == 500.0 && fixed_r.h == lh24
+
+    // Repeated apply_auto_text is idempotent and allocates zero heap blocks.
+    let snap = h.slab.laid.target.clone()
+    let a0 = std.perf.heap_allocs()
+    stage_apply_auto_text(h.stage, h.slab.v.decl, mut h.slab.laid)
+    assert std.perf.heap_allocs() == a0
+    for i in 0..snap.len() { assert h.slab.laid.target[i] == snap[i] }
+
+    // 2. SfText (16/13 em) and macOS SF Pro-like metrics (1.193 em) stay bit-identical.
+    eval_scene_frame_into(sc, 0, 0, SfText {}, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    for i in 0..3 {
+        let r = aw_rect(h.fb.runs[i].rect)
+        assert r.y == ys[i] && r.h == lh64
+    }
+    let sf_pro = TallMetricText { adv: 400.0, ascent_em: 0.952, descent_em: 0.241 }
+    eval_scene_frame_into(sc, 0, 0, sf_pro, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    for i in 0..3 {
+        let r = aw_rect(h.fb.runs[i].rect)
+        assert r.y == ys[i] && r.h == lh64
+    }
+
+    // 3. Extreme 2.4 em face clamps to 2.0 em (strictly below 2.2 em wrap threshold) and stays idempotent.
+    let extreme = TallMetricText { adv: 400.0, ascent_em: 1.6, descent_em: 0.8 }
+    eval_scene_frame_into(sc, 0, 0, extreme, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    let ex_r = aw_rect(h.fb.runs[0].rect)
+    assert ex_r.h == DESC_PT * 2.0 && ex_r.h < DESC_PT * ui.engine.RUN_WRAP_HEIGHT_RATIO
+    let ex_snap = h.slab.laid.target.clone()
+    stage_apply_auto_text(h.stage, h.slab.v.decl, mut h.slab.laid)
+    for i in 0..ex_snap.len() { assert h.slab.laid.target[i] == ex_snap[i] }
+
+    // 4. Scalar guards and 6 pt 1/64 pt downward-rounding headroom (6.03124 covers up to 1/32 pt).
+    assert auto_text_want_h(lh64, std.f32.NAN, DESC_PT) == lh64
+    assert auto_text_want_h(lh64, 100.0, 0.0) == lh64
+    assert auto_text_want_h(line_height(6.03124), 20.0, 6.03124) < 6.0 * ui.engine.RUN_WRAP_HEIGHT_RATIO
+}

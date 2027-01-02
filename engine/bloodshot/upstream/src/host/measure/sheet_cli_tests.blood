@@ -1,0 +1,620 @@
+/// Hermetic unit and CLI tests for `src/host/measure/sheet_cli.blood`.
+namespace bloodshot
+
+test "sheet.cli: builds exact-dimension PNGs with --cols, --crop, --labels, --ref, and selection" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-cli")
+        let root = "target/sheet-cli-test-${pid}-${nonce}"
+        let frames_dir = std.path.join_in(std.path.host_flavor(), root, "frames")
+        std.sys.Fs.make_dir_all(frames_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 4 synthetic 40x30 PNGs in distinct solid colors + 1 reference PNG.
+        let colors: [[u8; 3]; 4] = [
+            [200u8, 40u8, 40u8],
+            [40u8, 200u8, 40u8],
+            [40u8, 40u8, 200u8],
+            [220u8, 200u8, 40u8],
+        ]
+        for i in 0..4u64 {
+            let p = std.path.join_in(std.path.host_flavor(), frames_dir, "f0${i}.png")
+            let c = colors[i]
+            save_rgb_png(p, bloodshot.measure.RgbImage.filled(40u32, 30u32, c[0], c[1], c[2]))?
+        }
+        let ref_p = std.path.join_in(std.path.host_flavor(), root, "ref.png")
+        save_rgb_png(ref_p, bloodshot.measure.RgbImage.filled(40u32, 30u32, 240u8, 240u8, 240u8))?
+
+        // 1. 4 frames, --cols 2, --crop 5,5,20,10, --gap 4, --labels (scale 1 -> label_h = 13).
+        //    out_w = 2*20 + 4 = 44, out_h = 2*(10 + 13) + 4 = 50.
+        let out1 = std.path.join_in(std.path.host_flavor(), root, "s1.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc1 = run_sheet_args([
+            "--in", frames_dir.clone(), "--cols", "2", "--crop", "5,5,20,10",
+            "--gap", "4", "--labels", "--out", out1.clone(), "--json",
+        ])
+        assert rc1 == 0u8
+        let j1 = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let p1 = std.json.decode<std.json.Value>(j1)?
+        assert p1 is std.json.Value.Object { .. }
+        let img1 = load_rgb_image(out1)?
+        assert img1.width == 44u32 && img1.height == 50u32
+        // Tile 0 (red) starts at (0, 13); tile 1 (green) starts at (24, 13).
+        let t0 = (13u64 * 44 + 2) * 3
+        let t1 = (13u64 * 44 + 26) * 3
+        assert img1.rgb[t0] == 200u8 && img1.rgb[t0 + 1] == 40u8
+        assert img1.rgb[t1] == 40u8 && img1.rgb[t1 + 1] == 200u8
+
+        // 2. With --ref prepended -> 5 tiles, --cols 2 -> 3 rows, --gap 2, no labels, --crop 0,0,20,10.
+        //    out_w = 2*20 + 2 = 42, out_h = 3*10 + 2*2 = 34.
+        let out2 = std.path.join_in(std.path.host_flavor(), root, "s2.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc2 = run_sheet_args([
+            "--in", frames_dir.clone(), "--ref", ref_p, "--cols", "2",
+            "--crop", "0,0,20,10", "--gap", "2", "--out", out2.clone(), "--json",
+        ])
+        assert rc2 == 0u8
+        let img2 = load_rgb_image(out2)?
+        assert img2.width == 42u32 && img2.height == 34u32
+        assert img2.rgb[0] == 240u8 && img2.rgb[22 * 3] == 200u8
+
+        // 3. --every 2 selects f00 and f02; --tile-w 20 scales 40x30 -> 20x15; --gap 0 -> 40x15.
+        let out3 = std.path.join_in(std.path.host_flavor(), root, "s3.png")
+        let rc3 = run_sheet_args([
+            "--in", frames_dir.clone(), "--every", "2", "--tile-w", "20", "--gap", "0", "--out", out3.clone(),
+        ])
+        assert rc3 == 0u8
+        let img3 = load_rgb_image(out3)?
+        assert img3.width == 40u32 && img3.height == 15u32
+        assert img3.rgb[0] == 200u8 && img3.rgb[20 * 3 + 2] == 200u8
+
+        // 4. --count and --frames and mutually exclusive error + image subcommand dispatch.
+        let picked = sheet_pick_indices(10, SheetSelect.Count { count: 3 })?
+        assert picked.len() == 3 && picked[0] == 0 && picked[1] == 5 && picked[2] == 9
+        let rc_bad = run_sheet_args(["--in", frames_dir.clone(), "--every", "2", "--count", "2", "--out", out3])
+        assert rc_bad == 2u8
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc_img = run_sheet_args(["image", "--help"])
+        assert rc_img == 0u8 && (std.sys.Stdio.Capture.stdout_text() ?? "").contains("exr2png")
+    }
+}
+
+test "sheet.cli: --in directory sorts frame filenames naturally without u64 overflow" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-nat")
+        let root = "target/sheet-nat-test-${pid}-${nonce}"
+        let dir = std.path.join_in(std.path.host_flavor(), root, "stills")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let names: [str; 4] = ["f0.png", "f10.png", "f29.png", "f3.png"]
+        let reds: [u8; 4] = [10u8, 30u8, 40u8, 20u8]
+        for i in 0..4u64 {
+            let p = std.path.join_in(std.path.host_flavor(), dir, names[i])
+            save_rgb_png(p, bloodshot.measure.RgbImage.filled(4u32, 4u32, reds[i], 0u8, 0u8))?
+        }
+        let out = std.path.join_in(std.path.host_flavor(), root, "strip.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        let rc = run_sheet_args(["--in", dir.clone(), "--cols", "4", "--gap", "0", "--out", out.clone(), "--json"])
+        assert rc == 0u8
+        let json = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert json.contains("\"labels\":[\"f0.png\",\"f3.png\",\"f10.png\",\"f29.png\"]")
+        let img = load_rgb_image(out)?
+        assert img.rgb[0] == 10u8 && img.rgb[4 * 3] == 20u8 && img.rgb[8 * 3] == 30u8 && img.rgb[12 * 3] == 40u8
+
+        // Zero-padded, multi-number, leading-zero tie-break, and >u64 digit runs.
+        let dir2 = std.path.join_in(std.path.host_flavor(), root, "mixed")
+        std.sys.Fs.make_dir_all(dir2)?
+        let mixed: [str; 10] = [
+            "shot10_f1.png", "shot2_f10.png", "shot2_f3.png",
+            "f0010.png", "f0002.png", "f0001.png", "f1.png",
+            "big99999999999999999999999999999.png",
+            "big100000000000000000000000000000.png",
+            "big000000000000000000000000000002.png",
+        ]
+        for i in 0..mixed.len() {
+            let p = std.path.join_in(std.path.host_flavor(), dir2, mixed[i])
+            save_rgb_png(p, bloodshot.measure.RgbImage.filled(2u32, 2u32, 0u8, 0u8, 0u8))?
+        }
+        let got = sheet_collect_dir(dir2)?
+        let want: [str; 10] = [
+            "big000000000000000000000000000002.png",
+            "big99999999999999999999999999999.png",
+            "big100000000000000000000000000000.png",
+            "f0001.png", "f1.png", "f0002.png", "f0010.png",
+            "shot2_f3.png", "shot2_f10.png", "shot10_f1.png",
+        ]
+        assert got.len() == want.len()
+        for i in 0..want.len() {
+            assert img_basename(got[i]) == want[i]
+        }
+    }
+}
+
+/// Computes `(ast_depth, max_paren_depth)` for a `select='...'` expression using
+/// FFmpeg `libavutil/eval.c`'s left-associative `+` rule (`MAX_DEPTH = 100`).
+priv fn sheet_test_parse_primary(body: str, mut pos: u64, paren: u64) -> (u64, u64) {
+    if body.byte(pos) == '(' {
+        pos += 1
+        let (d, mp) = sheet_test_parse_sum(body, mut pos, paren + 1)
+        assert pos < body.len() && body.byte(pos) == ')'
+        pos += 1
+        return (d, mp)
+    }
+    while pos < body.len() && body.byte(pos) != ')' { pos += 1 }
+    assert pos < body.len() && body.byte(pos) == ')'
+    pos += 1
+    (1u64, paren + 1)
+}
+
+priv fn sheet_test_parse_sum(body: str, mut pos: u64, paren: u64) -> (u64, u64) {
+    let (d, mp) = sheet_test_parse_primary(body, mut pos, paren)
+    while pos < body.len() && body.byte(pos) == '+' {
+        pos += 1
+        let (d2, mp2) = sheet_test_parse_primary(body, mut pos, paren)
+        d = (if d > d2 { d } else { d2 }) + 1
+        if mp2 > mp { mp = mp2 }
+    }
+    (d, mp)
+}
+
+priv fn sheet_test_expr_depth(expr: str) -> (u64, u64) {
+    assert expr.starts_with("select='") && expr.ends_with("'")
+    let body = expr[8..expr.len() - 1].clone()
+    let pos: u64 = 0
+    let res = sheet_test_parse_sum(body, mut pos, 0)
+    assert pos == body.len()
+    res
+}
+
+priv fn sheet_test_assert_tiles(png_path: str, cols: u64, tile_px: u64, want: [u64])
+    needs { Host } fails { Error } {
+    let img = load_rgb_image(png_path)?
+    let rows = (want.len + cols - 1) / cols
+    assert img.width.to_u64() == cols * tile_px
+    assert img.height.to_u64() == rows * tile_px
+    let stride = img.width.to_u64()
+    for i in 0..want.len {
+        let x = (i % cols) * tile_px
+        let y = (i / cols) * tile_px
+        let off = (y * stride + x) * 3
+        let idx = want[i]
+        let got_idx = img.rgb[off].to_u64() + img.rgb[off + 1].to_u64() * 256
+        assert got_idx == idx
+        assert img.rgb[off + 2] == 77u8
+    }
+}
+
+test "sheet.cli: select expression stays under FFmpeg MAX_DEPTH 100 and collapses runs" {
+    assert sheet_select_expr([0u64]) == "select='eq(n\\,0)'"
+    assert sheet_select_expr([0u64, 1u64, 2u64]) == "select='between(n\\,0\\,2)'"
+    assert sheet_select_expr([0u64, 2u64, 5u64, 6u64, 7u64, 10u64])
+        == "select='(eq(n\\,0)+eq(n\\,2))+(between(n\\,5\\,7)+eq(n\\,10))'"
+    // No overflow when checking adjacency at u64::MAX.
+    assert sheet_select_expr([std.u64.MAX - 1, std.u64.MAX])
+        == "select='between(n\\,${std.u64.MAX - 1}\\,${std.u64.MAX})'"
+
+    let counts: [u64; 5] = [100, 101, 200, 256, 500]
+    for c in 0..counts.len() {
+        let n = counts[c]
+        let sparse: Vec<u64> = []
+        for i in 0..n { sparse.push(i * 2) }
+        let expr = sheet_select_expr(sparse.view_of())
+        let (ast_d, paren_d) = sheet_test_expr_depth(expr)
+        assert ast_d <= 16
+        assert paren_d <= 16
+    }
+
+    // Worst-case batch of 20-digit `between` runs stays under 8 KB (well below Windows' 32 KB limit).
+    let huge: Vec<(u64, u64)> = []
+    let base = std.u64.MAX - 1000
+    for i in 0..128u64 {
+        let lo = base + i * 3
+        huge.push((lo, lo + 1))
+    }
+    let batch_expr = sheet_select_runs_expr(huge.view_of(), 0, huge.len())
+    assert batch_expr.len() < 8192
+    let (bd, bp) = sheet_test_expr_depth(batch_expr)
+    assert bd <= 8 && bp <= 8
+}
+
+test "sheet.cli: video --count and --frames extract >100 frames in exact order" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-vid-depth")
+        let root = "target/sheet-vid-depth-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 400-frame 4x4 lossless RGB24 MOV; frame k encodes k in (R, G) and 77 in B.
+        let total: u64 = 400
+        let px: u64 = 4
+        let raw: Vec<u8> = Vec.with_capacity(total * px * px * 3)
+        for k in 0..total {
+            let r = (k % 256).to_u8()
+            let g = (k / 256).to_u8()
+            for _p in 0..(px * px) {
+                raw.push(r)
+                raw.push(g)
+                raw.push(77u8)
+            }
+        }
+        let raw_path = std.path.join_in(flavor, root, "frames.rgb")
+        std.sys.Fs.write(raw_path, raw)?
+        let mov = std.path.join_in(flavor, root, "clip.mov")
+        let enc = std.sys.command("ffmpeg")
+        enc.args = [
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "4x4", "-r", "30",
+            "-i", raw_path, "-c:v", "png", mov.clone(),
+        ]
+        let enc_out = std.sys.Process.run_status(enc)?
+        assert enc_out.status is std.sys.Exit.Code { code: 0u8 }
+
+        // --count 0 is rejected; --count 1, 101, 200 (sparse selections),
+        // 400 (== total), and 500 (> total) all preserve exact frame count and order.
+        let out0 = std.path.join_in(flavor, root, "c0.png")
+        assert run_sheet_args(["--in", mov.clone(), "--count", "0", "--out", out0]) == 2u8
+
+        let cases: [u64; 5] = [1, 101, 200, 400, 500]
+        for ci in 0..cases.len() {
+            let cnt = cases[ci]
+            let out = std.path.join_in(flavor, root, "c${cnt}.png")
+            let cols: u64 = if cnt == 1 { 1 } else { 20 }
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = run_sheet_args([
+                "--in", mov.clone(), "--count", "$cnt",
+                "--cols", "$cols", "--gap", "0", "--out", out.clone(), "--json",
+            ])
+            assert rc == 0u8
+            let want = sheet_pick_indices(total, SheetSelect.Count { count: cnt })?
+            let json = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert json.contains("\"tiles\":${want.len()}")
+            sheet_test_assert_tiles(out, cols, px, want.view_of())?
+        }
+
+        // Unsorted, duplicate, and mixed contiguous/sparse --frames with >100 unique indices.
+        let want_f: Vec<u64> = [399, 10, 11, 12, 2]
+        for i in 0..105u64 { want_f.push(i * 3) }
+        want_f.push(10)
+        let spec: str = ""
+        for i in 0..want_f.len() {
+            if i > 0 { spec.push(",") }
+            spec.push("${want_f[i]}")
+        }
+        let out_f = std.path.join_in(flavor, root, "frames.png")
+        let rc_f = run_sheet_args([
+            "--in", mov.clone(), "--frames", spec,
+            "--cols", "20", "--gap", "0", "--out", out_f.clone(),
+        ])
+        assert rc_f == 0u8
+        sheet_test_assert_tiles(out_f, 20, px, want_f.view_of())?
+    }
+}
+
+test "sheet.cli: bounded select batch args and ffprobe count parsers" {
+    // Single frame and sparse frames stop decoding via trim=end_frame and -frames:v.
+    let r0 = sheet_select_runs([0u64])
+    assert sheet_select_batch_filter(r0.view_of(), 0, r0.len()) == "trim=end_frame=1,select='eq(n\\,0)'"
+    assert sheet_select_batch_count(r0.view_of(), 0, r0.len()) == .Some(1u64)
+
+    let r3 = sheet_select_runs([0u64, 15u64, 30u64])
+    assert sheet_select_batch_filter(r3.view_of(), 0, r3.len())
+        == "trim=end_frame=31,select='eq(n\\,0)+(eq(n\\,15)+eq(n\\,30))'"
+    let a3 = sheet_select_batch_args("in.mp4", "out_%06d.png", r3.view_of(), 0, r3.len(), "")
+    assert a3 == [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", "in.mp4",
+        "-vf", "trim=end_frame=31,select='eq(n\\,0)+(eq(n\\,15)+eq(n\\,30))'",
+        "-frames:v", "3",
+        "-map", "0:v:0", "-fps_mode", "passthrough", "out_%06d.png",
+    ]
+
+    // Contiguous run sums exact frame count.
+    let rm = sheet_select_runs([5u64, 6u64, 7u64, 10u64])
+    assert sheet_select_batch_count(rm.view_of(), 0, rm.len()) == .Some(4u64)
+    assert sheet_select_batch_filter(rm.view_of(), 0, rm.len())
+        == "trim=end_frame=11,select='between(n\\,5\\,7)+eq(n\\,10)'"
+
+    // INT64_MAX boundary: max representable index keeps trim; above it omits trim without overflow.
+    let r_ok: [(u64, u64); 1] = [(SHEET_TRIM_MAX_INDEX, SHEET_TRIM_MAX_INDEX)]
+    assert sheet_select_batch_filter(r_ok, 0, 1)
+        == "trim=end_frame=${SHEET_TRIM_MAX_INDEX + 1},select='eq(n\\,$SHEET_TRIM_MAX_INDEX)'"
+    let r_hi: [(u64, u64); 1] = [(SHEET_TRIM_MAX_INDEX + 1, SHEET_TRIM_MAX_INDEX + 1)]
+    assert sheet_select_batch_filter(r_hi, 0, 1) == "select='eq(n\\,${SHEET_TRIM_MAX_INDEX + 1})'"
+    let r_max: [(u64, u64); 1] = [(std.u64.MAX, std.u64.MAX)]
+    let a_max = sheet_select_batch_args("in.mp4", "o.png", r_max, 0, 1, "")
+    assert a_max[7] == "select='eq(n\\,${std.u64.MAX})'"
+    assert a_max[8] == "-frames:v" && a_max[9] == "1"
+
+    // Overflowing synthetic run omits -frames:v; empty slice omits both trim and -frames:v.
+    let r_full: [(u64, u64); 1] = [(0u64, std.u64.MAX)]
+    assert sheet_select_batch_count(r_full, 0, 1) == .None
+    let a_full = sheet_select_batch_args("in.mp4", "o.png", r_full, 0, 1, "")
+    assert a_full[8] == "-map" && a_full[9] == "0:v:0"
+    assert sheet_select_batch_count(r0.view_of(), 0, 0) == .Some(0u64)
+    let a_empty = sheet_select_batch_args("in.mp4", "o.png", r0.view_of(), 0, 0, "")
+    assert a_empty[7] == "select=''" && a_empty[8] == "-map"
+
+    // Packet-flag counter accepts only clean K/_ packets and rejects D, C, unknown, or empty.
+    assert sheet_parse_packet_flags_count("K__\n___\n___\n") == .Some(3u64)
+    assert sheet_parse_packet_flags_count("K_\r\n\r\n__\r\n") == .Some(2u64)
+    assert sheet_parse_packet_flags_count("") == .None
+    assert sheet_parse_packet_flags_count("  \n\t\n") == .None
+    assert sheet_parse_packet_flags_count("KD_\n___\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n_D_\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n__C\n") == .None
+    assert sheet_parse_packet_flags_count("K__\n_X_\n") == .None
+
+    // nb_read_frames parser handles valid counts, N/A, 0, and missing keys.
+    assert sheet_parse_read_frames("nb_read_frames=105\n") == .Some(105u64)
+    assert sheet_parse_read_frames("nb_read_frames=N/A\n") == .None
+    assert sheet_parse_read_frames("nb_read_frames=0\n") == .None
+    assert sheet_parse_read_frames("") == .None
+}
+
+test "sheet.cli: --count on containers without nb_frames extracts only picked PNGs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-fmp4")
+        let root = "target/sheet-fmp4-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 12-frame 4x4 lossless RGB24 clip; frame k encodes k in R and 77 in B.
+        let total: u64 = 12
+        let px: u64 = 4
+        let raw: Vec<u8> = Vec.with_capacity(total * px * px * 3)
+        for k in 0..total {
+            for _p in 0..(px * px) {
+                raw.push(k.to_u8())
+                raw.push(0u8)
+                raw.push(77u8)
+            }
+        }
+        let raw_path = std.path.join_in(flavor, root, "frames.rgb")
+        std.sys.Fs.write(raw_path, raw)?
+
+        let mov = std.path.join_in(flavor, root, "clip.mov")
+        let frag = std.path.join_in(flavor, root, "frag.mov")
+        let mkv = std.path.join_in(flavor, root, "clip.mkv")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "4x4", "-r", "30",
+            "-i", raw_path, "-c:v", "png", mov.clone(),
+        ], mov)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i", mov.clone(), "-c", "copy",
+            "-movflags", "frag_keyframe+empty_moov+default_base_moof", frag.clone(),
+        ], frag)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i", mov.clone(), "-c", "copy", mkv.clone(),
+        ], mkv)?
+
+        // Both fragmented MOV and MKV omit stream.nb_frames yet count to 12 and write only 3 PNGs.
+        let (frag_nb, _) = sheet_probe_video(frag)
+        let (mkv_nb, _) = sheet_probe_video(mkv)
+        assert frag_nb == 0 && mkv_nb == 0
+        assert sheet_count_video_frames(frag) == total
+        assert sheet_count_video_frames(mkv) == total
+
+        let tmp_frag = std.path.join_in(flavor, root, "tmp_frag")
+        std.sys.Fs.make_dir_all(tmp_frag)?
+        let items = sheet_extract_video(frag, tmp_frag, SheetSelect.Count { count: 3 })?
+        assert items.len() == 3
+        assert sheet_collect_dir(tmp_frag)?.len() == 3
+
+        // Final contact sheets are byte-identical across regular MOV, fragmented MOV, and MKV.
+        let out_mov = std.path.join_in(flavor, root, "mov.png")
+        let out_frag = std.path.join_in(flavor, root, "frag.png")
+        let out_mkv = std.path.join_in(flavor, root, "mkv.png")
+        assert run_sheet_args(["--in", mov.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_mov.clone()]) == 0u8
+        assert run_sheet_args(["--in", frag.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_frag.clone()]) == 0u8
+        assert run_sheet_args(["--in", mkv.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out_mkv.clone()]) == 0u8
+        let b_mov = std.sys.Fs.read(out_mov)?
+        assert std.sys.Fs.read(out_frag)? == b_mov
+        assert std.sys.Fs.read(out_mkv)? == b_mov
+
+        // Out-of-range explicit index still reports the exact CLI error and exit code 2.
+        let out_oor = std.path.join_in(flavor, root, "oor.png")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_sheet_args(["--in", mov.clone(), "--frames", "0,2,999", "--out", out_oor]) == 2u8
+        let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err_txt.contains("yielded 2 of 3 requested frames (index out of range)")
+
+        // Edit-list preroll (discard-flagged packets) falls back to exact -count_frames.
+        let gop = std.path.join_in(flavor, root, "gop.mp4")
+        let elst = std.path.join_in(flavor, root, "elst.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=32x32:rate=30:duration=1",
+            "-c:v", "mpeg4", "-g", "30", "-bf", "0", "-pix_fmt", "yuv420p", gop.clone(),
+        ], gop)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-ss", "0.2", "-i", gop.clone(), "-c", "copy",
+            "-avoid_negative_ts", "disabled", elst.clone(),
+        ], elst)?
+        assert sheet_count_video_frames(elst) == 24
+    }
+}
+
+priv fn sheet_test_assert_rgb_exact(label: str, got: [u8], want: [u8]) fails { Error } {
+    if got.len != want.len {
+        fail err(ErrorKind.Io, "$label: byte length ${got.len} != ${want.len}")
+    }
+    let sum_sq: u64 = 0
+    let max_diff: u64 = 0
+    for i in 0..got.len {
+        let a = got[i].to_u64()
+        let b = want[i].to_u64()
+        let d = if a >= b { a - b } else { b - a }
+        sum_sq += d * d
+        if d > max_diff { max_diff = d }
+    }
+    if sum_sq > 0 {
+        let mse = sum_sq.to_f64() / got.len.to_f64()
+        fail err(ErrorKind.Io, "$label: mismatch mse=${ff(mse, 4u32)} sum_sq=$sum_sq n=${got.len} max_diff=$max_diff")
+    }
+}
+
+priv fn sheet_test_decode_raw_frame0(video: str, raw_out: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    sheet_run_ffmpeg([
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", video.clone(), "-frames:v", "1",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", raw_out.clone(),
+    ], video)?
+    try { std.sys.Fs.read(raw_out)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read '$raw_out'")
+    }
+}
+
+test "sheet.cli: BT.709-tagged SDR video tiles match raw decoded RGB across paths" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sheet-bt709")
+        let root = "target/sheet-bt709-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 2-frame 64x32 dark-tone RGB24 gradient (0..95) where BT.709->sRGB shifts shadows most.
+        let w: u64 = 64
+        let h: u64 = 32
+        let frame_bytes = w * h * 3
+        let src: Vec<u8> = Vec.with_capacity(frame_bytes * 2)
+        for f in 0..2u64 {
+            for y in 0..h {
+                for x in 0..w {
+                    let r = ((x * 3) / 2 + f * 4).to_u8()
+                    let g = (y * 2 + x / 4 + f * 2).to_u8()
+                    let b = ((63 - x) + y / 2).to_u8()
+                    src.push(r)
+                    src.push(g)
+                    src.push(b)
+                }
+            }
+        }
+        let src_path = std.path.join_in(flavor, root, "src.rgb")
+        std.sys.Fs.write(src_path, src)?
+
+        // 1. Limited-range BT.709 H.264 MP4 (matches standard SDR delivery tagging).
+        let tv_mp4 = std.path.join_in(flavor, root, "bt709_tv.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x32", "-r", "30", "-i", src_path.clone(),
+            "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p",
+            "-color_range", "tv", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            tv_mp4.clone(),
+        ], tv_mp4)?
+        let tv_raw = sheet_test_decode_raw_frame0(tv_mp4, std.path.join_in(flavor, root, "tv0.rgb"))?
+
+        // Batched select (--frames 0), stride (--every 2), and extract-all fallback (no selector).
+        let out_sel = std.path.join_in(flavor, root, "tv_sel.png")
+        let out_ev = std.path.join_in(flavor, root, "tv_ev.png")
+        let out_all = std.path.join_in(flavor, root, "tv_all.png")
+        assert run_sheet_args(["--in", tv_mp4.clone(), "--frames", "0", "--gap", "0", "--out", out_sel.clone()]) == 0u8
+        assert run_sheet_args(["--in", tv_mp4.clone(), "--every", "2", "--gap", "0", "--out", out_ev.clone()]) == 0u8
+        assert run_sheet_args(["--in", tv_mp4.clone(), "--cols", "1", "--gap", "0", "--out", out_all.clone()]) == 0u8
+        let img_sel = load_rgb_image(out_sel)?
+        let img_ev = load_rgb_image(out_ev)?
+        let img_all = load_rgb_image(out_all)?
+        assert img_all.width == 64u32 && img_all.height == 64u32
+        sheet_test_assert_rgb_exact("bt709_tv --frames 0", img_sel.rgb.view_of(), tv_raw.view_of())?
+        sheet_test_assert_rgb_exact("bt709_tv --every 2", img_ev.rgb.view_of(), tv_raw.view_of())?
+        sheet_test_assert_rgb_exact("bt709_tv all tile 0", img_all.rgb.view_of()[0..frame_bytes], tv_raw.view_of())?
+
+        // 2. Full-range non-yuvj yuv420p BT.709 MKV: must not apply in_range=tv.
+        let pc_mkv = std.path.join_in(flavor, root, "bt709_pc.mkv")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x32", "-r", "30", "-i", src_path.clone(),
+            "-vf", "scale=out_color_matrix=bt709:out_range=pc,format=yuv420p,setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-c:v", "ffv1",
+            "-color_range", "pc", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            pc_mkv.clone(),
+        ], pc_mkv)?
+        let pc_raw = sheet_test_decode_raw_frame0(pc_mkv, std.path.join_in(flavor, root, "pc0.rgb"))?
+        let out_pc = std.path.join_in(flavor, root, "pc.png")
+        assert run_sheet_args(["--in", pc_mkv.clone(), "--frames", "0", "--gap", "0", "--out", out_pc.clone()]) == 0u8
+        let img_pc = load_rgb_image(out_pc)?
+        sheet_test_assert_rgb_exact("bt709_pc --frames 0", img_pc.rgb.view_of(), pc_raw.view_of())?
+
+        // 3. Full-range sRGB and BT.709-tagged lossless RGB24 MOV controls.
+        let srgb_mov = std.path.join_in(flavor, root, "srgb_pc.mov")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x32", "-r", "30", "-i", src_path.clone(),
+            "-vf", "setparams=range=pc:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=gbr",
+            "-c:v", "png", srgb_mov.clone(),
+        ], srgb_mov)?
+        let srgb_raw = sheet_test_decode_raw_frame0(srgb_mov, std.path.join_in(flavor, root, "srgb0.rgb"))?
+        let out_srgb = std.path.join_in(flavor, root, "srgb.png")
+        assert run_sheet_args(["--in", srgb_mov.clone(), "--frames", "0", "--gap", "0", "--out", out_srgb.clone()]) == 0u8
+        let img_srgb = load_rgb_image(out_srgb)?
+        sheet_test_assert_rgb_exact("srgb_pc --frames 0", img_srgb.rgb.view_of(), srgb_raw.view_of())?
+
+        let rgb709_mov = std.path.join_in(flavor, root, "rgb_709.mov")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "64x32", "-r", "30", "-i", src_path,
+            "-vf", "setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=gbr",
+            "-c:v", "png", rgb709_mov.clone(),
+        ], rgb709_mov)?
+        let rgb709_raw = sheet_test_decode_raw_frame0(rgb709_mov, std.path.join_in(flavor, root, "rgb709.rgb"))?
+        let out_rgb709 = std.path.join_in(flavor, root, "rgb709.png")
+        assert run_sheet_args(["--in", rgb709_mov.clone(), "--frames", "0", "--gap", "0", "--out", out_rgb709.clone()]) == 0u8
+        let img_rgb709 = load_rgb_image(out_rgb709)?
+        sheet_test_assert_rgb_exact("rgb_709 --frames 0", img_rgb709.rgb.view_of(), rgb709_raw.view_of())?
+    }
+}
+
+test "sheet.cli: SDR video color filter tags SDR and leaves HDR untouched" {
+    let tv_vf = "scale=in_range=tv:out_range=pc,$SHEET_SRGB_PNG_TAG"
+    let pc_vf = "scale=in_range=pc:out_range=pc,$SHEET_SRGB_PNG_TAG"
+    let rgb_vf = SHEET_SRGB_PNG_TAG
+
+    // Limited-range and unspecified-range SDR YUV streams.
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_range=tv\ncolor_space=bt709\ncolor_transfer=bt709\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_range=unknown\ncolor_space=smpte170m\ncolor_transfer=smpte170m\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_transfer=bt470m\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_transfer=bt470bg\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_transfer=smpte240m\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_range=tv\ncolor_transfer=iec61966-2-1\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_range=N/A\ncolor_transfer=unknown\n") == tv_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\n") == tv_vf
+
+    // Full-range YUV (both explicit pc and legacy yuvj*) must not apply in_range=tv.
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p\ncolor_range=pc\ncolor_space=bt709\ncolor_transfer=bt709\n") == pc_vf
+    assert sheet_parse_video_color_filter("pix_fmt=yuvj420p\ncolor_range=unknown\ncolor_transfer=bt709\n") == pc_vf
+
+    // RGB streams stay full-range without a YUV scale range conversion.
+    assert sheet_parse_video_color_filter("pix_fmt=rgb24\ncolor_range=unknown\ncolor_space=gbr\ncolor_transfer=unknown\n") == rgb_vf
+    assert sheet_parse_video_color_filter("pix_fmt=gbrp\ncolor_range=pc\ncolor_space=gbr\ncolor_transfer=bt709\n") == rgb_vf
+    assert sheet_parse_video_color_filter("pix_fmt=bgra\ncolor_transfer=iec61966-2-1\n") == rgb_vf
+
+    // HDR (PQ, HLG) and other non-SDR transfers stay untouched.
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p10le\ncolor_range=tv\ncolor_transfer=smpte2084\n") == ""
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p10le\ncolor_range=tv\ncolor_transfer=arib-std-b67\n") == ""
+    assert sheet_parse_video_color_filter("pix_fmt=rgb48be\ncolor_space=gbr\ncolor_transfer=linear\n") == ""
+    assert sheet_parse_video_color_filter("pix_fmt=yuv420p10le\ncolor_range=tv\ncolor_transfer=bt2020-10\n") == ""
+
+    // Filter chaining and extract-all / batch argv construction.
+    assert sheet_append_filter("", "") == ""
+    assert sheet_append_filter("select='eq(n\\,0)'", "") == "select='eq(n\\,0)'"
+    assert sheet_append_filter("", tv_vf) == tv_vf
+    assert sheet_extract_video_args("in.mp4", "f_%06d.png", "") == [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", "in.mp4", "-map", "0:v:0", "-fps_mode", "passthrough", "f_%06d.png",
+    ]
+    assert sheet_extract_video_args("in.mp4", "f_%06d.png", tv_vf) == [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-i", "in.mp4", "-vf", tv_vf.clone(), "-map", "0:v:0", "-fps_mode", "passthrough", "f_%06d.png",
+    ]
+    let r0 = sheet_select_runs([0u64])
+    let a0 = sheet_select_batch_args("in.mp4", "b_%06d.png", r0.view_of(), 0, r0.len(), tv_vf)
+    assert a0[7] == "trim=end_frame=1,select='eq(n\\,0)',$tv_vf"
+}

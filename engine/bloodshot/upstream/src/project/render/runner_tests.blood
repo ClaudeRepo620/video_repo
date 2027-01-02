@@ -1,0 +1,525 @@
+/// Hermetic regression tests for `proj_runner_wrapper` and `proj_lt_root` resolution.
+namespace bloodshot
+
+test "project.runner: resolves only BLOODSHOT_WRAPPER or standalone self_exe" {
+    assert is_standalone_cli_exe(.Posix, "/usr/local/bin/bloodshot")
+    assert !is_standalone_cli_exe(.Posix, "/usr/local/bin/project")
+    assert !is_standalone_cli_exe(.Posix, "/usr/local/bin/bloodshot-test")
+    assert !is_standalone_cli_exe(.Posix, "/usr/local/bin/bloodshot.exe")
+    assert is_standalone_cli_exe(.Windows, "C:\\tools\\bloodshot.exe")
+    assert is_standalone_cli_exe(.Windows, "C:\\tools\\BLOODSHOT.EXE")
+    assert is_standalone_cli_exe(.Windows, "C:\\tools\\bloodshot.com")
+    assert !is_standalone_cli_exe(.Windows, "C:\\tools\\bloodshot.cmd")
+    assert !is_standalone_cli_exe(.Windows, "C:\\tools\\project.exe")
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let flavor = std.path.host_flavor()
+        let tmp = proj_runner_temp_dir("bs-runner-test")?
+        defer { std.sys.Fs.remove_tree(tmp) ?? () }
+
+        let outside = std.path.join_in(flavor, tmp, "outside")
+        let bin_dir = std.path.join_in(flavor, outside, "bin")
+        let exe_name = if std.os.windows() { "bloodshot.exe" } else { "bloodshot" }
+        let proj_name = if std.os.windows() { "project.exe" } else { "project" }
+        let standalone_exe = std.path.join_in(flavor, bin_dir, exe_name)
+        let project_exe = std.path.join_in(flavor, bin_dir, proj_name)
+        std.sys.Fs.make_dir_all(bin_dir)?
+        proj_runner_write_text(standalone_exe, "#!/bin/sh\n")?
+        proj_runner_write_text(project_exe, "#!/bin/sh\n")?
+
+        // Plant sibling and ancestor scripts/bloodshot wrappers that must all be ignored.
+        let sibling_scripts = std.path.join_in(flavor, bin_dir, "scripts")
+        let ancestor_scripts = std.path.join_in(flavor, outside, "scripts")
+        let root_scripts = std.path.join_in(flavor, tmp, "scripts")
+        for dir in [sibling_scripts, ancestor_scripts, root_scripts] {
+            std.sys.Fs.make_dir_all(dir)?
+            proj_runner_write_text(std.path.join_in(flavor, dir, "bloodshot"), "#!/bin/sh\nexit 99\n")?
+        }
+
+        let dir_exe = std.path.join_in(flavor, outside, exe_name)
+        std.sys.Fs.make_dir_all(dir_exe)?
+
+        let want_self = std.sys.Fs.resolve(standalone_exe) ?? standalone_exe.clone()
+        let missing_exe = std.path.join_in(flavor, std.path.join_in(flavor, outside, "missing"), exe_name)
+
+        let unset_patch = std.sys.EnvPatch.new()
+            .unset("BLOODSHOT_WRAPPER")
+            .unset("BLOODSHOT_PROJECT_RENDER")
+            .unset("BLOODSHOT_ROOT")
+        provide { std.sys.Env.Overlay(move unset_patch) } {
+            // Standalone binary resolves to itself, ignoring cwd, sibling, and ancestor scripts.
+            assert resolve_runner_wrapper(standalone_exe) == .Some(want_self.clone())
+
+            // Non-standalone executable does not walk ancestors or fall back to cwd.
+            assert resolve_runner_wrapper(project_exe).is_none()
+
+            // Test runner binary ignores ./scripts/bloodshot in cwd and fails closed.
+            assert proj_runner_wrapper().is_none()
+            assert (try proj_os_runner_argv(["_project-render", "--build-only"])).is_err()
+
+            // Missing, empty, relative, or directory self_exe never returns "scripts/bloodshot".
+            assert resolve_runner_wrapper(missing_exe).is_none()
+            assert resolve_runner_wrapper("").is_none()
+            assert resolve_runner_wrapper(exe_name).is_none()
+            assert resolve_runner_wrapper(dir_exe).is_none()
+
+            // Live-take root never falls back to cwd.
+            assert proj_lt_root().is_none()
+        }
+
+        // Empty BLOODSHOT_WRAPPER behaves as unset.
+        let empty_patch = std.sys.EnvPatch.new()
+            .set("BLOODSHOT_WRAPPER", "")?
+            .set("BLOODSHOT_ROOT", "")?
+        provide { std.sys.Env.Overlay(move empty_patch) } {
+            assert resolve_runner_wrapper(standalone_exe) == .Some(want_self.clone())
+            assert resolve_runner_wrapper(project_exe).is_none()
+            assert resolve_runner_wrapper("").is_none()
+            assert proj_lt_root().is_none()
+        }
+
+        // Direct helper override still works when BLOODSHOT_WRAPPER is unset.
+        let helper_path = std.path.join_in(flavor, outside, "custom-render")
+        let helper_patch = std.sys.EnvPatch.new()
+            .unset("BLOODSHOT_WRAPPER")
+            .set("BLOODSHOT_PROJECT_RENDER", helper_path)?
+        provide { std.sys.Env.Overlay(move helper_patch) } {
+            let argv = proj_os_runner_argv(["_project-render", "scene.json", "--preflight"])?
+            assert argv == [helper_path.clone(), "scene.json", "--preflight"]
+        }
+
+        // Explicit BLOODSHOT_WRAPPER override always wins, even when the target does not exist.
+        let override_path = std.path.join_in(flavor, outside, "custom-wrapper")
+        let set_patch = std.sys.EnvPatch.new().set("BLOODSHOT_WRAPPER", override_path)?
+        provide { std.sys.Env.Overlay(move set_patch) } {
+            assert resolve_runner_wrapper(standalone_exe) == .Some(override_path.clone())
+            assert resolve_runner_wrapper("") == .Some(override_path.clone())
+        }
+
+        // Live-take root rejects relative paths and accepts explicit absolute BLOODSHOT_ROOT.
+        let rel_root_patch = std.sys.EnvPatch.new().set("BLOODSHOT_ROOT", ".")?
+        provide { std.sys.Env.Overlay(move rel_root_patch) } {
+            assert proj_lt_root().is_none()
+        }
+        let abs_root_patch = std.sys.EnvPatch.new().set("BLOODSHOT_ROOT", outside)?
+        provide { std.sys.Env.Overlay(move abs_root_patch) } {
+            let want_root = std.sys.Fs.resolve(outside) ?? outside.clone()
+            assert proj_lt_root() == .Some(want_root)
+        }
+    }
+}
+
+test "project.render: selects filter_complex file flag from FFmpeg help output" {
+    let ff6 = "-filter_complex graph_description  create a complex filtergraph\n-filter_complex_script filename  read complex filtergraph description from a file\n"
+    let ff8 = "-filter_complex <graph_description>  create a complex filtergraph\n-filter_complex_script <filename>  deprecated, use -/filter_complex instead\n"
+    let ff9 = "-filter_complex <graph_description>  create a complex filtergraph\n-filter_complex_threads  number of threads for -filter_complex\n"
+    assert select_filter_complex_file_flag(ff6) == "-filter_complex_script"
+    assert select_filter_complex_file_flag(ff8) == "-/filter_complex"
+    assert select_filter_complex_file_flag(ff9) == "-/filter_complex"
+}
+
+test "project.render: spills oversized filter_complex graphs and cleans up temp dirs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let root = "target/bloodshot_filter_complex_spill"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Small graphs stay inline without creating a staging directory.
+        let small: Vec<str> = ["ffmpeg", "-i", "in.mp4", "-filter_complex", "[0:v]null[v]", "-map", "[v]"]
+        let (small_out, small_dir) = spill_filter_complex_args(small.view_of(), root)?
+        assert small_dir.is_none()
+        assert small_out.len() == small.len()
+        assert small_out[3] == "-filter_complex"
+        assert small_out[4] == "[0:v]null[v]"
+        assert std.sys.Fs.list(root)?.len() == 0u64
+
+        // Build a valid graph exceeding Linux MAX_ARG_STRLEN (128 KiB) using whitespace padding.
+        let buf = std.bytes.Bytes.with_capacity(140_000u64)
+        buf.push_str("[0:v]null")
+        for _ in 0..140_000u64 { buf.push_byte(' ') }
+        buf.push_str("[v]")
+        let huge = buf.to_str() ?? ""
+        assert huge.len() > 131_072u64
+
+        // A filename literally named "-filter_complex" after "-i" is never treated as the flag.
+        let tricky: Vec<str> = ["ffmpeg", "-i", "-filter_complex", "-filter_complex", huge.clone()]
+        let (spilled, spilled_dir) = spill_filter_complex_args(tricky.view_of(), root)?
+        let .Some(dir) = spilled_dir else { assert false; return }
+        assert spilled[1] == "-i" && spilled[2] == "-filter_complex"
+        assert spilled[3] == "-/filter_complex" || spilled[3] == "-filter_complex_script"
+        assert std.sys.Fs.read_text(spilled[4])? == huge
+        if !std.os.windows() {
+            assert (std.sys.Fs.lstat(dir)?.mode & 0o777u16) == 0o700u16
+        }
+        std.sys.Fs.remove_tree(dir)?
+        assert std.sys.Fs.list(root)?.len() == 0u64
+
+        // Real FFmpeg execution succeeds past 128 KiB and removes its temp dir.
+        let ok_args: Vec<str> = [
+            "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error", "-nostats",
+            "-progress", "pipe:1", "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=0.1",
+            "-filter_complex", huge, "-map", "[v]", "-frames:v", "1", "-f", "null", "-",
+        ]
+        let ok = run_ffmpeg_with_spilled_graph(ok_args.view_of(), 1, root, false)?
+        assert !ok.spawn_failed && ok.status == 0 && ok.frames == 1
+        assert std.sys.Fs.list(root)?.len() == 0u64
+
+        // Failed FFmpeg execution also cleans up its temp dir.
+        let bad_buf = std.bytes.Bytes.with_capacity(20_000u64)
+        bad_buf.push_str("[0:v]no_such_bloodshot_filter")
+        for _ in 0..20_000u64 { bad_buf.push_byte(' ') }
+        bad_buf.push_str("[v]")
+        let bad_graph = bad_buf.to_str() ?? ""
+        let bad_args: Vec<str> = [
+            "ffmpeg", "-hide_banner", "-nostdin", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=black:s=16x16:r=10:d=0.1",
+            "-filter_complex", bad_graph, "-map", "[v]", "-f", "null", "-",
+        ]
+        let bad = run_ffmpeg_with_spilled_graph(bad_args.view_of(), 1, root, false)?
+        assert !bad.spawn_failed && bad.status != 0
+        assert std.sys.Fs.list(root)?.len() == 0u64
+    }
+}
+
+/// Records every `eprintln` line to `log_path` and creates `ack_path` as soon as `trigger` arrives,
+/// allowing a child process to block until the parent has actually emitted its progress line.
+priv layer ProgressAckStdio(ack_path: str, log_path: str, trigger: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(s: str) {
+        let prev = std.sys.Fs.read_text(log_path) ?? ""
+        std.sys.Fs.write_atomic(log_path, "${prev}${s}\n") ?? ()
+        if s == trigger {
+            std.sys.Fs.write_atomic(ack_path, "ok\n") ?? ()
+        }
+    }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+test "project.render: ffmpeg progress lines stream before child exit" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "target/bloodshot_live_progress_ffmpeg"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let ack = "${root}/ack"
+        let log = "${root}/stderr.log"
+        let trigger = "{\"event\":\"progress\",\"done\":2,\"total\":10}"
+        let script = r#"printf 'frame=2\nprogress=continue\n'; i=0; while [ ! -f "$1" ]; do i=$((i + 1)); [ "$i" -ge 500 ] && exit 42; sleep 0.01; done; printf 'frame=2\nframe=5\nframe=10\nprogress=end\n'"#
+        let args: Vec<str> = ["/bin/sh", "-c", script, "sh", ack.clone()]
+        provide { ProgressAckStdio(ack.clone(), log.clone(), trigger) } {
+            let outcome = proj_rf_run_outcome(args.view_of(), 10, true)
+            assert !outcome.spawn_failed
+            assert outcome.status == 0
+            assert outcome.frames == 10
+            assert outcome.progress_done.len() == 2u64
+            proj_rf_finish_run(outcome, 10, true)?
+        }
+        let emitted = std.sys.Fs.read_text(log)?
+        let expected = "{\"event\":\"progress\",\"done\":2,\"total\":10}\n{\"event\":\"progress\",\"done\":5,\"total\":10}\n{\"event\":\"progress\",\"done\":10,\"total\":10}\n"
+        assert emitted == expected
+    }
+}
+
+test "project.render: native render progress lines stream from stderr before child exit" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "target/bloodshot_live_progress_native"
+        std.sys.Fs.remove_tree(root) ?? ()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let ack = "${root}/ack"
+        let log = "${root}/stderr.log"
+        let trigger = "{\"event\":\"progress\",\"done\":2,\"total\":10}"
+        let script = r#"printf 'render: frame 2/10 (20%%)\n' >&2; i=0; while [ ! -f "$1" ]; do i=$((i + 1)); [ "$i" -ge 500 ] && exit 42; sleep 0.01; done; printf 'render: frame 6/10 (60%%)\r\nrender: frame 10/10 (100%%)\ntrailing-note' >&2"#
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", script, "sh", ack.clone()]
+        provide { ProgressAckStdio(ack.clone(), log.clone(), trigger) } {
+            let ran = stream_native_render(cmd, 0, 10, false, true)?
+            assert proj_runner_exit_code(ran.status) == 0
+            assert ran.lines.len() == 4u64
+            assert ran.lines[3] == "trailing-note"
+        }
+        let emitted = std.sys.Fs.read_text(log)?
+        let expected = "{\"event\":\"progress\",\"done\":2,\"total\":10}\n{\"event\":\"progress\",\"done\":6,\"total\":10}\n"
+        assert emitted == expected
+    }
+}
+
+test "project.render: native render aborts on invalid frame-hash receipt" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "printf 'frame-format bogus\\n' >&2; exec sleep 5"]
+        let got_invalid = try {
+            let _ = stream_native_render(cmd, 0, 2, true, false)?
+            false
+        } catch {
+            ProjError { code, field, .. } => code == "invalid" && field == "frame-hashes",
+        }
+        assert got_invalid
+    }
+}
+
+test "project.render: merged line streaming enforces timeouts and output bounds" {
+    if std.os.windows() { return }
+    provide { std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        // Timeout budget expires while waiting for child output, and abort reaps the group.
+        let slow = std.sys.command("/bin/sh")
+        slow.args = ["-c", "sleep 10"]
+        slow.timeout_ns = 100_000_000u64
+        let slow_child = spawn_merged_child(slow)?
+        let slow_reader = new_child_line_buffer("/bin/sh")
+        let timed_out = try {
+            let _ = read_merged_child_line(mut slow_child, mut slow_reader)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+        }
+        slow_child.abort()
+        assert timed_out
+
+        // Timeout budget also applies when stdout/stderr close early and the child lingers.
+        let linger = std.sys.command("/bin/sh")
+        linger.args = ["-c", "exec >/dev/null 2>&1; sleep 10"]
+        linger.timeout_ns = 100_000_000u64
+        let linger_failed = try {
+            let _ = stream_native_render(linger, 0, 1, false, false)?
+            false
+        } catch {
+            ProjError { .. } => true,
+        }
+        assert linger_failed
+
+        // Per-line cap rejects an oversized line without a newline with EFBIG.
+        let long_cmd = std.sys.command("/bin/sh")
+        long_cmd.args = ["-c", "printf '0123456789abcdef\\n'"]
+        let long_child = spawn_merged_child(long_cmd)?
+        let long_reader = new_child_line_buffer_limited("/bin/sh", 1024u64, 8u64)
+        let line_too_big = try {
+            let _ = read_merged_child_line(mut long_child, mut long_reader)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG,
+        }
+        long_child.abort()
+        assert line_too_big
+
+        // Total-bytes cap rejects streams past max_bytes with EFBIG.
+        let burst_cmd = std.sys.command("/bin/sh")
+        burst_cmd.args = ["-c", "printf 'aaaa\\nbbbb\\ncccc\\n'"]
+        let burst_child = spawn_merged_child(burst_cmd)?
+        let burst_reader = new_child_line_buffer_limited("/bin/sh", 10u64, 64u64)
+        let total_too_big = try {
+            while read_merged_child_line(mut burst_child, mut burst_reader)? is .Some(_) {}
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Other { code } && code == std.os.EFBIG,
+        }
+        burst_child.abort()
+        assert total_too_big
+
+        // FFmpeg diagnostic tail keeps only the last 16 lines.
+        let diag_script = r#"i=1; while [ "$i" -le 20 ]; do printf 'err %d\n' "$i" >&2; i=$((i + 1)); done; exit 1"#
+        let diag_args: Vec<str> = ["/bin/sh", "-c", diag_script]
+        let diag = proj_rf_run_outcome(diag_args.view_of(), 1, false)
+        assert !diag.spawn_failed && diag.status == 1
+        let diag_lines = diag.detail.lines()
+        assert diag_lines.len() == 16u64
+        assert diag_lines[0] == "err 5" && diag_lines[15] == "err 20"
+    }
+}
+
+priv fn build_sequential_clips_doc(count: u64, src_id: str, path: str, dur: i64)
+    -> PJson fails { ProjError } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("{\"version\":1,\"rate\":\"10\",\"size\":[32,16],\"media\":{\"")
+    buf.push_str(src_id)
+    buf.push_str("\":\"")
+    buf.push_str(path)
+    buf.push_str("\"},\"clips\":[")
+    for i in 0..count {
+        if i > 0 { buf.push_byte(',') }
+        let at = i.to_i64() * dur
+        buf.push_str("{\"id\":\"c${i}\",\"src\":\"${src_id}\",\"at\":${at},\"in\":0,\"duration\":${dur},\"track\":0}")
+    }
+    buf.push_str("]}")
+    proj_parse_json(buf.to_str() ?? "")?
+}
+
+priv fn every_input_has_single_thread(args: [str]) -> (bool, u64, bool) {
+    let inputs: u64 = 0
+    let last_input_end: u64 = 0
+    let seg_start: u64 = 0
+    let all_capped = true
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-i" && i + 1 < args.len() {
+            let found = false
+            let j = seg_start
+            while j + 1 < i {
+                if args[j] == "-threads" && args[j + 1] == "1" { found = true }
+                j += 1
+            }
+            if !found { all_capped = false }
+            inputs += 1
+            last_input_end = i + 2
+            seg_start = i + 2
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    let output_threads = false
+    for k in last_input_end..args.len() {
+        if args[k] == "-threads" || args[k] == "-threads:v" { output_threads = true }
+    }
+    (all_capped, inputs, output_threads)
+}
+
+test "project.render: FFmpeg caps decoder and filtergraph threads only at 16+ active inputs" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let mp4 = parity_dummy_video("a.mp4", 32, 16, "10/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/10240")
+        let media: Vec<ProjMediaMetadata> = [mp4]
+
+        // Fewer than 16 active inputs keeps existing input arguments untouched.
+        let d15 = build_sequential_clips_doc(15u64, "v", "a.mp4", 1)?
+        let a15 = proj_rf_render_args(d15, media.view_of(), "out.mp4", 0, 15, "h264", false, 17, 0, true)?
+        assert !parity_has_arg(a15.view_of(), "-threads")
+        assert !parity_has_arg(a15.view_of(), "-filter_complex_threads")
+        assert parity_has_arg(a15.view_of(), "-threads:v")
+
+        // 16+ active inputs replace -threads:v 4 with -threads 1 before every -i and cap
+        // -filter_complex_threads to 1, leaving the output encoder uncapped.
+        let d16 = build_sequential_clips_doc(16u64, "v", "a.mp4", 1)?
+        let a16 = proj_rf_render_args(d16, media.view_of(), "out.mp4", 0, 16, "h264", false, 17, 0, true)?
+        let (all16, count16, out16) = every_input_has_single_thread(a16.view_of())
+        assert all16 && count16 == 16u64 && !out16
+        assert !parity_has_arg(a16.view_of(), "-threads:v")
+        let fct_ok = false
+        for i in 0..(a16.len() - 2) {
+            if a16[i] == "-filter_complex_threads" && a16[i + 1] == "1" && a16[i + 2] == "-filter_complex" {
+                fct_ok = true
+            }
+        }
+        assert fct_ok
+
+        // A 20-clip timeline rendered over a 1-clip window stays on the small-input path.
+        let d20 = build_sequential_clips_doc(20u64, "v", "a.mp4", 1)?
+        let a1 = proj_rf_render_args(d20, media.view_of(), "out.png", 5, 6, "png", false, 17, 0, true)?
+        assert !parity_has_arg(a1.view_of(), "-threads")
+        assert !parity_has_arg(a1.view_of(), "-filter_complex_threads")
+
+        // Alpha VP9 WebM with 16 active inputs caps every -i (including the nullsrc sync input)
+        // while keeping -c:v libvpx-vp9 immediately before -i.
+        let vp9 = render_dummy_codec_video("over.webm", "matroska,webm", "vp9", "yuv420p", true)
+        let vp9_media: Vec<ProjMediaMetadata> = [vp9]
+        let dvp9 = build_sequential_clips_doc(16u64, "v", "over.webm", 1)?
+        let avp9 = proj_rf_render_args(dvp9, vp9_media.view_of(), "out.mp4", 0, 16, "h264", false, 17, 0, true)?
+        let (all_vp9, count_vp9, out_vp9) = every_input_has_single_thread(avp9.view_of())
+        assert all_vp9 && count_vp9 == 17u64 && !out_vp9
+        assert has_input_decoder(avp9.view_of(), "libvpx-vp9", "over.webm")
+    }
+}
+
+test "project.render: auto engine promotes 32+ active native-compatible clips within source cap" {
+    let mp4 = parity_dummy_video("a.mp4", 32, 16, "10/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/10240")
+    let mkv = parity_dummy_video("b.mkv", 32, 16, "10/1", "matroska,webm", "1/1000")
+    mkv.id = "m"
+    let webm = parity_dummy_video("c.webm", 32, 16, "10/1", "matroska,webm", "1/1000")
+    webm.id = "w"
+    let media: Vec<ProjMediaMetadata> = [proj_media_clone(mp4), mkv, webm]
+
+    let d31 = build_sequential_clips_doc(31u64, "v", "a.mp4", 1)?
+    let c31 = pjson_arr_items(pjson_get(d31, "clips") ?? PJson.Null)
+    assert !should_promote_many_clips(c31.view_of(), media.view_of(), 0, 31, 0u8)
+    assert promote_many_clip_engine("auto", "ffmpeg", "h264", 17, false, 0u8) == "ffmpeg"
+
+    let d32 = build_sequential_clips_doc(32u64, "v", "a.mp4", 1)?
+    let c32 = pjson_arr_items(pjson_get(d32, "clips") ?? PJson.Null)
+    assert should_promote_many_clips(c32.view_of(), media.view_of(), 0, 32, 0u8)
+    assert should_promote_many_clips(c32.view_of(), media.view_of(), 0, 32, 1u8)
+    assert should_promote_many_clips(c32.view_of(), media.view_of(), 0, 32, 2u8)
+    assert promote_many_clip_engine("auto", "ffmpeg", "h264", 17, true, 0u8) == "vulkan"
+    assert promote_many_clip_engine("auto", "ffmpeg", "h264", 17, true, 1u8) == "metal"
+    // Explicit --engine ffmpeg and lossless h264 (CRF 0) stay on FFmpeg.
+    assert promote_many_clip_engine("ffmpeg", "ffmpeg", "h264", 17, true, 0u8) == "ffmpeg"
+    assert promote_many_clip_engine("auto", "ffmpeg", "h264", 0, true, 0u8) == "ffmpeg"
+
+    // A short window (such as project still) overlapping only 1 clip stays on FFmpeg.
+    assert !should_promote_many_clips(c32.view_of(), media.view_of(), 10, 11, 0u8)
+
+    // Any active MKV or WebM clip keeps the window on FFmpeg; an out-of-range MKV does not.
+    let with_mkv: Vec<PJson> = []
+    for i in 0..c32.len() { with_mkv.push(pjson_clone(c32[i])) }
+    with_mkv.push(proj_parse_json("{\"id\":\"cm\",\"src\":\"m\",\"at\":32,\"in\":0,\"duration\":1,\"track\":0}")?)
+    assert !should_promote_many_clips(with_mkv.view_of(), media.view_of(), 0, 33, 0u8)
+    assert should_promote_many_clips(with_mkv.view_of(), media.view_of(), 0, 32, 0u8)
+
+    let with_webm: Vec<PJson> = []
+    for i in 0..c32.len() { with_webm.push(pjson_clone(c32[i])) }
+    with_webm.push(proj_parse_json("{\"id\":\"cw\",\"src\":\"w\",\"at\":32,\"in\":0,\"duration\":1,\"track\":0}")?)
+    assert !should_promote_many_clips(with_webm.view_of(), media.view_of(), 0, 33, 0u8)
+
+    // More than 32 distinct video sources in the window stays on FFmpeg (native 32-source cap).
+    let dist_media: Vec<ProjMediaMetadata> = []
+    let dist_clips: Vec<PJson> = []
+    for i in 0..33u64 {
+        let item = parity_dummy_video("s${i}.mp4", 32, 16, "10/1", "mov,mp4,m4a,3gp,3g2,mj2", "1/10240")
+        item.id = "v${i}"
+        dist_media.push(item)
+        dist_clips.push(proj_parse_json("{\"id\":\"c${i}\",\"src\":\"v${i}\",\"at\":${i},\"in\":0,\"duration\":1,\"track\":0}")?)
+    }
+    assert should_promote_many_clips(dist_clips.view_of(), dist_media.view_of(), 0, 32, 0u8)
+    assert !should_promote_many_clips(dist_clips.view_of(), dist_media.view_of(), 0, 33, 0u8)
+
+    // Non-quarter-turn rotation stays on FFmpeg; non-BT.709 SDR stays on FFmpeg on macOS only.
+    let rot = proj_media_clone(mp4)
+    rot.rotation = 45
+    let rot_media: Vec<ProjMediaMetadata> = [rot]
+    assert !should_promote_many_clips(c32.view_of(), rot_media.view_of(), 0, 32, 0u8)
+
+    let srgb = proj_media_clone(mp4)
+    srgb.color_transfer = "iec61966-2-1"
+    let srgb_media: Vec<ProjMediaMetadata> = [srgb]
+    assert should_promote_many_clips(c32.view_of(), srgb_media.view_of(), 0, 32, 0u8)
+    assert !should_promote_many_clips(c32.view_of(), srgb_media.view_of(), 0, 32, 1u8)
+
+    let p3 = proj_media_clone(mp4)
+    p3.color_primaries = "smpte432"
+    let p3_media: Vec<ProjMediaMetadata> = [p3]
+    assert should_promote_many_clips(c32.view_of(), p3_media.view_of(), 0, 32, 0u8)
+    assert !should_promote_many_clips(c32.view_of(), p3_media.view_of(), 0, 32, 1u8)
+}
+
+test "project.runner: spawn_merged_child rejects empty and relative program paths" {
+    assert is_safe_spawn_program(.Posix, "/bin/sh")
+    assert is_safe_spawn_program(.Posix, "ffmpeg")
+    for bad in ["", ".", "..", "./bloodshot", "../bloodshot", "scripts/bloodshot"] {
+        assert !is_safe_spawn_program(.Posix, bad)
+    }
+    assert is_safe_spawn_program(.Windows, "C:\\tools\\bloodshot.exe")
+    assert is_safe_spawn_program(.Windows, "C:/tools/bloodshot.exe")
+    assert is_safe_spawn_program(.Windows, "ffmpeg")
+    for bad in ["", ".", "..", ".\\bloodshot.exe", "scripts\\bloodshot", "scripts/bloodshot", "C:bloodshot.exe", "\\bloodshot.exe"] {
+        assert !is_safe_spawn_program(.Windows, bad)
+    }
+    provide { std.sys.SystemProcess } {
+        for bad in ["", ".", "..", "./bloodshot", "scripts/bloodshot"] {
+            let cmd = std.sys.command(bad)
+            let rejected = try {
+                let child = spawn_merged_child(cmd)?
+                child.abort()
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.Invalid,
+            }
+            assert rejected
+        }
+    }
+}

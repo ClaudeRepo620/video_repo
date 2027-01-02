@@ -1,0 +1,611 @@
+/// Quadratic B-spline APIC P2G/G2P
+/// (Jiang et al. 2015), level-set construction & Eikonal redistance,
+/// Ferstl (2016) narrow-band Eulerian advection, velocity extrapolation,
+/// RK3 particle advection, and CFL-adaptive stepping for `LiquidWorld`.
+namespace bloodshot
+
+
+/// Semi-Lagrangian RK2 advection of a staggered/centered scalar field.
+priv fn liquid_advect_field(world: LiquidWorld, src: [f32], sx: u64, sy: u64, sz: u64, off: V3, dt: f32, mut out: Vec<f32>) {
+    liquid_ensure_f32(mut out, sx * sy * sz)
+    let o = world.cfg.origin
+    let dx = world.dx
+    let inv_dx = world.inv_dx
+    for k in 0..sz {
+        for j in 0..sy {
+            for i in 0..sx {
+                let p0 = v3(o.x + (i.to_f32() + off.x) * dx, o.y + (j.to_f32() + off.y) * dx, o.z + (k.to_f32() + off.z) * dx)
+                let v0 = liquid_sample_velocity(world, p0)
+                let pm = p0.sub(v0.mul(0.5 * dt))
+                let vm = liquid_sample_velocity(world, pm)
+                let pb = p0.sub(vm.mul(dt))
+                let gb = pb.sub(o).mul(inv_dx).sub(off)
+                out[(k * sy + j) * sx + i] = sample_trilinear(src, sx, sy, sz, gb)
+            }
+        }
+    }
+}
+
+priv fn liquid_p2g_apic(mut world: LiquidWorld, u_adv: [f32], v_adv: [f32], w_adv: [f32], has_adv: bool) {
+    let nx = world.nx; let ny = world.ny; let nz = world.nz
+    let (nu, nv, nw) = (world.u.len(), world.v.len(), world.w.len())
+    let u_vec = std.mem.take(mut world.u); let uw_vec = std.mem.take(mut world.u_weight)
+    let v_vec = std.mem.take(mut world.v); let vw_vec = std.mem.take(mut world.v_weight)
+    let w_vec = std.mem.take(mut world.w); let ww_vec = std.mem.take(mut world.w_weight)
+    let uv_vec = std.mem.take(mut world.u_valid)
+    let vv_vec = std.mem.take(mut world.v_valid)
+    let wv_vec = std.mem.take(mut world.w_valid)
+    let (us, uws, uvs) = (u_vec.items.slice_mut(0, nu), uw_vec.items.slice_mut(0, nu), uv_vec.items.slice_mut(0, nu))
+    let (vs, vws, vvs) = (v_vec.items.slice_mut(0, nv), vw_vec.items.slice_mut(0, nv), vv_vec.items.slice_mut(0, nv))
+    let (ws, wws, wvs) = (w_vec.items.slice_mut(0, nw), ww_vec.items.slice_mut(0, nw), wv_vec.items.slice_mut(0, nw))
+    for i in 0..nu { us[i] = 0.0; uws[i] = 0.0; uvs[i] = 0 }
+    for i in 0..nv { vs[i] = 0.0; vws[i] = 0.0; vvs[i] = 0 }
+    for i in 0..nw { ws[i] = 0.0; wws[i] = 0.0; wvs[i] = 0 }
+
+    let o = world.cfg.origin
+    let dx = world.dx
+    let inv_dx = world.inv_dx
+    let zero = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let use_apic = world.cfg.use_apic
+    let u_dims = MacGridDims { nx: nx + 1, ny, nz }
+    let v_dims = MacGridDims { nx, ny: ny + 1, nz }
+    let w_dims = MacGridDims { nx, ny, nz: nz + 1 }
+    let parts = world.parts.view_of()
+    for pi in 0..parts.len {
+        let p = parts[pi]
+        let (gx, gy, gz) = ((p.position.x - o.x) * inv_dx, (p.position.y - o.y) * inv_dx, (p.position.z - o.z) * inv_dx)
+        let (qxf, qyf, qzf) = (bspline_1d(gx), bspline_1d(gy), bspline_1d(gz))
+        let (qxc, qyc, qzc) = (bspline_1d(gx - 0.5), bspline_1d(gy - 0.5), bspline_1d(gz - 0.5))
+        let cx = if use_apic { p.c_x } else { zero }
+        let cy = if use_apic { p.c_y } else { zero }
+        let cz = if use_apic { p.c_z } else { zero }
+        scatter_apic_slice(mut us, mut uws, u_dims, qxf, qyc, qzc, dx, p.mass, p.velocity.x, cx)
+        scatter_apic_slice(mut vs, mut vws, v_dims, qxc, qyf, qzc, dx, p.mass, p.velocity.y, cy)
+        scatter_apic_slice(mut ws, mut wws, w_dims, qxc, qyc, qzf, dx, p.mass, p.velocity.z, cz)
+    }
+
+    for i in 0..nu {
+        let wt = uws[i]
+        if wt > 1.0e-12 { us[i] /= wt; uvs[i] = 1 }
+        else if has_adv { us[i] = u_adv[i]; uvs[i] = 1 }
+    }
+    for i in 0..nv {
+        let wt = vws[i]
+        if wt > 1.0e-12 { vs[i] /= wt; vvs[i] = 1 }
+        else if has_adv { vs[i] = v_adv[i]; vvs[i] = 1 }
+    }
+    for i in 0..nw {
+        let wt = wws[i]
+        if wt > 1.0e-12 { ws[i] /= wt; wvs[i] = 1 }
+        else if has_adv { ws[i] = w_adv[i]; wvs[i] = 1 }
+    }
+    world.u = move u_vec; world.u_weight = move uw_vec; world.u_valid = move uv_vec
+    world.v = move v_vec; world.v_weight = move vw_vec; world.v_valid = move vv_vec
+    world.w = move w_vec; world.w_weight = move ww_vec; world.w_valid = move wv_vec
+}
+
+/// 3D Godunov Eikonal update from up to 3 orthogonal minimum distances.
+@inline
+priv fn eikonal_update(a_in: f32, b_in: f32, c_in: f32, h: f32) -> f32 {
+    let a = a_in; let b = b_in; let c = c_in
+    if a > b { let t = a; a = b; b = t }
+    if b > c { let t = b; b = c; c = t }
+    if a > b { let t = a; a = b; b = t }
+    let d = a + h
+    if d <= b { return d }
+    let disc2 = 2.0 * h * h - (b - a) * (b - a)
+    d = if disc2 >= 0.0 { 0.5 * (a + b + std.f32.sqrt(disc2)) } else { b + h }
+    if d <= c { return d }
+    let s = a + b + c
+    let disc3 = s * s - 3.0 * (a * a + b * b + c * c - h * h)
+    if disc3 >= 0.0 { (s + std.f32.sqrt(disc3)) / 3.0 } else { d }
+}
+
+/// Build `phi_liquid` from particles (merged with advected interior in narrow-band
+/// mode), extend 1 layer into wet solids, and redistance while freezing interface cells.
+@overflow(wrap)
+priv fn liquid_build_phi_liquid(mut world: LiquidWorld, mut sc: LiquidScratch, has_adv: bool) {
+    let nx = world.nx; let ny = world.ny; let nz = world.nz
+    let n = nx * ny * nz
+    let dx = world.dx
+    let far = liquid_max_phi(world)
+    let rp = liquid_particle_radius(world)
+    let has_col = !world.colliders.is_empty()
+
+    // Accumulate minimum squared distance first (IEEE-754 sqrt is monotone, so
+    // taking sqrt once per cell is bit-exact and skips 27x sqrt per particle).
+    let inf = std.f32.INFINITY
+    let phi_vec = std.mem.take(mut world.phi_liquid)
+    let phi_s = phi_vec.items.slice_mut(0, n)
+    for c in 0..n { phi_s[c] = inf }
+    let (ox, oy, oz) = (world.cfg.origin.x, world.cfg.origin.y, world.cfg.origin.z)
+    let inv_dx = world.inv_dx
+    let (mx, my, mz) = ((nx - 1).to_i32(), (ny - 1).to_i32(), (nz - 1).to_i32())
+    let (mxf, myf, mzf) = (mx.to_f32(), my.to_f32(), mz.to_f32())
+    let parts = world.parts.view_of()
+    for pi in 0..parts.len {
+        let pos = parts[pi].position
+        let gx = std.f32.floor((pos.x - ox) * inv_dx)
+        let gy = std.f32.floor((pos.y - oy) * inv_dx)
+        let gz = std.f32.floor((pos.z - oz) * inv_dx)
+        let cx = (if gx < 0.0 { 0.0 } else if gx > mxf { mxf } else { gx }).to_i32().to_u64()
+        let cy = (if gy < 0.0 { 0.0 } else if gy > myf { myf } else { gy }).to_i32().to_u64()
+        let cz = (if gz < 0.0 { 0.0 } else if gz > mzf { mzf } else { gz }).to_i32().to_u64()
+        let x0 = if cx > 0 { cx - 1 } else { 0 }
+        let x1 = if cx + 1 < nx { cx + 1 } else { nx - 1 }
+        let y0 = if cy > 0 { cy - 1 } else { 0 }
+        let y1 = if cy + 1 < ny { cy + 1 } else { ny - 1 }
+        let z0 = if cz > 0 { cz - 1 } else { 0 }
+        let z1 = if cz + 1 < nz { cz + 1 } else { nz - 1 }
+        if !has_col && x1 == x0 + 2 {
+            let ddx0 = pos.x - (ox + (x0.to_i32().to_f32() + 0.5) * dx)
+            let ddx1 = pos.x - (ox + ((x0 + 1).to_i32().to_f32() + 0.5) * dx)
+            let ddx2 = pos.x - (ox + ((x0 + 2).to_i32().to_f32() + 0.5) * dx)
+            let (dx2_0, dx2_1, dx2_2) = (ddx0 * ddx0, ddx1 * ddx1, ddx2 * ddx2)
+            for k in z0..=z1 {
+                let ddz = pos.z - (oz + (k.to_i32().to_f32() + 0.5) * dx)
+                let dz2 = ddz * ddz
+                let k_off = k * ny
+                for j in y0..=y1 {
+                    let ddy = pos.y - (oy + (j.to_i32().to_f32() + 0.5) * dx)
+                    let dy2 = ddy * ddy
+                    let row = (k_off + j) * nx + x0
+                    let d20 = dx2_0 + dy2 + dz2
+                    let d21 = dx2_1 + dy2 + dz2
+                    let d22 = dx2_2 + dy2 + dz2
+                    if d20 < phi_s[row] { phi_s[row] = d20 }
+                    if d21 < phi_s[row + 1] { phi_s[row + 1] = d21 }
+                    if d22 < phi_s[row + 2] { phi_s[row + 2] = d22 }
+                }
+            }
+        } else {
+            for k in z0..=z1 {
+                let ccz = oz + (k.to_i32().to_f32() + 0.5) * dx
+                let ddz = pos.z - ccz
+                let dz2 = ddz * ddz
+                let k_off = k * ny
+                for j in y0..=y1 {
+                    let ccy = oy + (j.to_i32().to_f32() + 0.5) * dx
+                    let ddy = pos.y - ccy
+                    let dy2 = ddy * ddy
+                    let row = (k_off + j) * nx
+                    for i in x0..=x1 {
+                        let ccx = ox + (i.to_i32().to_f32() + 0.5) * dx
+                        let ddx = pos.x - ccx
+                        let d2 = ddx * ddx + dy2 + dz2
+                        let idx = row + i
+                        if d2 < phi_s[idx] {
+                            if has_col && liquid_segment_blocker(world, pos, V3 { x: ccx, y: ccy, z: ccz }) > 0 { continue }
+                            phi_s[idx] = d2
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in 0..n {
+        let d2 = phi_s[c]
+        phi_s[c] = if d2 < inf {
+            let d = std.f32.sqrt(d2) - rp
+            if d < far { d } else { far }
+        } else {
+            far
+        }
+    }
+    world.phi_liquid = move phi_vec
+
+    // Ferstl (2016): keep deep interior Eulerian level set below the particle band.
+    if has_adv && world.cfg.narrow_band_cells > 0.0 {
+        let band_inner = std.num.max<f32>(0.75, world.cfg.narrow_band_cells - 1.0) * dx
+        for c in 0..n {
+            if sc.phi_adv[c] < -band_inner && sc.phi_adv[c] < world.phi_liquid[c] {
+                world.phi_liquid[c] = sc.phi_adv[c]
+            }
+        }
+    }
+
+    // Extend liquid SDF 1 cell into solid-centered cells adjacent to liquid (avoids fake air gaps).
+    if has_col {
+        liquid_ensure_f32(mut sc.s0, n)
+        for c in 0..n { sc.s0[c] = world.phi_liquid[c] }
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = liquid_cell_idx(world, i, j, k)
+                    if world.phi_solid_cell[c] >= 0.0 { continue }
+                    let best = sc.s0[c]
+                    if i > 0 && world.u_area[liquid_u_idx(world, i, j, k)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c - 1]) }
+                    if i + 1 < nx && world.u_area[liquid_u_idx(world, i + 1, j, k)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c + 1]) }
+                    if j > 0 && world.v_area[liquid_v_idx(world, i, j, k)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c - nx]) }
+                    if j + 1 < ny && world.v_area[liquid_v_idx(world, i, j + 1, k)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c + nx]) }
+                    let nxy = nx * ny
+                    if k > 0 && world.w_area[liquid_w_idx(world, i, j, k)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c - nxy]) }
+                    if k + 1 < nz && world.w_area[liquid_w_idx(world, i, j, k + 1)] > 0.0 { best = std.num.min<f32>(best, sc.s0[c + nxy]) }
+                    if best < 0.0 { world.phi_liquid[c] = std.num.min<f32>(world.phi_liquid[c], -0.5 * dx) }
+                }
+            }
+        }
+    }
+
+    // Fast-sweeping Eikonal redistance (freeze interface cells to preserve exact GFM theta).
+    liquid_fill_u8(mut sc.frozen, n, 0)
+    liquid_fill_u8(mut sc.neg, n, 0)
+    liquid_fill_f32(mut sc.s0, n, far)
+    let nxy = nx * ny
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = (k * ny + j) * nx + i
+                let pc = world.phi_liquid[c]
+                let is_neg = pc < 0.0
+                if is_neg { sc.neg[c] = 1 }
+                let iface =
+                    (i > 0 && (world.phi_liquid[c - 1] < 0.0) != is_neg) ||
+                    (i + 1 < nx && (world.phi_liquid[c + 1] < 0.0) != is_neg) ||
+                    (j > 0 && (world.phi_liquid[c - nx] < 0.0) != is_neg) ||
+                    (j + 1 < ny && (world.phi_liquid[c + nx] < 0.0) != is_neg) ||
+                    (k > 0 && (world.phi_liquid[c - nxy] < 0.0) != is_neg) ||
+                    (k + 1 < nz && (world.phi_liquid[c + nxy] < 0.0) != is_neg)
+                if iface {
+                    sc.frozen[c] = 1
+                    sc.s0[c] = std.num.min<f32>(std.f32.abs(pc), far)
+                }
+            }
+        }
+    }
+    // Sweep all 8 octants (Zhao 2005) so every characteristic direction is visited.
+    let s0_vec = std.mem.take(mut sc.s0)
+    let s0_s = s0_vec.items.slice_mut(0, n)
+    let fr_s = sc.frozen.view_of()
+    for sweep in 0..8 {
+        let rev_x = (sweep & 1) != 0
+        let rev_y = (sweep & 2) != 0
+        let rev_z = (sweep & 4) != 0
+        for kk in 0..nz {
+            let k = if rev_z { nz - 1 - kk } else { kk }
+            let k_off = k * ny
+            let (has_km, has_kp) = (k > 0, k + 1 < nz)
+            for jj in 0..ny {
+                let j = if rev_y { ny - 1 - jj } else { jj }
+                let row = (k_off + j) * nx
+                let (has_jm, has_jp) = (j > 0, j + 1 < ny)
+                for ii in 0..nx {
+                    let i = if rev_x { nx - 1 - ii } else { ii }
+                    let c = row + i
+                    if fr_s[c] != 0 { continue }
+                    let cur = s0_s[c]
+                    let xm = if i > 0 { s0_s[c - 1] } else { far }
+                    let xp = if i + 1 < nx { s0_s[c + 1] } else { far }
+                    let ax = if xm < xp { xm } else { xp }
+                    let ym = if has_jm { s0_s[c - nx] } else { far }
+                    let yp = if has_jp { s0_s[c + nx] } else { far }
+                    let ay = if ym < yp { ym } else { yp }
+                    let zm = if has_km { s0_s[c - nxy] } else { far }
+                    let zp = if has_kp { s0_s[c + nxy] } else { far }
+                    let az = if zm < zp { zm } else { zp }
+                    if ax >= cur && ay >= cur && az >= cur { continue }
+                    let nd = eikonal_update(ax, ay, az, dx)
+                    if nd < cur { s0_s[c] = nd }
+                }
+            }
+        }
+    }
+    sc.s0 = move s0_vec
+    for c in 0..n {
+        let d = std.num.min<f32>(sc.s0[c], far)
+        world.phi_liquid[c] = if sc.neg[c] != 0 { -d } else { d }
+    }
+}
+
+priv fn liquid_apply_gravity(mut world: LiquidWorld, dt: f32) {
+    let g = world.cfg.gravity
+    if g.x == 0.0 && g.y == 0.0 && g.z == 0.0 { return }
+    let nx = world.nx; let ny = world.ny; let nz = world.nz
+    let gx = g.x * dt; let gy = g.y * dt; let gz = g.z * dt
+    if gx != 0.0 {
+        for k in 0..nz { for j in 0..ny { for i in 0..=nx {
+            let idx = liquid_u_idx(world, i, j, k)
+            if world.u_area[idx] <= 0.0 { continue }
+            let wet = world.u_valid[idx] != 0 || (i > 0 && world.phi_liquid[liquid_cell_idx(world, i - 1, j, k)] < 0.0) || (i < nx && world.phi_liquid[liquid_cell_idx(world, i, j, k)] < 0.0)
+            if wet { world.u[idx] += gx }
+        } } }
+    }
+    if gy != 0.0 {
+        for k in 0..nz { for j in 0..=ny { for i in 0..nx {
+            let idx = liquid_v_idx(world, i, j, k)
+            if world.v_area[idx] <= 0.0 { continue }
+            let wet = world.v_valid[idx] != 0 || (j > 0 && world.phi_liquid[liquid_cell_idx(world, i, j - 1, k)] < 0.0) || (j < ny && world.phi_liquid[liquid_cell_idx(world, i, j, k)] < 0.0)
+            if wet { world.v[idx] += gy }
+        } } }
+    }
+    if gz != 0.0 {
+        for k in 0..=nz { for j in 0..ny { for i in 0..nx {
+            let idx = liquid_w_idx(world, i, j, k)
+            if world.w_area[idx] <= 0.0 { continue }
+            let wet = world.w_valid[idx] != 0 || (k > 0 && world.phi_liquid[liquid_cell_idx(world, i, j, k - 1)] < 0.0) || (k < nz && world.phi_liquid[liquid_cell_idx(world, i, j, k)] < 0.0)
+            if wet { world.w[idx] += gz }
+        } } }
+    }
+}
+
+@overflow(wrap)
+priv fn extrapolate_grid(
+    mut field: Vec<f32>, mut valid: Vec<u8>, mut old_v: Vec<u8>, mut tmp: Vec<f32>,
+    sx: u64, sy: u64, sz: u64, layers: u32,
+) {
+    let sxy = sx * sy
+    let n = sxy * sz
+    liquid_ensure_u8(mut old_v, n)
+    liquid_ensure_f32(mut tmp, n)
+    let fs = field.items.slice_mut(0, n)
+    let vs = valid.items.slice_mut(0, n)
+    let ov = old_v.items.slice_mut(0, n)
+    let ts = tmp.items.slice_mut(0, n)
+    for _l in 0..layers.to_u64() {
+        for c in 0..n { ov[c] = vs[c]; ts[c] = fs[c] }
+        for k in 0..sz {
+            let k_off = k * sy
+            let (has_km, has_kp) = (k > 0, k + 1 < sz)
+            for j in 0..sy {
+                let row = (k_off + j) * sx
+                let (has_jm, has_jp) = (j > 0, j + 1 < sy)
+                for i in 0..sx {
+                    let c = row + i
+                    if ov[c] != 0 { continue }
+                    let sum: f32 = 0.0
+                    let cnt: u32 = 0
+                    if i > 0 && ov[c - 1] != 0 { sum += ts[c - 1]; cnt += 1 }
+                    if i + 1 < sx && ov[c + 1] != 0 { sum += ts[c + 1]; cnt += 1 }
+                    if has_jm && ov[c - sx] != 0 { sum += ts[c - sx]; cnt += 1 }
+                    if has_jp && ov[c + sx] != 0 { sum += ts[c + sx]; cnt += 1 }
+                    if has_km && ov[c - sxy] != 0 { sum += ts[c - sxy]; cnt += 1 }
+                    if has_kp && ov[c + sxy] != 0 { sum += ts[c + sxy]; cnt += 1 }
+                    if cnt > 0 { fs[c] = sum / cnt.to_f32(); vs[c] = 1 }
+                }
+            }
+        }
+    }
+}
+
+/// Preserve affine APIC velocity gradients on the 1-cell P2G air halo by
+/// extrapolating the velocity change `u - u_prev` (gravity + pressure) instead
+/// of overwriting the halo with a constant 0th-order average of `u`.
+priv fn extrapolate_apic_halo(
+    mut field: Vec<f32>, prev: [f32], weight: [f32], area: [f32],
+    mut valid: Vec<u8>, mut sc: LiquidScratch, sx: u64, sy: u64, sz: u64,
+) {
+    let n = field.len()
+    liquid_fill_f32(mut sc.s1, n, 0.0)
+    liquid_fill_u8(mut sc.neg, n, 0)
+    for i in 0..n {
+        if valid[i] != 0 {
+            sc.s1[i] = field[i] - prev[i]
+            sc.neg[i] = 1
+        }
+    }
+    extrapolate_grid(mut sc.s1, mut sc.neg, mut sc.frozen, mut sc.s0, sx, sy, sz, 2)
+    for i in 0..n {
+        if valid[i] == 0 && sc.neg[i] != 0 && weight[i] > 1.0e-4 && area[i] > 0.0 {
+            field[i] = prev[i] + sc.s1[i]
+            valid[i] = 1
+        }
+    }
+}
+
+priv fn liquid_extrapolate_velocity(mut world: LiquidWorld) {
+    let layers = world.cfg.extrapolate_layers
+    let sc = std.mem.replace(mut world.scratch, LiquidScratch {})
+    if world.cfg.use_apic {
+        extrapolate_apic_halo(mut world.u, world.u_prev.view_of(), world.u_weight.view_of(), world.u_area.view_of(), mut world.u_valid, mut sc, world.nx + 1, world.ny, world.nz)
+        extrapolate_apic_halo(mut world.v, world.v_prev.view_of(), world.v_weight.view_of(), world.v_area.view_of(), mut world.v_valid, mut sc, world.nx, world.ny + 1, world.nz)
+        extrapolate_apic_halo(mut world.w, world.w_prev.view_of(), world.w_weight.view_of(), world.w_area.view_of(), mut world.w_valid, mut sc, world.nx, world.ny, world.nz + 1)
+    }
+    extrapolate_grid(mut world.u, mut world.u_valid, mut sc.frozen, mut sc.s0, world.nx + 1, world.ny, world.nz, layers)
+    extrapolate_grid(mut world.v, mut world.v_valid, mut sc.frozen, mut sc.s0, world.nx, world.ny + 1, world.nz, layers)
+    extrapolate_grid(mut world.w, mut world.w_valid, mut sc.frozen, mut sc.s0, world.nx, world.ny, world.nz + 1, layers)
+    world.scratch = move sc
+    for i in 0..world.u.len() { if world.u_area[i] <= 0.0 { world.u[i] = world.u_solid[i] } }
+    for i in 0..world.v.len() { if world.v_area[i] <= 0.0 { world.v[i] = world.v_solid[i] } }
+    for i in 0..world.w.len() { if world.w_area[i] <= 0.0 { world.w[i] = world.w_solid[i] } }
+}
+
+priv fn liquid_g2p_and_advect(mut world: LiquidWorld, dt: f32) {
+    let o = world.cfg.origin
+    let hi = liquid_domain_max(world)
+    let pad = 0.5 * world.dx
+    let inv_dx = world.inv_dx
+    let fb = world.cfg.flip_blend
+    let want_d = fb > 0.0
+    let want_c = world.cfg.use_apic
+    let nx = world.nx; let ny = world.ny; let nz = world.nz
+    let n = world.parts.len()
+    let any_dropped = false
+
+    let parts_vec = std.mem.take(mut world.parts)
+    let ps = parts_vec.items.slice_mut(0, n)
+    let (uv, vv, wv) = (world.u.view_of(), world.v.view_of(), world.w.view_of())
+    let (up, vp, wp) = (world.u_prev.view_of(), world.v_prev.view_of(), world.w_prev.view_of())
+    let (dt_half, dt_34) = (0.5 * dt, 0.75 * dt)
+    let (r1, r2, r3) = (2.0f32 / 9.0f32, 3.0f32 / 9.0f32, 4.0f32 / 9.0f32)
+    let om_fb = 1.0 - fb
+    let gather = ApicGatherFlags { delta: want_d, affine: want_c }
+    for pi in 0..n {
+        let p = ps[pi]
+        let p0 = p.position
+        let (gx, gy, gz) = ((p0.x - o.x) * inv_dx, (p0.y - o.y) * inv_dx, (p0.z - o.z) * inv_dx)
+        let (qxf, qyf, qzf) = (bspline_1d(gx), bspline_1d(gy), bspline_1d(gz))
+        let (qxc, qyc, qzc) = (bspline_1d(gx - 0.5), bspline_1d(gy - 0.5), bspline_1d(gz - 0.5))
+        let (ux, dux, cx) = gather_apic_slice(uv, up, nx + 1, ny, nz, qxf, qyc, qzc, inv_dx, gather)
+        let (vy, dvy, cy) = gather_apic_slice(vv, vp, nx, ny + 1, nz, qxc, qyf, qzc, inv_dx, gather)
+        let (wz, dwz, cz) = gather_apic_slice(wv, wp, nx, ny, nz + 1, qxc, qyc, qzf, inv_dx, gather)
+        let vel = if want_d {
+            V3 {
+                x: ux * om_fb + (p.velocity.x + dux) * fb,
+                y: vy * om_fb + (p.velocity.y + dvy) * fb,
+                z: wz * om_fb + (p.velocity.z + dwz) * fb,
+            }
+        } else {
+            V3 { x: ux, y: vy, z: wz }
+        }
+
+        // Ralston's 3rd-order Runge-Kutta advection in the extrapolated MAC field.
+        let (k1x, k1y, k1z) = liquid_sample_vel_slices(uv, vv, wv, nx, ny, nz, o, inv_dx, p0.x, p0.y, p0.z)
+        let (k2x, k2y, k2z) = liquid_sample_vel_slices(uv, vv, wv, nx, ny, nz, o, inv_dx, p0.x + k1x * dt_half, p0.y + k1y * dt_half, p0.z + k1z * dt_half)
+        let (k3x, k3y, k3z) = liquid_sample_vel_slices(uv, vv, wv, nx, ny, nz, o, inv_dx, p0.x + k2x * dt_34, p0.y + k2y * dt_34, p0.z + k2z * dt_34)
+        let raw_pos = V3 {
+            x: p0.x + (k1x * r1 + k2x * r2 + k3x * r3) * dt,
+            y: p0.y + (k1y * r1 + k2y * r2 + k3y * r3) * dt,
+            z: p0.z + (k1z * r1 + k2z * r2 + k3z * r3) * dt,
+        }
+        let (pos, nvel) = liquid_resolve_particle_collision(world, p0, raw_pos, vel)
+        if pos.x < o.x - pad || pos.x > hi.x + pad || pos.y < o.y - pad || pos.y > hi.y + pad || pos.z < o.z - pad || pos.z > hi.z + pad {
+            any_dropped = true
+        }
+        ps[pi] = ApicParticle { position: pos, velocity: nvel, c_x: cx, c_y: cy, c_z: cz, mass: p.mass }
+    }
+    world.parts = move parts_vec
+
+    if any_dropped {
+        let write: u64 = 0
+        for pi in 0..n {
+            let pos = world.parts[pi].position
+            if pos.x >= o.x - pad && pos.x <= hi.x + pad && pos.y >= o.y - pad && pos.y <= hi.y + pad && pos.z >= o.z - pad && pos.z <= hi.z + pad {
+                if write != pi { world.parts[write] = world.parts[pi] }
+                write += 1
+            }
+        }
+        world.parts.truncate(write)
+    }
+}
+
+priv fn liquid_estimate_max_speed(world: LiquidWorld) -> f32 {
+    let m2: f32 = 0.0
+    for pi in 0..world.parts.len() {
+        let v = world.parts[pi].velocity
+        let s2 = v.dot(v)
+        if s2 > m2 && std.f32.is_finite(s2) { m2 = s2 }
+    }
+    let best = std.f32.sqrt(m2)
+    for ci in 0..world.colliders.len() {
+        let c = world.colliders[ci]
+        let cs = colstep_liquid_surface_speed(c.shape, c.linear_vel, c.angular_vel).to_f32()
+        if cs > best && std.f32.is_finite(cs) { best = cs }
+    }
+    best
+}
+
+/// Advance the liquid by `dt` seconds using deterministic CFL-adaptive substeps.
+pub fn LiquidWorld.step(mut world: LiquidWorld, dt: f32) -> LiquidStats {
+    world.impulse_log.clear()
+    for ci in 0..world.colliders.len() {
+        world.impulse_log.push(LiquidImpulse {
+            collider_id: world.colliders[ci].id
+            linear_impulse: v3(0.0, 0.0, 0.0)
+            angular_impulse: v3(0.0, 0.0, 0.0)
+        })
+    }
+    if !(dt > 0.0) || !std.f32.is_finite(dt) {
+        return LiquidStats { particle_count: world.parts.len(), time: world.time }
+    }
+
+    let dx = world.dx
+    let dt64 = dt.to_f64()
+    let dx64 = dx.to_f64()
+    let max_v = liquid_estimate_max_speed(world).to_f64()
+    let has_prev = world.prev_colliders.len() == world.colliders.len()
+    for ci in 0..world.colliders.len() {
+        let c = world.colliders[ci]
+        let cs = colstep_liquid_surface_speed(c.shape, c.linear_vel, c.angular_vel)
+        if cs > max_v { max_v = cs }
+        if has_prev {
+            let p = world.prev_colliders[ci]
+            let sw = colstep_liquid_sweep_speed(p.shape, p.position, p.rotation, c.shape, c.position, c.rotation, dt64)
+            if sw > max_v { max_v = sw }
+        }
+    }
+    let g_mag = world.cfg.gravity.length().to_f64()
+    let g_term = if std.f64.is_finite(g_mag) && g_mag > 0.0 { std.f64.sqrt(2.0 * g_mag * dx64) } else { 0.0 }
+    let v_est = max_v + g_term
+    let dt_cfl = if v_est > 1.0e-6 { world.cfg.cfl.to_f64() * dx64 / v_est } else { dt64 }
+    let raw_sub = std.f64.ceil(dt64 / std.f64.max(dt_cfl, 1.0e-6))
+    let max_sub = std.num.max<u32>(world.cfg.max_substeps, 1u32)
+    let sub_n = if !std.f64.is_finite(raw_sub) || raw_sub >= max_sub.to_f64() {
+        max_sub
+    } else if raw_sub <= 1.0 {
+        1u32
+    } else {
+        raw_sub.to_u32()
+    }
+    let sub_dt = dt / sub_n.to_f32()
+
+    let stats = LiquidStats { substeps: sub_n }
+    let use_nb = world.cfg.narrow_band_cells > 0.0
+    let nx = world.nx; let ny = world.ny; let nz = world.nz
+
+    let cols_moved = colstep_liquid_begin(world.prev_colliders, world.colliders, mut world.target_colliders)
+    for s in 0..sub_n.to_u64() {
+        if cols_moved && sub_n > 1u32 { colstep_liquid_apply(world.prev_colliders, world.target_colliders, mut world.colliders, s, sub_n.to_u64()) }
+        liquid_update_solids(mut world)
+        let has_adv = use_nb && world.has_grid_state
+        let sc = std.mem.replace(mut world.scratch, LiquidScratch {})
+        if has_adv {
+            liquid_advect_field(world, world.phi_liquid.view_of(), nx, ny, nz, v3(0.5, 0.5, 0.5), sub_dt, mut sc.phi_adv)
+            liquid_advect_field(world, world.u.view_of(), nx + 1, ny, nz, v3(0.0, 0.5, 0.5), sub_dt, mut sc.u_adv)
+            liquid_advect_field(world, world.v.view_of(), nx, ny + 1, nz, v3(0.5, 0.0, 0.5), sub_dt, mut sc.v_adv)
+            liquid_advect_field(world, world.w.view_of(), nx, ny, nz + 1, v3(0.5, 0.5, 0.0), sub_dt, mut sc.w_adv)
+        }
+
+        liquid_p2g_apic(mut world, sc.u_adv.view_of(), sc.v_adv.view_of(), sc.w_adv.view_of(), has_adv)
+        liquid_build_phi_liquid(mut world, mut sc, has_adv)
+        world.scratch = move sc
+
+        if world.cfg.flip_blend > 0.0 || world.cfg.use_apic {
+            for i in 0..world.u.len() { world.u_prev[i] = world.u[i] }
+            for i in 0..world.v.len() { world.v_prev[i] = world.v[i] }
+            for i in 0..world.w.len() { world.w_prev[i] = world.w[i] }
+        }
+
+        liquid_apply_gravity(mut world, sub_dt)
+        liquid_apply_adhesion(mut world, sub_dt)
+        let v_iters = liquid_solve_viscosity(mut world, sub_dt)
+        if v_iters > stats.viscosity_iters { stats.viscosity_iters = v_iters }
+        liquid_apply_implicit_tension(mut world, sub_dt)
+        let (iters, mdiv, jac) = liquid_project_pressure(mut world, sub_dt)
+        if iters > stats.pressure_iters { stats.pressure_iters = iters }
+        if mdiv > stats.max_div { stats.max_div = mdiv }
+        if jac { stats.used_jacobi_fallback = true }
+
+        liquid_accumulate_impulses(mut world, sub_dt)
+        liquid_extrapolate_velocity(mut world)
+        liquid_g2p_and_advect(mut world, sub_dt)
+
+        if world.cfg.preserve_sheets {
+            let (sp, mg) = liquid_preserve_thin_sheets(mut world)
+            stats.sheet_splits += sp
+            stats.sheet_merges += mg
+        }
+        let (sd, pr) = liquid_maintain_particle_band(mut world)
+        stats.band_seeded += sd
+        stats.band_pruned += pr
+        world.has_grid_state = true
+        world.time += sub_dt
+    }
+    if cols_moved { colstep_liquid_commit(mut world.prev_colliders, world.colliders) }
+
+    let cell_vol = dx * dx * dx
+    let vol: f64 = 0.0
+    let liq_cells: u64 = 0
+    for c in 0..world.phi_liquid.len() {
+        let pl = world.phi_liquid[c]
+        if pl < 0.0 { liq_cells += 1 }
+        let fl = clamp_f32(0.5 - pl * world.inv_dx, 0.0, 1.0)
+        let fs = clamp_f32(0.5 + world.phi_solid_cell[c] * world.inv_dx, 0.0, 1.0)
+        vol += (fl * fs).to_f64()
+    }
+    stats.particle_count = world.parts.len()
+    stats.liquid_cells = liq_cells
+    stats.liquid_volume = (vol * cell_vol.to_f64()).to_f32()
+    stats.max_speed = liquid_estimate_max_speed(world)
+    stats.time = world.time
+    stats
+}

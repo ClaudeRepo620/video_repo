@@ -1,0 +1,342 @@
+/// Indexed triangle builders. Store the eight vertex floats interleaved once on
+/// insertion, never when evaluating a frame. Indices stay local to each BLAS.
+namespace bloodshot
+
+// High tag bits on `Geometry3D.spans[mesh * 4 + 1]` (local vertex count).
+// Mirrors BM_SPAN_* in src/gpu/pathtrace_draw_abi.h (checked by tools/layouts/constants.blood).
+priv const SPAN_MOVING: u32 = 0x8000_0000u32
+priv const SPAN_PAINT: u32 = 0x4000_0000u32
+priv const SPAN_GROOM: u32 = 0x2000_0000u32
+priv const SPAN_COUNT_MASK: u32 = 0x1fff_ffffu32
+
+// `Geometry3D.maps` bank caps, width-word format flags, and packed `Map3D.binding()` layout.
+// Mirrors BM_MAP_* in src/gpu/pathtrace_map_abi.h (checked by tools/layouts/constants.blood).
+priv const MAP_MAX_COUNT: u32 = 2048u32
+priv const MAP_MAX_DIM: u32 = 16384u32
+priv const MAP_MAX_TEXELS: u64 = 67_108_864
+priv const MAP_MAX_WIDE_TEXELS: u64 = 33_554_432
+priv const MAP_SLOPE_BIT: u32 = 65536u32
+priv const MAP_NORM16_BIT: u32 = 131072u32
+priv const MAP_HDR16_BIT: u32 = 262144u32
+priv const MAP_R16_BIT: u32 = 524288u32
+priv const MAP_VOL3D_BIT: u32 = 1048576u32
+priv const MAP_FLAGS_MASK: u32 = MAP_SLOPE_BIT | MAP_NORM16_BIT | MAP_HDR16_BIT | MAP_R16_BIT | MAP_VOL3D_BIT
+priv const MAP_BIND_SHIFT: u32 = 12u32
+priv const MAP_BIND_MASK: u32 = 4095u32
+priv const MAP_BIND_MAX: f32 = 36864.0f32
+
+@derive(Copy)
+pub struct UV3D { pub u: f32, pub v: f32 }
+/// Indexed triangle mesh in local space. Structurally implements `std.Clone`
+/// (`mesh.clone()` deep-copies all four buffers; Blood needs no `@derive(Clone)`).
+pub struct Mesh3D {
+    pub positions: Vec<V3> = []
+    pub normals: Vec<V3> = []
+    pub uvs: Vec<UV3D> = []
+    pub indices: Vec<u32> = []
+}
+pub struct Geometry3D {
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub spans: Vec<u32> = []
+    pub maps: Vec<u32> = []
+    pub map_count: u32 = 0u32
+    /// Incremented whenever `Geometry3D.rewind` shrinks at least one stream.
+    pub generation: u64 = 0u64
+    /// Most recent `Geometry3D.add` rejection as `(slot, reason)`, for diagnostics.
+    pub last_rejection: Option<(u64, str)> = .None
+}
+
+// A dense ID remains exactly representable in an f32 packet even after
+// several 4K images. Zero width denotes encoded bytes in a GLB bufferView.
+priv fn begin_map_record(mut g: Geometry3D, width: u32, height: u32) -> Map3D fails { Error } {
+    if g.map_count >= MAP_MAX_COUNT { fail err(ErrorKind.Io,"Scene3D supports at most $MAP_MAX_COUNT image sources") }
+    g.map_count += 1u32
+    g.maps.push(width)
+    g.maps.push(height)
+    Map3D { index: g.map_count }
+}
+
+/// Top-left origin, straight RGBA8 rows. UVs use the OBJ bottom-left convention.
+/// Use decode_image_rgba(...).rgba for file assets. Albedo is sRGB; normal,
+/// roughness and projector masks are linear data. Maps repeat with 16x anisotropic mip filtering.
+pub fn Geometry3D.image(mut g: Geometry3D, width: u32, height: u32, rgba: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_TEXELS || rgba.len != n*4 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA8 image dimensions")
+    }
+    append_map_u32_le(mut g, width, height, rgba, n)?
+}
+
+/// Tangent-space slopes in RG16Unorm, little-endian X then Y. A sample
+/// represents (2*R-1, 2*G-1, 1) in the normal-map frame. The GPU generates
+/// the mip chain at full component precision, never filtering byte planes.
+pub fn Geometry3D.slope_image16(mut g: Geometry3D, width: u32, height: u32, xy: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_TEXELS || xy.len != n*4 {
+        fail err(ErrorKind.Io,"invalid Scene3D RG16 slope dimensions")
+    }
+    // Width bit 16 is free in a 16K image record. A texel is still one word.
+    append_map_u32_le(mut g, width | MAP_SLOPE_BIT, height, xy, n)?
+}
+
+/// Unit tangent-space normals in RGBA16Unorm, little-endian R, G, B, A
+/// (8 bytes/texel). Keeps `Z` in the mip chain so Toksvig specular AA runs
+/// at full 16-bit precision without 8-bit staircase stepping on gentle slopes.
+pub fn Geometry3D.normal_image16(mut g: Geometry3D, width: u32, height: u32, rgba16: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_WIDE_TEXELS || rgba16.len != n*8 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA16 normal dimensions")
+    }
+    // Width bit 17 is free in a 16K image record (bit 16 is RG16 slope). A texel is two words.
+    append_map_u32_le(mut g, width | MAP_NORM16_BIT, height, rgba16, n * 2)?
+}
+
+/// Linear, finite, non-negative IEEE-754 binary16 RGBA (little-endian R, G, B, A,
+/// 8 bytes/texel; top-left origin, OBJ bottom-left UV). Sampled strictly as linear
+/// HDR (`RGBA16Float`) with 16x anisotropic mip filtering; values > 1.0 are preserved.
+pub fn Geometry3D.hdr_image16(mut g: Geometry3D, width: u32, height: u32, rgba16f: [u8]) -> Map3D fails { Error } {
+    let n = width.to_u64()*height.to_u64()
+    if n == 0 || width > MAP_MAX_DIM || height > MAP_MAX_DIM || n > MAP_MAX_WIDE_TEXELS || rgba16f.len != n*8 {
+        fail err(ErrorKind.Io,"invalid Scene3D RGBA16F image dimensions")
+    }
+    for k in 0..(n*4) {
+        let h = rgba16f[2*k].to_u32() | (rgba16f[2*k+1].to_u32() << 8)
+        if (h & 0x7c00u32) == 0x7c00u32 { fail err(ErrorKind.Io,"invalid Scene3D RGBA16F non-finite texel") }
+        if (h & 0x8000u32) != 0u32 && (h & 0x7fffu32) != 0u32 { fail err(ErrorKind.Io,"invalid Scene3D RGBA16F negative texel") }
+    }
+    // Width bit 18 is free in a 16K image record (bit 16: RG16 slope, bit 17: RGBA16 normal). Two words/texel.
+    append_map_u32_le(mut g, width | MAP_HDR16_BIT, height, rgba16f, n * 2)?
+}
+
+priv const MESH_INVALID_ID: u32 = 0xFFFF_FFFFu32
+priv const MESH_BANK_MAX: u64 = 0xFFFF_FFFF
+priv const VERTEX_PACK_CHUNK: u64 = 128
+
+@inline priv fn is_finite_f32_bits(x: f32) -> bool {
+    (x.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32
+}
+
+priv fn mesh3d_bounds_ok(nv: u64, ni: u64, g_verts: u64, g_indices: u64, g_spans: u64) -> bool {
+    nv > 0 && ni > 0 && ni % 3 == 0 && g_spans % 4 == 0 && g_verts % 8 == 0 &&
+        nv <= SPAN_COUNT_MASK.to_u64() && g_verts <= MESH_BANK_MAX - nv * 8 &&
+        ni <= MESH_BANK_MAX && g_indices <= MESH_BANK_MAX - ni && g_spans <= MESH_BANK_MAX - 4
+}
+
+@derive(Copy)
+priv enum MeshAttr {
+    PosX
+    PosY
+    PosZ
+    NormalX
+    NormalY
+    NormalZ
+    UvU
+    UvV
+}
+
+@derive(Copy)
+priv enum MeshFaultKind {
+    EmptyPositions
+    EmptyIndices
+    NonTriangleIndices { count: u64 }
+    NormalCount { got: u64, expected: u64 }
+    UvCount { got: u64, expected: u64 }
+    BankLimit { verts: u64, indices: u64 }
+    IndexOutOfBounds { index_pos: u64, value: u32, verts: u64 }
+    NonFinite { vertex: u64, attr: MeshAttr, value: f32 }
+}
+
+@derive(Copy)
+priv struct MeshFault {
+    slot: u64
+    kind: MeshFaultKind
+}
+
+priv fn mesh_attr_name(attr: MeshAttr) -> str {
+    match attr {
+        .PosX => "position.x"
+        .PosY => "position.y"
+        .PosZ => "position.z"
+        .NormalX => "normal.x"
+        .NormalY => "normal.y"
+        .NormalZ => "normal.z"
+        .UvU => "uv.u"
+        .UvV => "uv.v"
+    }
+}
+
+priv fn mesh_fault_detail(fault: MeshFault) -> str {
+    match fault.kind {
+        .EmptyPositions => "empty mesh (0 positions)"
+        .EmptyIndices => "empty index buffer (0 indices)"
+        .NonTriangleIndices { count } => "index count $count is not a multiple of 3"
+        .NormalCount { got, expected } => "normal count $got does not match $expected positions"
+        .UvCount { got, expected } => "uv count $got does not match $expected positions"
+        .BankLimit { verts, indices } => "geometry bank overflow or misalignment ($verts vertices, $indices indices)"
+        .IndexOutOfBounds { index_pos, value, verts } => "index[$index_pos]=$value out of bounds for $verts vertices"
+        .NonFinite { vertex, attr, value } => "non-finite ${mesh_attr_name(attr)} ($value) at vertex $vertex"
+    }
+}
+
+priv fn vertex_non_finite_attr(p: V3, nm: V3, uv: UV3D) -> Option<(MeshAttr, f32)> {
+    if !is_finite_f32_bits(p.x) { return .Some((.PosX, p.x)) }
+    if !is_finite_f32_bits(p.y) { return .Some((.PosY, p.y)) }
+    if !is_finite_f32_bits(p.z) { return .Some((.PosZ, p.z)) }
+    if !is_finite_f32_bits(nm.x) { return .Some((.NormalX, nm.x)) }
+    if !is_finite_f32_bits(nm.y) { return .Some((.NormalY, nm.y)) }
+    if !is_finite_f32_bits(nm.z) { return .Some((.NormalZ, nm.z)) }
+    if !is_finite_f32_bits(uv.u) { return .Some((.UvU, uv.u)) }
+    if !is_finite_f32_bits(uv.v) { return .Some((.UvV, uv.v)) }
+    .None
+}
+
+priv fn mesh3d_fault(g: Geometry3D, mesh: Mesh3D) -> Option<MeshFault> {
+    let slot = g.spans.len() / 4
+    let pos = mesh.positions.view_of()
+    let nrm = mesh.normals.view_of()
+    let uvs = mesh.uvs.view_of()
+    let idx = mesh.indices.view_of()
+    let n = pos.len
+    let ni = idx.len
+    if n == 0 { return .Some(MeshFault { slot, kind: .EmptyPositions }) }
+    if ni == 0 { return .Some(MeshFault { slot, kind: .EmptyIndices }) }
+    if ni % 3 != 0 { return .Some(MeshFault { slot, kind: .NonTriangleIndices { count: ni } }) }
+    if nrm.len != n { return .Some(MeshFault { slot, kind: .NormalCount { got: nrm.len, expected: n } }) }
+    if uvs.len != n { return .Some(MeshFault { slot, kind: .UvCount { got: uvs.len, expected: n } }) }
+    if !mesh3d_bounds_ok(n, ni, g.vertices.len(), g.indices.len(), g.spans.len()) {
+        return .Some(MeshFault { slot, kind: .BankLimit { verts: n, indices: ni } })
+    }
+    let n_lim = n.to_u32()
+    for j in 0..ni {
+        if idx[j] >= n_lim {
+            return .Some(MeshFault { slot, kind: .IndexOutOfBounds { index_pos: j, value: idx[j], verts: n } })
+        }
+    }
+    for i in 0..n {
+        if vertex_non_finite_attr(pos[i], nrm[i], uvs[i]) is .Some((attr, value)) {
+            return .Some(MeshFault { slot, kind: .NonFinite { vertex: i, attr, value } })
+        }
+    }
+    .None
+}
+
+priv fn mesh3d_valid(g: Geometry3D, mesh: Mesh3D) -> bool {
+    mesh3d_fault(g, mesh) is .None
+}
+
+priv fn append_interleaved_pose(mut out: Vec<f32>, pos: [V3], nrm: [V3], uvs: [UV3D]) {
+    let n = pos.len
+    out.reserve(n * 8)
+    let chunk: [f32; 1024] = [0.0f32; 1024]
+    let done: u64 = 0
+    while done < n {
+        let take = std.num.min<u64>(VERTEX_PACK_CHUNK, n - done)
+        for j in 0..take {
+            let i = done + j
+            let p = pos[i]; let nm = nrm[i]; let uv = uvs[i]
+            let o = j * 8
+            chunk[o] = p.x; chunk[o + 1] = p.y; chunk[o + 2] = p.z
+            chunk[o + 3] = nm.x; chunk[o + 4] = nm.y; chunk[o + 5] = nm.z
+            chunk[o + 6] = uv.u; chunk[o + 7] = uv.v
+        }
+        let at = out.len()
+        std.buf.copy_from_slice<f32>(mut out.items, at, chunk, 0, take * 8)
+        done += take
+    }
+}
+
+priv fn geometry_add_validated(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
+    let index = (g.spans.len() / 4).to_u32()
+    g.spans.reserve(4)
+    g.spans.push((g.vertices.len() / 8).to_u32())
+    g.spans.push(mesh.positions.len().to_u32())
+    g.spans.push(g.indices.len().to_u32())
+    g.spans.push(mesh.indices.len().to_u32())
+    append_interleaved_pose(mut g.vertices, mesh.positions.view_of(), mesh.normals.view_of(), mesh.uvs.view_of())
+    g.indices.append_move(move mesh.indices)
+    MeshId { index }
+}
+
+/// Append an indexed triangle mesh. Invalid meshes (empty, non-triangle indices, mismatched
+/// attribute lengths, out-of-bounds indices, non-finite attributes, or bank overflow/misalignment)
+/// leave `g`'s geometry streams untouched, record the rejection reason for validation/capture
+/// diagnostics, and return sentinel `MeshId { index: 0xFFFF_FFFF }`.
+pub fn Geometry3D.add(mut g: Geometry3D, move mesh: Mesh3D) -> MeshId {
+    if mesh3d_fault(g, mesh) is .Some(fault) {
+        g.last_rejection = .Some((fault.slot, mesh_fault_detail(fault)))
+        return MeshId { index: MESH_INVALID_ID }
+    }
+    geometry_add_validated(mut g, move mesh)
+}
+
+/// Two local vertex poses for one shutter. Supply the topology and UVs
+/// once, on `open`. The surface may split or merge between exposures:
+/// the endpoint correspondence is local to this one. Unlike a posed
+/// patch, this is immutable bank geometry and supports several meshes.
+/// The spatial integrator samples the same time for intersections,
+/// shading, lights and the camera. An empty normals slice keeps the
+/// original shading normals, useful for translating individual droplets.
+pub fn Geometry3D.shutter_mesh(mut g: Geometry3D, move open: Mesh3D, positions: [V3], normals: [V3]) -> MeshId fails { Error } {
+    let n = open.positions.len()
+    if mesh3d_fault(g, open) is .Some(fault) {
+        fail err(ErrorKind.Verify, "Scene3D: two poses must share one complete triangle mesh (${mesh_fault_detail(fault)})")
+    }
+    if positions.len != n || (normals.len != 0 && normals.len != n) ||
+       n > 268435455 || g.vertices.len() > MESH_BANK_MAX - n * 16 {
+        fail err(ErrorKind.Verify,"Scene3D: two poses must share one complete triangle mesh")
+    }
+    for i in 0..n {
+        let ep = positions[i]
+        if !is_finite_f32_bits(ep.x) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.x (${ep.x}) at vertex $i)")
+        }
+        if !is_finite_f32_bits(ep.y) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.y (${ep.y}) at vertex $i)")
+        }
+        if !is_finite_f32_bits(ep.z) {
+            fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite position.z (${ep.z}) at vertex $i)")
+        }
+    }
+    if normals.len != 0 {
+        for i in 0..n {
+            let en = normals[i]
+            if !is_finite_f32_bits(en.x) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.x (${en.x}) at vertex $i)")
+            }
+            if !is_finite_f32_bits(en.y) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.y (${en.y}) at vertex $i)")
+            }
+            if !is_finite_f32_bits(en.z) {
+                fail err(ErrorKind.Verify, "Scene3D: shutter endpoint poses must be finite (non-finite normal.z (${en.z}) at vertex $i)")
+            }
+        }
+    }
+    // Bit 31 of the local count is free: a bank has at most 2^32
+    // floats and every vertex occupies eight. Indices address one pose.
+    let index = (g.spans.len() / 4).to_u32()
+    g.spans.reserve(4)
+    g.spans.push((g.vertices.len() / 8).to_u32())
+    g.spans.push(n.to_u32() | SPAN_MOVING)
+    g.spans.push(g.indices.len().to_u32())
+    g.spans.push(open.indices.len().to_u32())
+    g.vertices.reserve(n * 16)
+    let open_nrm = open.normals.view_of()
+    let open_uvs = open.uvs.view_of()
+    append_interleaved_pose(mut g.vertices, open.positions.view_of(), open_nrm, open_uvs)
+    let close_nrm = if normals.len == 0 { open_nrm } else { normals }
+    append_interleaved_pose(mut g.vertices, positions, close_nrm, open_uvs)
+    g.indices.append_move(move open.indices)
+    MeshId { index }
+}
+
+pub fn Mesh3D.vertex(mut m: Mesh3D, p: V3, n: V3, u: f32, v: f32) {
+    m.positions.push(p)
+    m.normals.push(n)
+    m.uvs.push(UV3D { u, v })
+}
+pub fn Mesh3D.triangle(mut m: Mesh3D, a: u64, b: u64, c: u64) {
+    m.indices.push(a.to_u32())
+    m.indices.push(b.to_u32())
+    m.indices.push(c.to_u32())
+}

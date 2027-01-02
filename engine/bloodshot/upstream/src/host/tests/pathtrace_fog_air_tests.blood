@@ -1,0 +1,664 @@
+/// Hermetic GPU/CPU integration tests for extended `Fog` (sky-miss horizon melt,
+/// horizon sky blend, deterministic drifting/looping fBm) and extended `Air3D`
+/// (dual-lobe HG, height falloff, periodic drift, firefly cap, cone clipping).
+namespace bloodshot
+
+priv fn atmosphere_mean_rgb(px: [f32]) -> V3 {
+    let n = px.len() / 4
+    let r = 0.0f32
+    let g = 0.0f32
+    let b = 0.0f32
+    for i in 0..n {
+        r += px[i * 4]
+        g += px[i * 4 + 1]
+        b += px[i * 4 + 2]
+    }
+    let inv = 1.0 / n.to_f32()
+    v3(r * inv, g * inv, b * inv)
+}
+
+priv fn atmosphere_red_rmse(a: [f32], b: [f32]) -> f32 {
+    let n = a.len() / 4
+    let acc = 0.0f32
+    for i in 0..n {
+        let d = a[i * 4] - b[i * 4]
+        acc += d * d
+    }
+    std.f32.sqrt(acc / n.to_f32())
+}
+
+priv fn atmosphere_max_diff(a: [f32], b: [f32]) -> f32 {
+    let n = a.len() / 4
+    let best = 0.0f32
+    for i in 0..n {
+        for c in 0..3 {
+            let d = std.f32.abs(a[i * 4 + c] - b[i * 4 + c])
+            if d > best { best = d }
+        }
+    }
+    best
+}
+
+priv fn atmosphere_red_span(px: [f32]) -> f32 {
+    let n = px.len() / 4
+    let lo = px[0]
+    let hi = px[0]
+    for i in 1..n {
+        let v = px[i * 4]
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    hi - lo
+}
+
+priv fn atmosphere_fog_frame(
+    target: V3, fov: f32, wall_dist: f32, env: V3, zenith: V3, fog: Fog, size: u32,
+) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 0.0), target, focus_distance: 100.0, fov_y_deg: fov }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(73u64), spp: 2u32, bounces: 1u32, firefly_limit: 0.0,
+        environment: env, zenith, dome_power: 1.0, fog: fog.clone(),
+    })
+    let dark = Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, roughness: 1.0 }
+    if wall_dist > 0.0 {
+        let dir = target.unit()
+        let pos = dir.mul(wall_dist)
+        s.instance(panel, Transform3D.at(pos).scaled(200.0, 200.0, 1.0), dark)
+    } else {
+        // Keep one draw behind the camera so scenes without a fog record stay non-empty.
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 50.0)).scaled(0.1, 0.1, 1.0), dark)
+    }
+    trace_size(g, s, size, size)?
+}
+
+priv fn atmosphere_spot_beam(
+    eye_y: f32, spot_pos: V3, q: Trace3D, outer_deg: f32, occluded: bool, size: u32,
+) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, eye_y, 60.0), target: v3(0.0, eye_y, 0.0),
+        focus_distance: 60.0, fov_y_deg: 2.0,
+    }
+    s.begin(cam, q)
+    s.spot(panel, Spot3D {
+        center: spot_pos, aim: v3(0.0, 0.0, 0.0), width: 0.1, height: 0.1,
+        radiance: v3(200000.0, 200000.0, 200000.0), inner_deg: outer_deg * 0.5, outer_deg,
+    })
+    if occluded {
+        let blocker = Transform3D {
+            x: v3(0.0, 0.0, 4.0), y: v3(0.0, 4.0, 0.0), z: v3(1.0, 0.0, 0.0),
+            origin: v3(-5.0, 0.0, 0.0),
+        }
+        s.instance(panel, blocker, Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, roughness: 1.0 })
+    }
+    trace_size(g, s, size, size)?
+}
+
+priv fn atmosphere_point_beam(eye_y: f32, steps: u32, guided: bool) -> Vec<f32>
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, eye_y, 60.0), target: v3(0.0, eye_y, 0.0),
+        focus_distance: 60.0, fov_y_deg: 2.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(107u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+        air: Air3D { sigma_s: 0.01, distance: 120.0, steps, equiangular: guided, bilateral: false },
+    })
+    s.point_light(panel, PointLight3D {
+        position: v3(-10.0, 0.0, 0.0), intensity: v3(2000.0, 2000.0, 2000.0), softening2: 0.01,
+        direction: v3(1.0, 0.0, 0.0), inner_cos: 0.999, outer_cos: 0.996,
+    })
+    trace_size(g, s, 32u32, 32u32)?
+}
+
+priv fn atmosphere_phase_probe(spot_pos: V3, lobe_g: f32, lobe_weight: f32) -> f32
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 6.0), target: v3(0.0, 0.0, 0.0), focus_distance: 6.0, fov_y_deg: 3.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(59u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+        air: Air3D {
+            sigma_s: 0.04, distance: 12.0, g: 0.85, steps: 32u32,
+            equiangular: true, bilateral: false, lobe_g, lobe_weight,
+        },
+    })
+    s.spot(panel, Spot3D {
+        center: spot_pos, aim: v3(0.0, 0.0, 0.0), width: 0.1, height: 0.1,
+        radiance: v3(2000.0, 2000.0, 2000.0), inner_deg: 8.0, outer_deg: 16.0,
+    })
+    let px = trace_size(g, s, 16u32, 16u32)?
+    atmosphere_mean_rgb(px.view_of()).x
+}
+
+priv fn atmosphere_extinction_at(y: f32, fog: Fog, sigma_a: f32, falloff: f32, base_y: f32, emit: f32) -> V3
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, y, 10.0), target: v3(0.0, y, 0.0), focus_distance: 10.0, fov_y_deg: 1.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(61u64), spp: 2u32, bounces: 1u32, firefly_limit: 0.0, fog: fog.clone(),
+        air: Air3D { sigma_a, distance: 20.0, steps: 8u32, height_falloff: falloff, base_y },
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, y, 0.0)).scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, roughness: 1.0, emission: v3(emit, emit, emit) })
+    let px = trace_size(g, s, 8u32, 8u32)?
+    atmosphere_mean_rgb(px.view_of())
+}
+
+priv fn atmosphere_rejects(q: Trace3D, needle: str) -> bool needs { Host } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 10.0 }
+    s.begin(cam, q)
+    s.instance(panel, Transform3D {}, Material3D {})
+    try {
+        let _ = trace_size(g, s, 4u32, 4u32)?
+        false
+    } catch {
+        Error { detail, .. } => detail.contains(needle)
+    }
+}
+
+test "bloodshot.gpu: default Fog and Air3D emit no DRAW_KIND_FOG and stay bit-identical" {
+    provide { Host } {
+        let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 10.0 }
+        let s = Scene3D {}
+        s.begin(cam, Trace3D {})
+        assert s.params.len() == CAM_WORDS
+
+        let s_ext = Scene3D {}
+        s_ext.begin(cam, Trace3D { air: Air3D { height_falloff: 0.25 } })
+        assert s_ext.params.len() == CAM_WORDS + INST_WORDS
+        assert s_ext.params[CAM_WORDS + INST_KIND] == DRAW_KIND_FOG
+
+        let a = atmosphere_fog_frame(v3(0.0, 0.0, -100.0), 2.0, 100.0, v3(0.1, 0.2, 0.3), v3(0.0, 0.0, 0.0), Fog {}, 8u32)?
+        let b = atmosphere_fog_frame(v3(0.0, 0.0, -100.0), 2.0, 100.0, v3(0.1, 0.2, 0.3), v3(0.0, 0.0, 0.0),
+            Fog { density: 0.0, sky_distance_m: 200.0, variation: 0.8 }, 8u32)?
+        for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+    }
+}
+
+test "bloodshot.gpu: Fog sky_distance_m, sky_blend, and looping heterogeneous variation" {
+    provide { Host } {
+        let zero = v3(0.0, 0.0, 0.0)
+        let col = v3(0.4, 0.5, 0.7)
+        let sky = v3(0.1, 0.2, 0.3)
+        // sky_distance_m == 0 leaves escaping sky rays untouched.
+        let untouched = atmosphere_mean_rgb(atmosphere_fog_frame(
+            v3(0.0, 0.0, -200.0), 0.5, 0.0, sky, zero, Fog { density: 0.005, color: col }, 8u32)?.view_of())
+        assert untouched.sub(sky).length() < 0.002
+
+        // sky_distance_m > 0 matches exact 1 - exp(-density * sky_distance_m) and a dark wall at that distance.
+        let mfog = Fog { density: 0.005, color: col, sky_distance_m: 200.0 }
+        let miss = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 0.5, 0.0, zero, zero, mfog, 8u32)?.view_of())
+        let wall = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 0.5, 200.0, zero, zero, mfog, 8u32)?.view_of())
+        let want_op = 1.0 - std.f32.exp(-1.0)
+        assert miss.sub(col.mul(want_op)).length() < 0.003
+        assert miss.sub(wall).length() < 0.003
+
+        // With height_falloff > 0, a horizontal sky ray is much foggier than a steep upward ray.
+        let hfog = Fog { density: 0.008, height_falloff: 0.04, base_y: 0.0, color: col, sky_distance_m: 250.0 }
+        let horiz = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 0.5, 0.0, zero, zero, hfog, 8u32)?.view_of())
+        let steep = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 200.0, -40.0), 0.5, 0.0, zero, zero, hfog, 8u32)?.view_of())
+        assert horiz.x > 0.30 && steep.x < horiz.x * 0.35
+
+        // sky_blend mixes color toward horizon-clamped environment + zenith.
+        let env = v3(0.0, 0.6, 0.2)
+        let zen = v3(0.0, 0.0, 0.8)
+        let bfog = Fog { density: 0.08, color: v3(0.8, 0.0, 0.0), sky_distance_m: 200.0, sky_blend: 0.5 }
+        let down = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, -40.0, -200.0), 0.5, 0.0, env, zen, bfog, 8u32)?.view_of())
+        let up = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 200.0, -200.0), 0.5, 0.0, env, zen, bfog, 8u32)?.view_of())
+        assert down.sub(v3(0.4, 0.3, 0.1)).length() < 0.005
+        assert up.z > down.z + 0.20
+
+        // Heterogeneous variation: spatial spread, bit-exact replay, drift, and exact periodic loop.
+        let v0 = atmosphere_fog_frame(v3(0.0, 0.0, -150.0), 50.0, 0.0, zero, zero,
+            Fog { density: 0.015, color: v3(0.6, 0.6, 0.6), sky_distance_m: 150.0, variation: 0.9, frequency: 0.03, time_s: 0.0, loop_hz: 0.25 }, 16u32)?
+        let v0_again = atmosphere_fog_frame(v3(0.0, 0.0, -150.0), 50.0, 0.0, zero, zero,
+            Fog { density: 0.015, color: v3(0.6, 0.6, 0.6), sky_distance_m: 150.0, variation: 0.9, frequency: 0.03, time_s: 0.0, loop_hz: 0.25 }, 16u32)?
+        let v_mid = atmosphere_fog_frame(v3(0.0, 0.0, -150.0), 50.0, 0.0, zero, zero,
+            Fog { density: 0.015, color: v3(0.6, 0.6, 0.6), sky_distance_m: 150.0, variation: 0.9, frequency: 0.03, time_s: 2.0, loop_hz: 0.25 }, 16u32)?
+        let v_end = atmosphere_fog_frame(v3(0.0, 0.0, -150.0), 50.0, 0.0, zero, zero,
+            Fog { density: 0.015, color: v3(0.6, 0.6, 0.6), sky_distance_m: 150.0, variation: 0.9, frequency: 0.03, time_s: 4.0, loop_hz: 0.25 }, 16u32)?
+        assert atmosphere_red_span(v0.view_of()) > 0.01
+        for i in 0..v0.len() { assert v0[i].to_bits() == v0_again[i].to_bits() }
+        assert atmosphere_max_diff(v0.view_of(), v_mid.view_of()) > 0.005
+        assert atmosphere_max_diff(v0.view_of(), v_end.view_of()) < 1.0e-4
+    }
+}
+
+test "bloodshot.gpu: Air3D dual-lobe HG, height_falloff, loop_hz, and firefly_limit" {
+    provide { Host } {
+        // Dual-lobe HG boosts 90-degree side scatter while keeping forward scatter strong.
+        let side_def = atmosphere_phase_probe(v3(-4.0, 0.0, 0.0), 0.0, 0.0)?
+        let side_zero_w = atmosphere_phase_probe(v3(-4.0, 0.0, 0.0), -0.3, 0.0)?
+        let side_dual = atmosphere_phase_probe(v3(-4.0, 0.0, 0.0), -0.3, 0.35)?
+        let fwd_dual = atmosphere_phase_probe(v3(-0.8, 0.0, -4.0), -0.3, 0.35)?
+        assert side_def > 0.0 && std.f32.abs(side_zero_w - side_def) < 1.0e-4
+        assert side_dual > side_def * 2.0
+        assert fwd_dual > side_dual * 5.0
+
+        // height_falloff + base_y weakens extinction above base_y and keeps fog off when fog.density == 0.
+        let below = atmosphere_extinction_at(0.0, Fog {}, 0.2, 0.5, 2.0, 1.0)?
+        let at_base = atmosphere_extinction_at(2.0, Fog {}, 0.2, 0.5, 2.0, 1.0)?
+        let high = atmosphere_extinction_at(10.0, Fog {}, 0.2, 0.5, 2.0, 1.0)?
+        assert std.f32.abs(below.x - at_base.x) < 0.005
+        assert at_base.x < 0.20 && high.x > 0.90
+        let fog_off = atmosphere_extinction_at(0.0, Fog { density: 0.0, color: v3(1.0, 0.0, 0.0), sky_distance_m: 100.0 }, 0.0, 0.5, 0.0, 0.0)?
+        assert fog_off.length() < 1.0e-5
+
+        // Air3D.loop_hz wraps seamlessly from t = 0 to t = 1 / loop_hz and differs at half period.
+        let l0 = atmosphere_spot_beam(0.0, v3(-4.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.03, distance: 80.0, variation: 0.85, frequency: 1.2, steps: 16u32, bilateral: false, time_s: 0.0, loop_hz: 0.25 },
+        }, 12.0, false, 16u32)?
+        let l_mid = atmosphere_spot_beam(0.0, v3(-4.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.03, distance: 80.0, variation: 0.85, frequency: 1.2, steps: 16u32, bilateral: false, time_s: 2.0, loop_hz: 0.25 },
+        }, 12.0, false, 16u32)?
+        let l_end = atmosphere_spot_beam(0.0, v3(-4.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.03, distance: 80.0, variation: 0.85, frequency: 1.2, steps: 16u32, bilateral: false, time_s: 4.0, loop_hz: 0.25 },
+        }, 12.0, false, 16u32)?
+        assert atmosphere_max_diff(l0.view_of(), l_end.view_of()) < 1.0e-4
+        assert atmosphere_max_diff(l0.view_of(), l_mid.view_of()) > 1.0e-4
+
+        // Air3D.firefly_limit caps extreme shafts and stays finite and non-negative under variation = 1.0.
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 6.0 }
+        let s_raw = Scene3D {}
+        s_raw.begin(cam, Trace3D {
+            sample_key: .Some(131u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.35, distance: 10.0, variation: 1.0, frequency: 2.5, steps: 8u32, bilateral: false },
+        })
+        s_raw.point_light(panel, PointLight3D { position: v3(0.05, 0.0, 0.0), intensity: v3(50000.0, 50000.0, 50000.0), softening2: 0.0001 })
+        let raw_px = trace_size(g, s_raw, 16u32, 16u32)?
+        let s_cap = Scene3D {}
+        s_cap.begin(cam, Trace3D {
+            sample_key: .Some(131u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.35, distance: 10.0, variation: 1.0, frequency: 2.5, steps: 8u32, bilateral: false, firefly_limit: .Some(2.0) },
+        })
+        s_cap.point_light(panel, PointLight3D { position: v3(0.05, 0.0, 0.0), intensity: v3(50000.0, 50000.0, 50000.0), softening2: 0.0001 })
+        let cap_px = trace_size(g, s_cap, 16u32, 16u32)?
+        let raw_max = 0.0f32
+        let cap_max = 0.0f32
+        for i in 0..(cap_px.len() / 4) {
+            if raw_px[i * 4] > raw_max { raw_max = raw_px[i * 4] }
+            let v = cap_px[i * 4]
+            assert std.f32.is_finite(v) && v >= 0.0
+            if v > cap_max { cap_max = v }
+        }
+        assert raw_max > 20.0 && cap_max <= 2.02
+    }
+}
+
+test "bloodshot.gpu: cone-interval clipping on narrow Spot3D and coned PointLight3D" {
+    provide { Host } {
+        let dense = atmosphere_spot_beam(0.0, v3(-10.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.01, distance: 120.0, steps: 192u32, equiangular: true, bilateral: false },
+        }, 5.0, false, 32u32)?
+        let clipped = atmosphere_spot_beam(0.0, v3(-10.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.01, distance: 120.0, steps: 8u32, equiangular: true, bilateral: false },
+        }, 5.0, false, 32u32)?
+        let unguided = atmosphere_spot_beam(0.0, v3(-10.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.01, distance: 120.0, steps: 8u32, equiangular: false, bilateral: false },
+        }, 5.0, false, 32u32)?
+        let m_dense = atmosphere_mean_rgb(dense.view_of()).x
+        let m_clip = atmosphere_mean_rgb(clipped.view_of()).x
+        assert m_dense > 0.001 && std.f32.abs(m_clip - m_dense) / m_dense < 0.05
+        let err_clip = atmosphere_red_rmse(clipped.view_of(), dense.view_of())
+        let err_raw = atmosphere_red_rmse(unguided.view_of(), dense.view_of())
+        assert err_raw > 0.0 && err_clip < err_raw * 0.25
+
+        let shadowed = atmosphere_spot_beam(0.0, v3(-10.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.01, distance: 120.0, steps: 8u32, equiangular: true, bilateral: false },
+        }, 5.0, true, 16u32)?
+        assert atmosphere_mean_rgb(shadowed.view_of()).x < 1.0e-6
+
+        let outside = atmosphere_spot_beam(10.0, v3(-10.0, 0.0, 0.0), Trace3D {
+            sample_key: .Some(101u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+            air: Air3D { sigma_s: 0.01, distance: 120.0, steps: 8u32, equiangular: true, bilateral: false },
+        }, 5.0, false, 16u32)?
+        for i in 0..(outside.len() / 4) { assert outside[i * 4] == 0.0 }
+
+        let p_dense = atmosphere_point_beam(0.0, 192u32, true)?
+        let p_clip = atmosphere_point_beam(0.0, 8u32, true)?
+        let p_raw = atmosphere_point_beam(0.0, 8u32, false)?
+        let pm_dense = atmosphere_mean_rgb(p_dense.view_of()).x
+        let pm_clip = atmosphere_mean_rgb(p_clip.view_of()).x
+        assert pm_dense > 0.001 && std.f32.abs(pm_clip - pm_dense) / pm_dense < 0.05
+        assert atmosphere_red_rmse(p_clip.view_of(), p_dense.view_of()) < atmosphere_red_rmse(p_raw.view_of(), p_dense.view_of()) * 0.25
+        let p_out = atmosphere_point_beam(10.0, 8u32, true)?
+        for i in 0..(p_out.len() / 4) { assert p_out[i * 4] == 0.0 }
+    }
+}
+
+test "bloodshot.gpu: host validation rejects invalid extended Fog and Air3D fields" {
+    provide { Host } {
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, sky_distance_m: -1.0 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, sky_blend: 1.1 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, variation: 1.1 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, frequency: 0.0 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, frequency: -0.1 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, loop_hz: -0.5 } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, max_distance_m: .Some(0.0) } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, max_distance_m: .Some(-1.0) } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, fog: Fog { density: 0.01, max_distance_m: .Some(0.0 / 0.0) } }, "fog")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { lobe_g: 1.0 } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { lobe_g: -1.0 } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { lobe_weight: 1.1 } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { height_falloff: -0.1 } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { loop_hz: -0.1 } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { firefly_limit: .Some(0.0) } }, "air")
+        assert atmosphere_rejects(Trace3D { spp: 1u32, bounces: 1u32, air: Air3D { firefly_limit: .Some(-1.0) } }, "air")
+
+        // CPU verifier accepts valid extended Fog (including negative time_s) and Air3D records.
+        let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 45.0 }
+        let ok_s = Scene3D {}
+        ok_s.begin(cam, Trace3D {
+            fog: Fog { density: 0.01, sky_distance_m: 500.0, sky_blend: 0.7, variation: 0.6, frequency: 0.02, time_s: -3.5, loop_hz: 0.1 },
+            air: Air3D { sigma_s: 0.002, g: 0.78, lobe_g: -0.25, lobe_weight: 0.35, height_falloff: 0.03, base_y: -2.0, loop_hz: 0.1, firefly_limit: .Some(12.0) },
+        })
+        check_scene3d_materials(ok_s, 0u64)?
+
+        let bad_s = Scene3D {}
+        bad_s.begin(cam, Trace3D { fog: Fog { density: 0.01, frequency: 0.0 } })
+        let rejected = try { check_scene3d_materials(bad_s, 0u64)?; false } catch {
+            Error { detail, .. } => detail.contains("fog")
+        }
+        assert rejected
+
+        let bad_max = Scene3D {}
+        bad_max.begin(cam, Trace3D { fog: Fog { density: 0.01, max_distance_m: .Some(-2.0) } })
+        let max_rejected = try { check_scene3d_materials(bad_max, 0u64)?; false } catch {
+            Error { detail, .. } => detail.contains("fog")
+        }
+        assert max_rejected
+    }
+}
+
+test "bloodshot.gpu: Fog max_distance_m caps distant geometry and sky_distance_m without affecting nearer hits" {
+    provide { Host } {
+        let fwd = v3(0.0, 0.0, -100.0)
+        let zero = v3(0.0, 0.0, 0.0)
+        let col = v3(0.8, 0.4, 0.2)
+        let bounded = Fog { density: 0.01, color: col, max_distance_m: .Some(50.0) }
+        let unbounded = Fog { density: 0.01, color: col }
+        let near_b = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 20.0, zero, zero, bounded, 4u32)?.view_of())
+        let near_u = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 20.0, zero, zero, unbounded, 4u32)?.view_of())
+        let at_cap = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 50.0, zero, zero, unbounded, 4u32)?.view_of())
+        let far_b = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 200.0, zero, zero, bounded, 4u32)?.view_of())
+        let far_u = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 200.0, zero, zero, unbounded, 4u32)?.view_of())
+        assert near_b.sub(near_u).length() < 1.0e-5
+        assert far_b.sub(at_cap).length() < 1.0e-4
+        assert far_u.x > far_b.x * 1.8
+
+        // max_distance_m <= start_m produces zero fog.
+        let empty = atmosphere_mean_rgb(atmosphere_fog_frame(
+            fwd, 1.0, 200.0, zero, zero,
+            Fog { density: 0.05, start_m: 60.0, color: col, max_distance_m: .Some(50.0) }, 4u32)?.view_of())
+        assert empty.length() == 0.0
+
+        // sky_distance_m == 0 leaves escaping sky untouched; sky_distance_m > max_distance_m clamps to max_distance_m.
+        // Tolerance 5e-4 accommodates Metal RGBA16Float output quantization (~1.1e-4 at 0.9).
+        let sky = v3(0.1, 0.2, 0.9)
+        let sky_clear = atmosphere_mean_rgb(atmosphere_fog_frame(fwd, 1.0, 0.0, sky, zero, bounded, 4u32)?.view_of())
+        assert sky_clear.sub(sky).length() < 5.0e-4
+        let sky_cap = atmosphere_mean_rgb(atmosphere_fog_frame(
+            fwd, 1.0, 0.0, zero, zero,
+            Fog { density: 0.01, color: col, sky_distance_m: 200.0, max_distance_m: .Some(50.0) }, 4u32)?.view_of())
+        assert sky_cap.sub(at_cap).length() < 5.0e-4
+    }
+}
+
+test "bloodshot.gpu: sheer-fabric crossing beyond Fog.max_distance_m does not double-integrate fog" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let col = v3(0.8, 0.4, 0.2)
+        let zero = v3(0.0, 0.0, 0.0)
+        let cam = Camera3D { eye: zero, target: v3(0.0, 0.0, -100.0), focus_distance: 100.0, fov_y_deg: 1.0 }
+        let at_cap = atmosphere_mean_rgb(atmosphere_fog_frame(
+            v3(0.0, 0.0, -100.0), 1.0, 50.0, zero, zero, Fog { density: 0.01, color: col }, 4u32)?.view_of())
+        let sheer = Material3D {
+            albedo: zero, roughness: 1.0, base_ior: 1.0, specular_weight: 0.0,
+            weave: Weave { cover_warp: 0.2, cover_weft: 0.2 },
+        }
+        let black = Material3D { albedo: zero, roughness: 1.0, base_ior: 1.0, specular_weight: 0.0 }
+
+        // Black sheer curtain at 80 m (> max_distance_m = 50 m) in front of a black wall at 200 m:
+        // both yarn hits and gap-transmitted rays must accumulate fog only over [0, 50].
+        let sw = Scene3D {}
+        sw.begin(cam, Trace3D {
+            sample_key: .Some(411u64), spp: 32u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0,
+            fog: Fog { density: 0.01, color: col, max_distance_m: .Some(50.0) },
+        })
+        sw.instance(panel, Transform3D.at(v3(0.0, 0.0, -80.0)).scaled(40.0, 40.0, 1.0), sheer.clone())
+        sw.instance(panel, Transform3D.at(v3(0.0, 0.0, -200.0)).scaled(80.0, 80.0, 1.0), black)
+        let wall_rgb = atmosphere_mean_rgb(trace_size(g, sw, 4u32, 4u32)?.view_of())
+        assert wall_rgb.sub(at_cap).length() < 5.0e-4
+
+        // Same sheer curtain at 80 m with escaping rays and sky_distance_m = 200 m.
+        let sm = Scene3D {}
+        sm.begin(cam, Trace3D {
+            sample_key: .Some(412u64), spp: 32u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0,
+            fog: Fog { density: 0.01, color: col, sky_distance_m: 200.0, max_distance_m: .Some(50.0) },
+        })
+        sm.instance(panel, Transform3D.at(v3(0.0, 0.0, -80.0)).scaled(40.0, 40.0, 1.0), sheer)
+        let miss_rgb = atmosphere_mean_rgb(trace_size(g, sm, 4u32, 4u32)?.view_of())
+        assert miss_rgb.sub(at_cap).length() < 5.0e-4
+    }
+}
+
+priv fn ground_fog_frame(
+    eye: V3, target: V3, fov: f32, fog: Fog, width: u32, height: u32,
+) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye, target, focus_distance: 100.0, fov_y_deg: fov }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(73u64), spp: 1u32, bounces: 1u32, firefly_limit: 0.0,
+        environment: v3(0.0, 0.0, 0.0), zenith: v3(0.0, 0.0, 0.0), dome_power: 1.0, fog: fog.clone(),
+    })
+    let dark = Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, roughness: 1.0 }
+    let floor = Transform3D {
+        x: v3(4000.0, 0.0, 0.0), y: v3(0.0, 0.0, -4000.0), z: v3(0.0, 1.0, 0.0),
+        origin: v3(0.0, 0.0, 0.0),
+    }
+    s.instance(panel, floor, dark)
+    trace_size(g, s, width, height)?
+}
+
+test "bloodshot.gpu: Fog variation with height_falloff converges smoothly and reaches distant layers" {
+    provide { Host } {
+        let white = v3(1.0, 1.0, 1.0)
+        let zero = v3(0.0, 0.0, 0.0)
+
+        // 1. Small variation over a thin exponential ground layer converges to variation = 0
+        // with no concentric rings or opacity loss.
+        let thin0 = ground_fog_frame(v3(0.0, 18.0, 0.0), v3(0.0, 0.0, -20.0), 50.0,
+            Fog { density: 0.2, height_falloff: 2.0, color: white }, 16u32, 256u32)?
+        let thin1 = ground_fog_frame(v3(0.0, 18.0, 0.0), v3(0.0, 0.0, -20.0), 50.0,
+            Fog { density: 0.2, height_falloff: 2.0, color: white, variation: 0.001 }, 16u32, 256u32)?
+        let max_rel = 0.0f32
+        let max_abs = 0.0f32
+        for i in 0..(thin0.len() / 4) {
+            let a = thin0[i * 4]
+            let b = thin1[i * 4]
+            assert std.f32.is_finite(b) && b >= 0.0
+            let ad = std.f32.abs(b - a)
+            if ad > max_abs { max_abs = ad }
+            if a > 1.0e-6 && ad / a > max_rel { max_rel = ad / a }
+        }
+        assert max_rel < 0.005 && max_abs < 0.001
+
+        // 2. Elevated camera 100 m from the ground layer keeps drifting banks past max(40, 6 / density)
+        // and shows no hard cutoff arc when start_m shifts the start of integration to 60 m.
+        let eye = v3(0.0, 60.0, 80.0)
+        let far0 = ground_fog_frame(eye, zero, 45.0,
+            Fog { density: 0.15, height_falloff: 0.5, color: white }, 16u32, 256u32)?
+        let far1 = ground_fog_frame(eye, zero, 45.0,
+            Fog { density: 0.15, height_falloff: 0.5, color: white, variation: 1.0 }, 16u32, 256u32)?
+        let far1_again = ground_fog_frame(eye, zero, 45.0,
+            Fog { density: 0.15, height_falloff: 0.5, color: white, variation: 1.0 }, 16u32, 256u32)?
+        let shifted0 = ground_fog_frame(eye, zero, 45.0,
+            Fog { density: 0.15, height_falloff: 0.5, start_m: 60.0, color: white }, 16u32, 256u32)?
+        let shifted1 = ground_fog_frame(eye, zero, 45.0,
+            Fog { density: 0.15, height_falloff: 0.5, start_m: 60.0, color: white, variation: 1.0 }, 16u32, 256u32)?
+        for i in 0..far1.len() { assert far1[i].to_bits() == far1_again[i].to_bits() }
+
+        let diff_all = 0u64
+        let diff_far = 0u64
+        let diff_shift_far = 0u64
+        let max_far = 0.0f32
+        let max_shift_far = 0.0f32
+        let max_shift_vs_zero = 0.0f32
+        let max_jump = 0.0f32
+        for r in 0u64..256u64 {
+            let idx = (r * 16u64 + 8u64) * 4u64
+            let d0 = std.f32.abs(far1[idx] - far0[idx])
+            let ds = std.f32.abs(shifted1[idx] - shifted0[idx])
+            let dv = std.f32.abs(shifted1[idx] - far1[idx])
+            assert std.f32.is_finite(far1[idx]) && std.f32.is_finite(shifted1[idx])
+            if d0 > 1.0e-4 { diff_all += 1 }
+            if r < 100u64 && d0 > 1.0e-4 { diff_far += 1 }
+            if r < 100u64 && d0 > max_far { max_far = d0 }
+            if r < 100u64 && ds > 1.0e-4 { diff_shift_far += 1 }
+            if r < 100u64 && ds > max_shift_far { max_shift_far = ds }
+            if r < 100u64 && dv > max_shift_vs_zero { max_shift_vs_zero = dv }
+            if r > 100u64 && r < 160u64 {
+                let j = std.f32.abs(shifted1[idx] - shifted1[((r - 1u64) * 16u64 + 8u64) * 4u64])
+                if j > max_jump { max_jump = j }
+            }
+        }
+        assert diff_all >= 200u64 && diff_far >= 80u64 && max_far > 0.1
+        assert diff_shift_far >= 80u64 && max_shift_far > 0.1
+        assert max_shift_vs_zero < 0.005 && max_jump < 0.035
+
+        // 3. Coastal fog, horizontal (dy == 0), upward (dy > 0), and thick-tail (tau > 12) rays
+        // stay finite, non-negative, deterministic, and converge as variation -> 0.
+        let coast_a = ground_fog_frame(v3(0.0, 6.0, 0.0), v3(0.0, 6.0, -100.0), 50.0,
+            Fog { density: 0.012, height_falloff: 0.08, color: white, sky_distance_m: 500.0, variation: 0.6, time_s: 1.5 }, 32u32, 32u32)?
+        let coast_b = ground_fog_frame(v3(0.0, 6.0, 0.0), v3(0.0, 6.0, -100.0), 50.0,
+            Fog { density: 0.012, height_falloff: 0.08, color: white, sky_distance_m: 500.0, variation: 0.6, time_s: 1.5 }, 32u32, 32u32)?
+        for i in 0..coast_a.len() {
+            assert std.f32.is_finite(coast_a[i]) && coast_a[i] >= 0.0
+            assert coast_a[i].to_bits() == coast_b[i].to_bits()
+        }
+        assert atmosphere_red_span(coast_a.view_of()) > 0.05
+
+        let h0 = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 0.2, 0.0, zero, zero,
+            Fog { density: 0.008, height_falloff: 0.2, color: white, sky_distance_m: 200.0 }, 8u32)?.view_of()).x
+        let h1 = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 0.2, 0.0, zero, zero,
+            Fog { density: 0.008, height_falloff: 0.2, color: white, sky_distance_m: 200.0, variation: 0.001 }, 8u32)?.view_of()).x
+        assert std.f32.is_finite(h1) && std.f32.abs(h1 - h0) / h0 < 0.005
+
+        let u0 = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 200.0, -40.0), 0.2, 0.0, zero, zero,
+            Fog { density: 0.1, height_falloff: 0.5, color: white, sky_distance_m: 400.0 }, 8u32)?.view_of()).x
+        let u1 = atmosphere_mean_rgb(atmosphere_fog_frame(v3(0.0, 200.0, -40.0), 0.2, 0.0, zero, zero,
+            Fog { density: 0.1, height_falloff: 0.5, color: white, sky_distance_m: 400.0, variation: 0.001 }, 8u32)?.view_of()).x
+        assert std.f32.is_finite(u1) && std.f32.abs(u1 - u0) / u0 < 0.005
+
+        let thick = atmosphere_fog_frame(v3(0.0, 0.0, -200.0), 30.0, 0.0, zero, zero,
+            Fog { density: 0.2, color: white, sky_distance_m: 200.0, variation: 1.0 }, 8u32)?
+        for i in 0..thick.len() { assert std.f32.is_finite(thick[i]) && thick[i] >= 0.0 }
+    }
+}
+
+priv fn atmosphere_pixel_rgb(px: [f32], width: u64, x: u64, y: u64) -> V3 {
+    let i = (y * width + x) * 4u64
+    v3(px[i], px[i + 1u64], px[i + 2u64])
+}
+
+priv fn mist_sky_blend_frame(env: V3, sky_blend: f32, blue_hdri: bool) -> Vec<f32>
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let hdri = Environment3D {}
+    if blue_hdri {
+        let b = std.bytes.Bytes.new()
+        b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 8 +X 16\n")
+        for _i in 0..128 { b.push_bytes([0u8, 0u8, 128u8, 129u8]) }
+        hdri = Environment3D { image: g.hdr(b.view_of())? }
+    }
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 6.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 6.0, fov_y_deg: 45.0,
+    }
+    let fog = Fog {
+        density: 0.12, color: v3(1.0, 0.12, 0.08),
+        sky_distance_m: 60.0, sky_blend,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(73u64), spp: 32u32, bounces: 1u32,
+        denoise_passes: 0u32, firefly_limit: 0.0,
+        environment: env, zenith: v3(0.0, 0.0, 0.0), dome_power: 1.0, hdri, fog,
+    })
+    let dark = Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, roughness: 1.0 }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -14.0)).scaled(200.0, 200.0, 1.0), dark)
+    let puff = Mist3D { extinction: v3(40.0, 40.0, 40.0), source: v3(0.0, 0.0, 0.0) }
+    s.mist(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(1.2, 1.2, 1.0), puff)
+    trace_size(g, s, 32u32, 32u32)?
+}
+
+test "bloodshot.gpu: Mist3D front fog blends toward horizon sky with Fog.sky_blend" {
+    provide { Host } {
+        let fog_col = v3(1.0, 0.12, 0.08)
+        let sky = v3(0.05, 0.35, 1.4)
+        let zero = v3(0.0, 0.0, 0.0)
+        let fop = 1.0 - std.f32.exp(-0.12 * 6.0)
+
+        let b0 = mist_sky_blend_frame(sky, 0.0, false)?
+        let b0_dark = mist_sky_blend_frame(zero, 0.0, false)?
+        let b5 = mist_sky_blend_frame(sky, 0.5, false)?
+        let b1 = mist_sky_blend_frame(sky, 1.0, false)?
+        let h1 = mist_sky_blend_frame(zero, 1.0, true)?
+
+        let c0 = atmosphere_pixel_rgb(b0.view_of(), 32u64, 16u64, 16u64)
+        let c5 = atmosphere_pixel_rgb(b5.view_of(), 32u64, 16u64, 16u64)
+        let c1 = atmosphere_pixel_rgb(b1.view_of(), 32u64, 16u64, 16u64)
+        let k0 = atmosphere_pixel_rgb(b0.view_of(), 32u64, 2u64, 2u64)
+        let k1 = atmosphere_pixel_rgb(b1.view_of(), 32u64, 2u64, 2u64)
+        let hc = atmosphere_pixel_rgb(h1.view_of(), 32u64, 16u64, 16u64)
+        let hd = atmosphere_pixel_rgb(h1.view_of(), 32u64, 16u64, 19u64)
+
+        // sky_blend == 0 ignores the sky dome and stays bit-identical.
+        for i in 0..b0.len() { assert b0[i].to_bits() == b0_dark[i].to_bits() }
+
+        // Background corner outside the mist flips from fog red to sky blue.
+        assert k0.x > 0.85 && k0.z < 0.12
+        assert k1.x < 0.10 && k1.z > 1.20
+
+        // Opaque dark mist center receives front fog at t_mid = 6 m mixed by sky_blend.
+        let want0 = fog_col.mul(fop)
+        let want5 = fog_col.mul(0.5).add(sky.mul(0.5)).mul(fop)
+        let want1 = sky.mul(fop)
+        assert c0.sub(want0).length() < 0.005
+        assert c5.sub(want5).length() < 0.005
+        assert c1.sub(want1).length() < 0.005
+
+        // HDRI dome (including below-horizon 5-tap azimuthal blur at y = 19) blends into mist fog.
+        let want_hdr = v3(0.0, 0.0, 1.0).mul(fop)
+        assert hc.sub(want_hdr).length() < 0.015
+        assert hd.sub(want_hdr).length() < 0.02
+    }
+}

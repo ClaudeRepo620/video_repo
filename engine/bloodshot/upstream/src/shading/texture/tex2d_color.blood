@@ -1,0 +1,540 @@
+/// `Color2D` and `Slope2D` constructors, conversions, uploads, and per-pixel ops (`tex2d.blood`).
+namespace bloodshot
+
+// ── Color2D ──────────────────────────────────────────────────────────────────
+
+/// Allocate a `w x h` linear RGBA image filled with `(0, 0, 0, 0)`.
+pub fn Color2D.zeros(w: u32, h: u32) -> Color2D { Color2D.fill(w, h, Rgba2D { a: 0.0f32 }) }
+/// Allocate a `w x h` linear RGBA image filled with `c`.
+pub fn Color2D.fill(w: u32, h: u32, c: Rgba2D) -> Color2D {
+    let n = tex2d_count(w, h)
+    Color2D { w, h, r: Vec.filled<f32>(n, c.r), g: Vec.filled<f32>(n, c.g), b: Vec.filled<f32>(n, c.b), a: Vec.filled<f32>(n, c.a) }
+}
+
+/// Bake a `w x h` linear `Color2D` in parallel across `std.tasks.Tasks` row chunks.
+/// Bit-identical to evaluating `kernel.eval(x, y)` serially in row-major order;
+/// runs inline when `w * h < 4096` or `Tasks.width() <= 1`.
+pub fn Color2D.bake_par<K: PixelKernel<Rgba2D> + std.Shareable>(
+    w: u32, h: u32, kernel: K,
+) -> Color2D needs { std.tasks.Tasks } {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let n = wu * hu
+    if n == 0u64 { return Color2D.zeros(w, h) }
+    let workers = if n < 4096u64 || hu <= 1u64 { 1u64 } else { std.tasks.Tasks.width() }
+    let rp = Vec.with_capacity<f32>(n)
+    let gp = Vec.with_capacity<f32>(n)
+    let bp = Vec.with_capacity<f32>(n)
+    let ap = Vec.with_capacity<f32>(n)
+    if workers <= 1u64 {
+        for y in 0u64..hu {
+            let yu = y.to_u32()
+            for x in 0u64..wu {
+                let c = kernel.eval(x.to_u32(), yu)
+                rp.push(c.r); gp.push(c.g); bp.push(c.b); ap.push(c.a)
+            }
+        }
+        return Color2D { w, h, r: rp, g: gp, b: bp, a: ap }
+    }
+    let packed = Vec.filled<Rgba2D>(n, Rgba2D { a: 0.0f32 })
+    let chunk_rows = tex2d_par_chunk_rows(wu, hu, workers)
+    let chunk_len = wu * chunk_rows
+    std.tasks.par_for_chunks_mut(mut packed.items.slice_mut(0u64, n), chunk_len) { ci, mut chunk =>
+        let y0 = ci * chunk_rows
+        let rows = chunk.len / wu
+        for r in 0u64..rows {
+            let yu = (y0 + r).to_u32()
+            let row_off = r * wu
+            for x in 0u64..wu {
+                chunk[row_off + x] = kernel.eval(x.to_u32(), yu)
+            }
+        }
+    }
+    for c in packed.view_of() {
+        rp.push(c.r); gp.push(c.g); bp.push(c.b); ap.push(c.a)
+    }
+    Color2D { w, h, r: rp, g: gp, b: bp, a: ap }
+}
+
+/// Combine four matching-size `Field2D` planes into a linear `Color2D`.
+pub fn Color2D.from_planes(r: Field2D, g: Field2D, b: Field2D, a: Field2D) -> Color2D fails { Error } {
+    if !tex2d_four_match(r, g, b, a) { fail err(ErrorKind.Verify, "tex2d.from_planes: plane dimensions must match") }
+    Color2D { w: r.w, h: r.h, r: r.data.clone(), g: g.data.clone(), b: b.data.clone(), a: a.data.clone() }
+}
+
+/// Decode top-left straight sRGB RGBA8 (sRGB RGB, linear alpha) into linear `Color2D`.
+pub fn Color2D.from_srgb_rgba8(w: u32, h: u32, rgba: [u8]) -> Color2D fails { Error } { tex2d_decode_rgba8(w, h, rgba, true)? }
+/// Decode top-left straight linear RGBA8 into linear `Color2D`.
+pub fn Color2D.from_linear_rgba8(w: u32, h: u32, rgba: [u8]) -> Color2D fails { Error } { tex2d_decode_rgba8(w, h, rgba, false)? }
+/// Encode linear `Color2D` as straight sRGB RGBA8 (sRGB RGB, linear alpha).
+pub fn Color2D.to_srgb_rgba8(c: Color2D) -> Vec<u8> { tex2d_encode_rgba8(c, true) }
+/// Encode linear `Color2D` as straight linear RGBA8.
+pub fn Color2D.to_linear_rgba8(c: Color2D) -> Vec<u8> { tex2d_encode_rgba8(c, false) }
+
+/// Encode signed tangent-space normals (RGB in `[-1, 1]`) as little-endian
+/// RGBA16Unorm (8 bytes/texel, `A = 65535`) for `Geometry3D.normal_image16`.
+pub fn Color2D.to_normal16_bytes(c: Color2D) -> Vec<u8> {
+    let n = tex2d_count(c.w, c.h); let out = Vec.with_capacity<u8>(n * 8u64)
+    let rv = c.r.view_of(); let gv = c.g.view_of(); let bv = c.b.view_of()
+    for i in 0u64..n {
+        let x = rv[i]; let y = gv[i]; let z = bv[i]
+        let l2 = x * x + y * y + z * z
+        let (nx, ny, nz) = if std.f32.is_finite(l2) && l2 > 1.0e-20f32 {
+            let inv = 1.0f32 / std.f32.sqrt(l2); (x * inv, y * inv, z * inv)
+        } else { (0.0f32, 0.0f32, 1.0f32) }
+        tex2d_push_normal16(mut out, nx, ny, nz)
+    }
+    out
+}
+
+/// Encode linear non-negative RGBA as little-endian IEEE-754 binary16
+/// (8 bytes/texel) for `Geometry3D.hdr_image16`. Values `> 1.0` survive up to `65504.0`.
+pub fn Color2D.to_hdr16_bytes(c: Color2D) -> Vec<u8> {
+    let n = tex2d_count(c.w, c.h); let out = Vec.with_capacity<u8>(n * 8u64)
+    let (rv, gv, bv, av) = tex2d_rgba_views(c)
+    for i in 0u64..n {
+        tex2d_push_u16_le(mut out, tex2d_f32_to_f16_nonneg(rv[i]))
+        tex2d_push_u16_le(mut out, tex2d_f32_to_f16_nonneg(gv[i]))
+        tex2d_push_u16_le(mut out, tex2d_f32_to_f16_nonneg(bv[i]))
+        tex2d_push_u16_le(mut out, tex2d_f32_to_f16_nonneg(av[i]))
+    }
+    out
+}
+
+/// Upload as an sRGB RGBA8 `Map3D` (albedo / base colour).
+pub fn Color2D.upload_srgb(c: Color2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = c.to_srgb_rgba8(); g.image(c.w, c.h, bytes.view_of())?
+}
+/// Upload as a linear RGBA8 `Map3D`.
+pub fn Color2D.upload_linear(c: Color2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = c.to_linear_rgba8(); g.image(c.w, c.h, bytes.view_of())?
+}
+/// Upload signed tangent-space normals as an RGBA16Unorm `Map3D`.
+pub fn Color2D.upload_normal16(c: Color2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = c.to_normal16_bytes(); g.normal_image16(c.w, c.h, bytes.view_of())?
+}
+// Largest finite value representable by Radiance RGBE (mantissa 255, exponent byte 255 -> 255 * 2^119).
+@inline
+priv fn push_rgbe_pixel(mut out: std.bytes.Bytes, r: f32, g: f32, b: f32) {
+    let ceiling = std.f64.from_bits(1142u64 << 52u64) * 255.0
+    let rf = if !(r > 0.0f32) { 0.0 } else if !std.f32.is_finite(r) { ceiling } else { std.num.min<f64>(r.to_f64(), ceiling) }
+    let gf = if !(g > 0.0f32) { 0.0 } else if !std.f32.is_finite(g) { ceiling } else { std.num.min<f64>(g.to_f64(), ceiling) }
+    let bf = if !(b > 0.0f32) { 0.0 } else if !std.f32.is_finite(b) { ceiling } else { std.num.min<f64>(b.to_f64(), ceiling) }
+    let peak = std.num.max<f64>(rf, std.num.max<f64>(gf, bf))
+    if peak < 1.0e-32 {
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        out.push_byte(0u8)
+        return
+    }
+    // Exact IEEE-754 frexp: peak in [2^exp2, 2^(exp2+1)), so e_byte = exp2 + 129 in [22, 255].
+    let exp2 = ((std.f64.to_bits(peak) >> 52u64) & 0x7ffu64).to_i64() - 1023i64
+    let e_byte = exp2 + 129i64
+    let inv_scale = std.f64.from_bits((1159i64 - e_byte).to_u64() << 52u64)
+    if peak * inv_scale + 0.5 >= 256.0 && e_byte < 255i64 {
+        e_byte += 1i64
+        inv_scale *= 0.5
+    }
+    let rm = std.num.min<u64>(std.f64.floor(rf * inv_scale + 0.5).to_u64(), 255u64)
+    let gm = std.num.min<u64>(std.f64.floor(gf * inv_scale + 0.5).to_u64(), 255u64)
+    let bm = std.num.min<u64>(std.f64.floor(bf * inv_scale + 0.5).to_u64(), 255u64)
+    out.push_byte(rm.to_u8())
+    out.push_byte(gm.to_u8())
+    out.push_byte(bm.to_u8())
+    out.push_byte(e_byte.to_u8())
+}
+
+/// Encode linear RGB as uncompressed 32-bit Radiance RGBE (`.hdr`) bytes
+/// (`#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y <h> +X <w>\n` plus 4 bytes/texel,
+/// top-left origin, alpha ignored) for `Geometry3D.hdr` and `Environment3D.image`.
+/// Negative values and `NaN` clamp to `0`; values above the RGBE ceiling (including
+/// `+Inf`) saturate at exponent `255`. Every non-zero texel is normalized with its
+/// peak mantissa in `128..=255`, so scanlines never collide with RGBE RLE markers.
+pub fn Color2D.to_rgbe_bytes(c: Color2D) -> Vec<u8> {
+    let n = tex2d_count(c.w, c.h)
+    let out = std.bytes.Bytes.with_capacity(64u64 + n * 4u64)
+    out.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y ${c.h} +X ${c.w}\n")
+    let rv = c.r.view_of()
+    let gv = c.g.view_of()
+    let bv = c.b.view_of()
+    for i in 0u64..n {
+        push_rgbe_pixel(mut out, rv[i], gv[i], bv[i])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Upload linear HDR RGBA as an RGBA16Float `Map3D`.
+pub fn Color2D.upload_hdr16(c: Color2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = c.to_hdr16_bytes(); g.hdr_image16(c.w, c.h, bytes.view_of())?
+}
+/// Upload linear HDR RGB as a Radiance RGBE `Map3D` for `Environment3D.image`.
+pub fn Color2D.upload_env_hdr(c: Color2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = c.to_rgbe_bytes()
+    g.hdr(bytes.view_of())?
+}
+
+/// Read pixel `(x, y)`; returns `(0, 0, 0, 0)` when out of bounds.
+@inline
+pub fn Color2D.get(c: Color2D, x: u32, y: u32) -> Rgba2D {
+    if x >= c.w || y >= c.h { return Rgba2D { a: 0.0f32 } }
+    let idx = y.to_u64() * c.w.to_u64() + x.to_u64()
+    if idx >= c.r.len() { Rgba2D { a: 0.0f32 } } else { Rgba2D { r: c.r[idx], g: c.g[idx], b: c.b[idx], a: c.a[idx] } }
+}
+
+/// Write pixel `(x, y)`; no-op when out of bounds.
+@inline
+pub fn Color2D.set(mut c: Color2D, x: u32, y: u32, v: Rgba2D) {
+    if x >= c.w || y >= c.h { return }
+    let idx = y.to_u64() * c.w.to_u64() + x.to_u64()
+    if idx < c.r.len() {
+        c.r[idx] = v.r; c.g[idx] = v.g
+        c.b[idx] = v.b; c.a[idx] = v.a
+    }
+}
+
+/// Sample at normalized top-left UV `(u, v)`.
+@inline
+pub fn Color2D.sample(c: Color2D, u: f32, v: f32, wrap: Wrap2D, filter: Filter2D) -> Rgba2D {
+    let s = Tex2dSampleSpec { w: c.w.to_u64(), h: c.h.to_u64(), wrap, filter }
+    Rgba2D {
+        r: tex2d_sample_plane(c.r.view_of(), s, u, v),
+        g: tex2d_sample_plane(c.g.view_of(), s, u, v),
+        b: tex2d_sample_plane(c.b.view_of(), s, u, v),
+        a: tex2d_sample_plane(c.a.view_of(), s, u, v),
+    }
+}
+
+/// Extract channel `0 = R, 1 = G, 2 = B, 3 = A` as a `Field2D`.
+pub fn Color2D.channel(c: Color2D, idx: u32) -> Field2D {
+    if idx == 0u32 { Field2D { w: c.w, h: c.h, data: c.r.clone() } }
+    else if idx == 1u32 { Field2D { w: c.w, h: c.h, data: c.g.clone() } }
+    else if idx == 2u32 { Field2D { w: c.w, h: c.h, data: c.b.clone() } }
+    else if idx == 3u32 { Field2D { w: c.w, h: c.h, data: c.a.clone() } }
+    else { Field2D.zeros(c.w, c.h) }
+}
+
+/// Rec.709 linear luminance `0.2126 * R + 0.7152 * G + 0.0722 * B`.
+pub fn Color2D.luma(c: Color2D) -> Field2D {
+    let n = tex2d_count(c.w, c.h); let out = Vec.with_capacity<f32>(n)
+    let rv = c.r.view_of(); let gv = c.g.view_of(); let bv = c.b.view_of()
+    for i in 0u64..n { out.push(0.2126f32 * rv[i] + 0.7152f32 * gv[i] + 0.0722f32 * bv[i]) }
+    Field2D { w: c.w, h: c.h, data: out }
+}
+
+/// Elementwise `a + b` across RGBA.
+pub fn Color2D.add(a: Color2D, b: Color2D) -> Color2D { tex2d_color_bin(a, b, 0u8) }
+/// Elementwise `a - b` across RGBA.
+pub fn Color2D.sub(a: Color2D, b: Color2D) -> Color2D { tex2d_color_bin(a, b, 1u8) }
+/// Elementwise `a * b` across RGBA.
+pub fn Color2D.mul(a: Color2D, b: Color2D) -> Color2D { tex2d_color_bin(a, b, 2u8) }
+
+/// Elementwise `a * k + b` across RGBA.
+pub fn Color2D.fma(a: Color2D, k: f32, b: f32) -> Color2D {
+    let n = tex2d_count(a.w, a.h)
+    Color2D {
+        w: a.w, h: a.h,
+        r: tex2d_plane_fma(a.r.view_of(), n, k, b), g: tex2d_plane_fma(a.g.view_of(), n, k, b),
+        b: tex2d_plane_fma(a.b.view_of(), n, k, b), a: tex2d_plane_fma(a.a.view_of(), n, k, b),
+    }
+}
+
+/// Elementwise `a + (b - a) * t` across RGBA with scalar `t`.
+pub fn Color2D.lerp(a: Color2D, b: Color2D, t: f32) -> Color2D {
+    let n = tex2d_check_same(tex2d_cdims(a), tex2d_cdims(b))
+    Color2D {
+        w: a.w, h: a.h,
+        r: tex2d_plane_lerp(a.r.view_of(), b.r.view_of(), n, t), g: tex2d_plane_lerp(a.g.view_of(), b.g.view_of(), n, t),
+        b: tex2d_plane_lerp(a.b.view_of(), b.b.view_of(), n, t), a: tex2d_plane_lerp(a.a.view_of(), b.a.view_of(), n, t),
+    }
+}
+
+/// Elementwise `a + (b - a) * t` across RGBA with per-pixel mask `t`.
+pub fn Color2D.lerp_field(a: Color2D, b: Color2D, t: Field2D) -> Color2D {
+    let n = tex2d_check_same(tex2d_cdims(a), tex2d_cdims(b))
+    let _ = tex2d_check_same(tex2d_cdims(a), tex2d_fdims(t))
+    let tv = t.data.view_of()
+    Color2D {
+        w: a.w, h: a.h,
+        r: tex2d_plane_lerp_f(a.r.view_of(), b.r.view_of(), tv, n), g: tex2d_plane_lerp_f(a.g.view_of(), b.g.view_of(), tv, n),
+        b: tex2d_plane_lerp_f(a.b.view_of(), b.b.view_of(), tv, n), a: tex2d_plane_lerp_f(a.a.view_of(), b.a.view_of(), tv, n),
+    }
+}
+
+/// Elementwise clamp of RGBA to `[lo, hi]`.
+pub fn Color2D.clamp(a: Color2D, lo: f32, hi: f32) -> Color2D {
+    let n = tex2d_count(a.w, a.h)
+    Color2D {
+        w: a.w, h: a.h,
+        r: tex2d_plane_clamp(a.r.view_of(), n, lo, hi), g: tex2d_plane_clamp(a.g.view_of(), n, lo, hi),
+        b: tex2d_plane_clamp(a.b.view_of(), n, lo, hi), a: tex2d_plane_clamp(a.a.view_of(), n, lo, hi),
+    }
+}
+
+/// Gather `c` at per-pixel normalized UV coordinates `(u_map, v_map)`.
+pub fn Color2D.remap_uv(c: Color2D, u_map: Field2D, v_map: Field2D, wrap: Wrap2D, filter: Filter2D) -> Color2D {
+    let _ = tex2d_check_same(tex2d_fdims(u_map), tex2d_fdims(v_map))
+    let s = Tex2dSampleSpec { w: c.w.to_u64(), h: c.h.to_u64(), wrap, filter }
+    Color2D {
+        w: u_map.w, h: u_map.h,
+        r: tex2d_remap_plane(c.r.view_of(), s, u_map, v_map),
+        g: tex2d_remap_plane(c.g.view_of(), s, u_map, v_map),
+        b: tex2d_remap_plane(c.b.view_of(), s, u_map, v_map),
+        a: tex2d_remap_plane(c.a.view_of(), s, u_map, v_map),
+    }
+}
+
+// ── Anti-aliased 2D vector drawing (linear straight-alpha Porter-Duff over) ──
+
+/// Options for `Color2D.draw_arc` (anti-aliased circular ring or partial arc
+/// in top-left pixel coordinates; `0` = `+X`, `+PI/2` = `+Y` down).
+@derive(Copy)
+pub struct ArcDrawOptions {
+    /// Arc center in pixel coordinates.
+    pub center: Point2 = Point2 { x: 0.0, y: 0.0 }
+    /// Centerline radius in pixels (`> 0`).
+    pub radius_px: f32 = 16.0
+    /// Stroke width in pixels (`> 0`).
+    pub width_px: f32 = 2.0
+    /// Start angle in radians (`0` = `+X`, increasing toward `+Y`).
+    pub start_rad: f32 = 0.0
+    /// End angle in radians (`|end_rad - start_rad| >= TAU` draws a full closed ring).
+    pub end_rad: f32 = std.f32.TAU
+    /// Linear straight-alpha stroke color.
+    pub color: Rgba2D = Rgba2D { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }
+}
+
+@inline
+priv fn sanitize_ink(c: Rgba2D) -> Rgba2D {
+    Rgba2D {
+        r: tex2d_finite_or(c.r, 0.0),
+        g: tex2d_finite_or(c.g, 0.0),
+        b: tex2d_finite_or(c.b, 0.0),
+        a: ui.clamp01(c.a),
+    }
+}
+
+@inline
+priv fn Color2D.blend_over_at(mut dst: Color2D, idx: u64, ink: Rgba2D, cov: f32) {
+    let sa = ink.a * cov
+    if !(sa > 0.0) { return }
+    let da = ui.clamp01(dst.a[idx])
+    let rem = da * (1.0 - sa)
+    let oa = sa + rem
+    if oa > 1.0e-7 {
+        let inv = 1.0 / oa
+        dst.r[idx] = (ink.r * sa + tex2d_finite_or(dst.r[idx], 0.0) * rem) * inv
+        dst.g[idx] = (ink.g * sa + tex2d_finite_or(dst.g[idx], 0.0) * rem) * inv
+        dst.b[idx] = (ink.b * sa + tex2d_finite_or(dst.b[idx], 0.0) * rem) * inv
+        dst.a[idx] = oa
+    }
+}
+
+/// Draw an anti-aliased rounded-cap line segment from `a` to `b` (top-left pixel
+/// coordinates, pixel centers at `(x + 0.5, y + 0.5)`) with stroke `width_px`,
+/// composited with straight-alpha Porter-Duff `over` inside its clipped bounding box.
+pub fn Color2D.draw_line(mut dst: Color2D, a: Point2, b: Point2, width_px: f32, color: Rgba2D) {
+    let wu = dst.w.to_u64()
+    let hu = dst.h.to_u64()
+    if wu == 0 || hu == 0 || !(width_px > 0.0) || !std.f32.is_finite(width_px) { return }
+    if !std.f32.is_finite(a.x) || !std.f32.is_finite(a.y) ||
+       !std.f32.is_finite(b.x) || !std.f32.is_finite(b.y) { return }
+    let ink = sanitize_ink(color)
+    if ink.a <= 0.0 { return }
+
+    let half_w = 0.5 * width_px
+    let reach = half_w + 1.0
+    let wf = dst.w.to_f32()
+    let hf = dst.h.to_f32()
+    let x0 = std.num.clamp<f32>(std.f32.floor(std.f32.min(a.x, b.x) - reach), 0.0, wf).to_u64()
+    let x1 = std.num.clamp<f32>(std.f32.ceil(std.f32.max(a.x, b.x) + reach), 0.0, wf).to_u64()
+    let y0 = std.num.clamp<f32>(std.f32.floor(std.f32.min(a.y, b.y) - reach), 0.0, hf).to_u64()
+    let y1 = std.num.clamp<f32>(std.f32.ceil(std.f32.max(a.y, b.y) + reach), 0.0, hf).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let abx = b.x - a.x
+    let aby = b.y - a.y
+    let ab2 = abx * abx + aby * aby
+    let inv_ab2 = if ab2 > 1.0e-12 { 1.0 / ab2 } else { 0.0 }
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5 - a.y
+        let row = y * wu
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5 - a.x
+            let t = if ab2 > 1.0e-12 { ui.clamp01((px * abx + py * aby) * inv_ab2) } else { 0.0 }
+            let dx = px - abx * t
+            let dy = py - aby * t
+            let sd = std.f32.sqrt(dx * dx + dy * dy) - half_w
+            let cov = ui.clamp01(0.5 - sd)
+            if cov > 0.0 { dst.blend_over_at(row + x, ink, cov) }
+        }
+    }
+}
+
+/// Draw an anti-aliased circular ring (default `0..TAU`) or rounded-cap partial arc
+/// onto `dst` using straight-alpha Porter-Duff `over` inside its clipped bounding box.
+pub fn Color2D.draw_arc(mut dst: Color2D, options: ArcDrawOptions) {
+    let wu = dst.w.to_u64()
+    let hu = dst.h.to_u64()
+    if wu == 0 || hu == 0 { return }
+    if !(options.radius_px > 0.0) || !(options.width_px > 0.0) ||
+       !std.f32.is_finite(options.radius_px) || !std.f32.is_finite(options.width_px) ||
+       !std.f32.is_finite(options.center.x) || !std.f32.is_finite(options.center.y) ||
+       !std.f32.is_finite(options.start_rad) || !std.f32.is_finite(options.end_rad) {
+        return
+    }
+    let ink = sanitize_ink(options.color)
+    if ink.a <= 0.0 { return }
+
+    let r = options.radius_px
+    let half_w = 0.5 * options.width_px
+    let reach = r + half_w + 1.0
+    let cx = options.center.x
+    let cy = options.center.y
+    let wf = dst.w.to_f32()
+    let hf = dst.h.to_f32()
+    let x0 = std.num.clamp<f32>(std.f32.floor(cx - reach), 0.0, wf).to_u64()
+    let x1 = std.num.clamp<f32>(std.f32.ceil(cx + reach), 0.0, wf).to_u64()
+    let y0 = std.num.clamp<f32>(std.f32.floor(cy - reach), 0.0, hf).to_u64()
+    let y1 = std.num.clamp<f32>(std.f32.ceil(cy + reach), 0.0, hf).to_u64()
+    if x0 >= x1 || y0 >= y1 { return }
+
+    let sweep = std.f32.abs(options.end_rad - options.start_rad)
+    let full = sweep >= std.f32.TAU - 1.0e-5
+    let mid = 0.5 * (options.start_rad + options.end_rad)
+    let cm = std.f32.cos(mid)
+    let sm = std.f32.sin(mid)
+    let half_a = 0.5 * sweep
+    let ca = std.f32.cos(half_a)
+    let sa = std.f32.sin(half_a)
+    let ex = r * ca
+    let ey = r * sa
+    let inner_skip = std.f32.max(0.0, r - half_w - 1.0)
+    let inner_skip2 = inner_skip * inner_skip
+    let outer_skip2 = reach * reach
+
+    for y in y0..y1 {
+        let py = y.to_f32() + 0.5 - cy
+        let row = y * wu
+        for x in x0..x1 {
+            let px = x.to_f32() + 0.5 - cx
+            let d2 = px * px + py * py
+            if d2 > outer_skip2 || d2 < inner_skip2 { continue }
+            let dist = if full {
+                std.f32.abs(std.f32.sqrt(d2) - r)
+            } else {
+                let rx = px * cm + py * sm
+                let ry = std.f32.abs(-px * sm + py * cm)
+                if ca * ry > sa * rx {
+                    std.f32.hypot(rx - ex, ry - ey)
+                } else {
+                    std.f32.abs(std.f32.sqrt(d2) - r)
+                }
+            }
+            let cov = ui.clamp01(0.5 - (dist - half_w))
+            if cov > 0.0 { dst.blend_over_at(row + x, ink, cov) }
+        }
+    }
+}
+
+/// Draw an anti-aliased filled disc centered at `center` (top-left pixel coordinates,
+/// pixel centers at `(x + 0.5, y + 0.5)`) using straight-alpha Porter-Duff `over`.
+pub fn Color2D.draw_disc(mut dst: Color2D, center: Point2, radius_px: f32, color: Rgba2D) {
+    let wu = dst.w.to_u64()
+    let hu = dst.h.to_u64()
+    if wu == 0 || hu == 0 || !(radius_px > 0.0) || !std.f32.is_finite(radius_px) { return }
+    if !std.f32.is_finite(center.x) || !std.f32.is_finite(center.y) { return }
+    let ink = sanitize_ink(color)
+    if ink.a <= 0.0 { return }
+
+    let reach = radius_px + 1.0
+    let wf = dst.w.to_f32()
+    let hf = dst.h.to_f32()
+    let x0 = std.num.clamp<f32>(std.f32.floor(center.x - reach), 0.0, wf).to_u64()
+    let x1 = std.num.clamp<f32>(std.f32.ceil(center.x + reach), 0.0, wf).to_u64()
+    let y0 = std.num.clamp<f32>(std.f32.floor(center.y - reach), 0.0, hf).to_u64()
+    let y1 = std.num.clamp<f32>(std.f32.ceil(center.y + reach), 0.0, hf).to_u64()
+    for y in y0..y1 {
+        let dy = y.to_f32() + 0.5 - center.y
+        let row = y * wu
+        for x in x0..x1 {
+            let dx = x.to_f32() + 0.5 - center.x
+            let cov = ui.clamp01(0.5 - (std.f32.sqrt(dx * dx + dy * dy) - radius_px))
+            if cov > 0.0 { dst.blend_over_at(row + x, ink, cov) }
+        }
+    }
+}
+
+// ── Slope2D ──────────────────────────────────────────────────────────────────
+
+/// Allocate a flat `width x height` slope map (`dx = 0, dy = 0`).
+pub fn Slope2D.zeros(w: u32, h: u32) -> Slope2D { Slope2D.fill(w, h, 0.0f32, 0.0f32) }
+/// Allocate a `width x height` slope map filled with `(dx, dy)`.
+pub fn Slope2D.fill(w: u32, h: u32, dx: f32, dy: f32) -> Slope2D {
+    let n = tex2d_count(w, h)
+    Slope2D { width: w, height: h, dx: Vec.filled<f32>(n, dx), dy: Vec.filled<f32>(n, dy) }
+}
+
+/// Read `(dx, dy)` at `(x, y)`; returns `(0, 0)` when out of bounds.
+@inline
+pub fn Slope2D.get(s: Slope2D, x: u32, y: u32) -> (f32, f32) {
+    if x >= s.width || y >= s.height { return (0.0f32, 0.0f32) }
+    let idx = y.to_u64() * s.width.to_u64() + x.to_u64()
+    if idx >= s.dx.len() { (0.0f32, 0.0f32) } else { (s.dx[idx], s.dy[idx]) }
+}
+
+/// Write `(dx, dy)` at `(x, y)`; no-op when out of bounds.
+@inline
+pub fn Slope2D.set(mut s: Slope2D, x: u32, y: u32, dx: f32, dy: f32) {
+    if x >= s.width || y >= s.height { return }
+    let idx = y.to_u64() * s.width.to_u64() + x.to_u64()
+    if idx < s.dx.len() { s.dx[idx] = dx; s.dy[idx] = dy }
+}
+
+/// Convert image-space slopes `(dx, dy)` to unit tangent-space normals
+/// `normalize(-dx, dy, 1)` stored in `Color2D` RGB (`[-1, 1]`, `A = 1.0`).
+pub fn Slope2D.to_normal(s: Slope2D) -> Color2D {
+    let n = tex2d_count(s.width, s.height)
+    let r = Vec.with_capacity<f32>(n); let g = Vec.with_capacity<f32>(n)
+    let b = Vec.with_capacity<f32>(n); let a = Vec.filled<f32>(n, 1.0f32)
+    let xv = s.dx.view_of(); let yv = s.dy.view_of()
+    for i in 0u64..n {
+        let (nx, ny, nz) = tex2d_slope_to_unit(xv[i], yv[i])
+        r.push(nx); g.push(ny); b.push(nz)
+    }
+    Color2D { w: s.width, h: s.height, r, g, b, a }
+}
+
+/// Encode as little-endian RG16Unorm (4 bytes/texel) for `Geometry3D.slope_image16`.
+/// Maps `(-dx, dy)` in `[-1, 1]` to `(R, G)` so `(2*R - 1, 2*G - 1, 1) = (-dx, dy, 1)`.
+pub fn Slope2D.to_slope16_bytes(s: Slope2D) -> Vec<u8> {
+    let n = tex2d_count(s.width, s.height); let out = Vec.with_capacity<u8>(n * 4u64)
+    let xv = s.dx.view_of(); let yv = s.dy.view_of()
+    for i in 0u64..n {
+        let sx = tex2d_finite_or(xv[i], 0.0f32); let sy = tex2d_finite_or(yv[i], 0.0f32)
+        tex2d_push_u16_le(mut out, baked_u16(ui.clamp01(-sx * 0.5f32 + 0.5f32)))
+        tex2d_push_u16_le(mut out, baked_u16(ui.clamp01(sy * 0.5f32 + 0.5f32)))
+    }
+    out
+}
+
+/// Encode as little-endian RGBA16Unorm unit tangent-space normals (8 bytes/texel,
+/// `A = 65535`) for `Geometry3D.normal_image16` (preserves `Z` for Toksvig AA).
+pub fn Slope2D.to_normal16_bytes(s: Slope2D) -> Vec<u8> {
+    let n = tex2d_count(s.width, s.height); let out = Vec.with_capacity<u8>(n * 8u64)
+    let xv = s.dx.view_of(); let yv = s.dy.view_of()
+    for i in 0u64..n {
+        let (nx, ny, nz) = tex2d_slope_to_unit(xv[i], yv[i])
+        tex2d_push_normal16(mut out, nx, ny, nz)
+    }
+    out
+}
+
+/// Upload as an RG16Unorm slope `Map3D`.
+pub fn Slope2D.upload_slope16(s: Slope2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = s.to_slope16_bytes(); g.slope_image16(s.width, s.height, bytes.view_of())?
+}
+/// Upload as an RGBA16Unorm unit normal `Map3D`.
+pub fn Slope2D.upload_normal16(s: Slope2D, mut g: Geometry3D) -> Map3D fails { Error } {
+    let bytes = s.to_normal16_bytes(); g.normal_image16(s.width, s.height, bytes.view_of())?
+}

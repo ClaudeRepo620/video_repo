@@ -1,0 +1,161 @@
+/// Regression tests for audio tracks hidden by AVURLAsset in MP4 (#1091).
+namespace frames
+
+priv const FR_1091_WANT_ERR: str = "expected AAC on its sample clock; use --no-audio or bloodshot review"
+priv const FR_1091_INCONCLUSIVE_ERR: str = "cannot verify whether movie has audio; use --no-audio or bloodshot review"
+
+priv fn fr_1091_run(prog: str, args: [str]) -> std.sys.Output
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    cmd.args = args.to_vec()
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn fr_1091_open_ok(path: str, audio: u64) -> u64 needs { Movie } {
+    let meta: [u64; 8] = [0; 8]
+    let id = Movie.open(path, audio, mut meta)
+    assert id != 0
+    let rate = meta[6]
+    Movie.close(id)
+    rate
+}
+
+priv fn fr_1091_open_err(path: str, audio: u64) -> str needs { Movie } {
+    let meta: [u64; 8] = [0; 8]
+    let id = Movie.open(path, audio, mut meta)
+    if id != 0 {
+        Movie.close(id)
+        return ""
+    }
+    native_problem().message
+}
+
+priv fn fr_1091_encode_video(out: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let res = fr_1091_run("ffmpeg", [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=0.5",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        out.clone(),
+    ])?
+    assert res.status == (std.sys.Exit.Code { code: 0 })
+}
+
+priv fn fr_1091_encode_av(out: str, acodec: str, rate: str, faststart: bool)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "color=c=red:s=64x64:r=10:d=0.5",
+        "-f", "lavfi", "-i", "sine=f=440:r=$rate:d=0.5",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", acodec.clone(), "-b:a", "64k",
+    ]
+    if faststart {
+        args.push("-movflags")
+        args.push("+faststart")
+    }
+    args.push(out.clone())
+    let res = fr_1091_run("ffmpeg", args.view_of())?
+    assert res.status == (std.sys.Exit.Code { code: 0 })
+}
+
+priv fn fr_1091_find_moov(data: [u8]) -> u64 {
+    let off = 0u64
+    let seen_mdat = false
+    while off + 8 <= data.len() {
+        let size = (data[off].to_u64() << 24)
+            | (data[off + 1].to_u64() << 16)
+            | (data[off + 2].to_u64() << 8)
+            | data[off + 3].to_u64()
+        assert size >= 8 && off + size <= data.len()
+        if data[off + 4] == 109u8 && data[off + 5] == 100u8
+            && data[off + 6] == 97u8 && data[off + 7] == 116u8 {
+            seen_mdat = true
+        }
+        if data[off + 4] == 109u8 && data[off + 5] == 111u8
+            && data[off + 6] == 111u8 && data[off + 7] == 118u8 {
+            // Non-faststart MP4 puts mdat before moov, so inserting free boxes
+            // right before moov preserves every stco offset.
+            assert seen_mdat
+            return off
+        }
+        off += size
+    }
+    assert false
+    0
+}
+
+priv fn fr_1091_insert_free_boxes(src: str, dst: str, before_moov: bool, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    let split = if before_moov { fr_1091_find_moov(data.view_of()) } else { data.len() }
+    let out: Vec<u8> = []
+    for i in 0..split { out.push(data[i]) }
+    let free_box: [u8; 8] = [0, 0, 0, 8, 102, 114, 101, 101]
+    for _ in 0..count {
+        for b in free_box { out.push(b) }
+    }
+    for i in split..data.len() { out.push(data[i]) }
+    std.sys.Fs.write_atomic(dst, out.view_of())?
+}
+
+test "frames: reject MP4/MOV with non-AAC audio unless --no-audio" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host, Movie } {
+        if std.sys.which("ffmpeg", .BinaryOnly).is_none() { return }
+        let enc = fr_1091_run("ffmpeg", ["-v", "error", "-encoders"])?
+        if enc.status != (std.sys.Exit.Code { code: 0 }) || !enc.stdout.contains(" libx264 ") { return }
+        let has_mp3 = enc.stdout.contains(" libmp3lame ")
+        let has_mp2 = enc.stdout.contains(" mp2 ")
+        if !has_mp3 && !has_mp2 { return }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("frames-audio-1091")
+        let base = "../../target"
+        std.sys.Fs.make_dir_all(base)?
+        let dir = std.sys.Fs.resolve(base)?
+        let work = "$dir/frames-audio-1091-$pid-$nonce"
+        std.sys.Fs.make_dir_all(work)?
+        defer { std.sys.Fs.remove_tree(work) ?? () }
+
+        let silent = "$work/silent.mp4"
+        fr_1091_encode_video(silent)?
+        assert fr_1091_open_ok(silent, 1) == 0
+
+        if std.os.target() is .MacOs {
+            let silent_after = "$work/silent_after_moov.mp4"
+            fr_1091_insert_free_boxes(silent, silent_after, false, 4100)?
+            assert fr_1091_open_ok(silent_after, 1) == 0
+
+            let silent_before = "$work/silent_before_moov.mp4"
+            fr_1091_insert_free_boxes(silent, silent_before, true, 4100)?
+            assert fr_1091_open_ok(silent_before, 0) == 0
+            assert fr_1091_open_err(silent_before, 1) == FR_1091_INCONCLUSIVE_ERR
+        }
+
+        if has_mp3 {
+            let mp3_mp4 = "$work/mp3.mp4"
+            let mp3_fast = "$work/mp3_fast.mp4"
+            let mp3_mov = "$work/mp3.mov"
+            fr_1091_encode_av(mp3_mp4, "libmp3lame", "44100", false)?
+            fr_1091_encode_av(mp3_fast, "libmp3lame", "44100", true)?
+            fr_1091_encode_av(mp3_mov, "libmp3lame", "44100", false)?
+            assert fr_1091_open_err(mp3_mp4, 1) == FR_1091_WANT_ERR
+            assert fr_1091_open_err(mp3_fast, 1) == FR_1091_WANT_ERR
+            assert fr_1091_open_err(mp3_mov, 1) == FR_1091_WANT_ERR
+            assert fr_1091_open_ok(mp3_mp4, 0) == 0
+
+            if std.os.target() is .MacOs {
+                let mp3_before = "$work/mp3_before_moov.mp4"
+                fr_1091_insert_free_boxes(mp3_mp4, mp3_before, true, 4100)?
+                assert fr_1091_open_ok(mp3_before, 0) == 0
+                assert fr_1091_open_err(mp3_before, 1) == FR_1091_INCONCLUSIVE_ERR
+            }
+        }
+
+        if has_mp2 {
+            let mp2_mp4 = "$work/mp2.mp4"
+            fr_1091_encode_av(mp2_mp4, "mp2", "48000", false)?
+            assert fr_1091_open_err(mp2_mp4, 1) == FR_1091_WANT_ERR
+            assert fr_1091_open_ok(mp2_mp4, 0) == 0
+        }
+    }
+}

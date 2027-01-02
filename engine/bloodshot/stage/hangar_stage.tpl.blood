@@ -1,0 +1,366 @@
+/// Hangar Stage. Drone and model plane in an aircraft hangar; camera moves follow a generated shot table.
+/// Silent plate for Hangar 30 videos (captions are added later in 2D). About 100 mm per scene unit.
+namespace bloodshot.@NAME@
+
+priv const PI: f32 = 3.14159265
+priv const LOCK_S: f32 = 0.58
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+priv fn at(x: f32, y: f32, z: f32) -> bloodshot.Transform3D { bloodshot.Transform3D.at(v(x, y, z)) }
+
+@derive(Copy)
+priv struct Part {
+    mesh: bloodshot.MeshId
+    mat: u32
+    craft: u32
+    rest: bloodshot.Transform3D
+    off: bloodshot.V3
+    turn: f32
+    start: f32
+    spin: f32
+}
+
+pub struct Build {
+    priv parts: Vec<Part>
+    priv floor: bloodshot.MeshId
+    priv wall: bloodshot.MeshId
+    priv side: bloodshot.MeshId
+    priv door: bloodshot.MeshId
+    priv stripe: bloodshot.MeshId
+    priv cabinet: bloodshot.MeshId
+    priv lamp: bloodshot.MeshId
+    priv card: bloodshot.MeshId
+}
+
+priv fn material(k: u32) -> bloodshot.Material3D {
+    if k == 0u32 { return bloodshot.Material3D { albedo: bloodshot.V3.srgb(244u8, 240u8, 230u8), roughness: 0.38, clearcoat: 0.4, coat_roughness: 0.15 } }
+    if k == 1u32 { return bloodshot.Material3D { albedo: bloodshot.V3.srgb(255u8, 98u8, 20u8), roughness: 0.35, clearcoat: 0.5, coat_roughness: 0.12 } }
+    if k == 2u32 { return bloodshot.Material3D { albedo: v(0.022, 0.025, 0.031), roughness: 0.34, clearcoat: 0.5, coat_roughness: 0.18 } }
+    if k == 3u32 { return bloodshot.Material3D { albedo: v(0.72, 0.73, 0.76), metallic: 1.0, roughness: 0.24 } }
+    if k == 4u32 { return bloodshot.Material3D { albedo: v(0.02, 0.24, 0.12), roughness: 0.42 } }
+    bloodshot.Material3D { albedo: v(0.01, 0.03, 0.06), roughness: 0.06, clearcoat: 1.0, coat_roughness: 0.03 }
+}
+
+// Symmetric wing section lofted along +X, leading edge towards -Z.
+priv fn wing(x0: f32, x1: f32, c0: f32, c1: f32, sweep0: f32, sweep1: f32, thick: f32) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for k in 0..5 {
+        let u = k.to_f32() / 4.0
+        let c = c0 + (c1 - c0) * u
+        let x = x0 + (x1 - x0) * u
+        let z0 = sweep0 + (sweep1 - sweep0) * u
+        let ring: Vec<bloodshot.V3> = []
+        for i in 0..28 {
+            let a = 2.0 * PI * i.to_f32() / 28.0
+            let q = 0.5 - 0.5 * std.f32.cos(a)
+            let h = std.f32.sin(a) * thick * c * (1.15 - 0.9 * q)
+            ring.push(v(x, h, z0 + c * (q - 0.5)))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+
+// Each station is (z, half width, half height, centre height).
+priv fn hull(st: [(f32, f32, f32, f32)]) -> bloodshot.Mesh3D {
+    let rings: Vec<Vec<bloodshot.V3>> = []
+    for (z, rx, ry, cy) in st {
+        let ring: Vec<bloodshot.V3> = []
+        for i in 0..40 {
+            let a = 2.0 * PI * i.to_f32() / 40.0
+            ring.push(v(rx * std.f32.cos(a), cy + ry * std.f32.sin(a), z))
+        }
+        rings.push(move ring)
+    }
+    bloodshot.mesh_loft(rings.view_of(), bloodshot.LoftSpec { cap: true })
+}
+
+priv fn prop(radius: f32, chord: f32) -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.055, 0.07, 24, true)
+    for i in 0..2 {
+        let turn = bloodshot.transform_axis_angle(v(0.0, 1.0, 0.0), PI * i.to_f32())
+        let pitch = bloodshot.transform_axis_angle(v(1.0, 0.0, 0.0), 0.24)
+        m.push_mesh(wing(0.03, radius, chord, chord * 0.55, 0.0, 0.02, 0.07), turn.compose(pitch))
+    }
+    m
+}
+
+priv fn arm() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(0.22, -0.04, -0.075), v(1.27, 0.04, 0.075), 0.025, 3)
+    m.push_tube(v(1.2, 0.05, 0.0), v(1.2, -0.06, 0.0), bloodshot.TubeOptions { r0: 0.18, r1: 0.18, segments: 36 })
+    m.push_tube(v(1.2, -0.06, 0.0), v(1.2, -0.3, 0.0), bloodshot.TubeOptions { r0: 0.05, r1: 0.035, segments: 20 })
+    m
+}
+
+priv fn motor() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D.cylinder(0.13, 0.05, 40, true)
+    m.push_mesh(bloodshot.Mesh3D.ring(0.09, 0.15, 0.13, 0.012, 40), at(0.0, 0.1, 0.0))
+    m.push_tube(v(0.0, 0.0, 0.0), v(0.0, 0.24, 0.0), bloodshot.TubeOptions { r0: 0.028, r1: 0.028, segments: 16 })
+    m
+}
+
+priv fn board() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-0.25, -0.02, -0.25), v(0.25, 0.02, 0.25), 0.01, 2)
+    m
+}
+
+priv fn chips() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-0.1, 0.02, -0.1), v(0.1, 0.055, 0.1), 0.008, 2)
+    m.push_beveled_aabb(v(0.14, 0.02, -0.2), v(0.21, 0.05, -0.05), 0.006, 2)
+    m.push_beveled_aabb(v(-0.21, 0.02, 0.06), v(-0.14, 0.05, 0.2), 0.006, 2)
+    m
+}
+
+priv fn gear() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let strut = bloodshot.TubeOptions { r0: 0.025, r1: 0.025, segments: 14 }
+    for i in 0..2 {
+        let s: f32 = if i == 0 { -1.0 } else { 1.0 }
+        m.push_tube(v(0.0, -0.05, -0.3), v(0.42 * s, -0.33, -0.36), strut)
+        m.push_tube(v(0.38 * s, -0.33, -0.36), v(0.47 * s, -0.33, -0.36), bloodshot.TubeOptions { r0: 0.12, r1: 0.12, segments: 32 })
+    }
+    m
+}
+
+priv fn parts(mut g: bloodshot.Geometry3D) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let arm_id = g.add(arm())
+    let motor_id = g.add(motor())
+    let prop_id = g.add(prop(0.6, 0.13))
+    for i in 0..4 {
+        let a = PI * (0.25 + 0.5 * i.to_f32())
+        let c = std.f32.cos(a)
+        let s = std.f32.sin(a)
+        let d = i.to_f32() * 0.02
+        let way: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        let rest = bloodshot.transform_axis_angle(v(0.0, 1.0, 0.0), -a)
+        out.push(Part { mesh: arm_id, mat: 0u32, craft: 0u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.0, 0.0), ..rest }
+            off: v(0.48 * c, 0.2, 0.7 * s), turn: 0.6 * way, start: d, spin: 0.0 })
+        out.push(Part { mesh: motor_id, mat: 3u32, craft: 0u32, rest: at(1.2 * c, 0.05, 1.2 * s)
+            off: v(0.35 * c, 0.95, 0.9 * s), turn: 2.2 * way, start: 0.05 + d, spin: 0.0 })
+        out.push(Part { mesh: prop_id, mat: 1u32, craft: 0u32, rest: at(1.2 * c, 0.29, 1.2 * s)
+            off: v(0.1 * c, 1.75, 0.7 * s), turn: 3.0 * way, start: 0.09 + d, spin: way })
+    }
+    let plate = g.add(bloodshot.Mesh3D.slab_segs(v(0.72, 0.05, 0.86), 0.024, 4))
+    out.push(Part { mesh: plate, mat: 2u32, craft: 0u32, rest: at(0.0, -0.06, 0.0), off: v(0.0, 0.0, 0.0), turn: 0.0, start: 0.0, spin: 0.0 })
+    out.push(Part { mesh: g.add(board()), mat: 4u32, craft: 0u32, rest: at(0.0, 0.1, 0.0), off: v(-0.35, 0.8, 0.15), turn: 1.3, start: 0.03, spin: 0.0 })
+    out.push(Part { mesh: g.add(chips()), mat: 2u32, craft: 0u32, rest: at(0.0, 0.1, 0.0), off: v(-0.35, 0.8, 0.15), turn: 1.3, start: 0.03, spin: 0.0 })
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.slab_segs(v(0.62, 0.05, 0.8), 0.024, 4)), mat: 2u32, craft: 0u32, rest: at(0.0, 0.21, 0.0), off: v(0.3, 1.25, 0.0), turn: -0.9, start: 0.07, spin: 0.0 })
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.slab_segs(v(0.34, 0.2, 0.66), 0.05, 4)), mat: 1u32, craft: 0u32, rest: at(0.0, 0.335, 0.02), off: v(0.0, 2.1, -0.1), turn: 0.8, start: 0.12, spin: 0.0 })
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.slab_segs(v(0.37, 0.225, 0.12), 0.04, 4)), mat: 2u32, craft: 0u32, rest: at(0.0, 0.34, 0.02), off: v(0.0, 2.6, -0.1), turn: 0.8, start: 0.15, spin: 0.0 })
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.sphere(0.11, 2)), mat: 5u32, craft: 0u32, rest: at(0.0, 0.08, 0.45), off: v(0.1, 0.3, 0.55), turn: 1.0, start: 0.1, spin: 0.0 })
+
+    // Airplane: nose towards -Z.
+    let body = g.add(hull([
+        (-0.98, 0.10, 0.10, 0.02), (-0.9, 0.15, 0.15, 0.02), (-0.7, 0.19, 0.19, 0.02), (-0.3, 0.215, 0.23, 0.03)
+        (0.1, 0.19, 0.205, 0.03), (0.5, 0.125, 0.145, 0.04), (0.95, 0.07, 0.085, 0.06), (1.28, 0.03, 0.05, 0.07)
+    ]))
+    out.push(Part { mesh: body, mat: 0u32, craft: 1u32, rest: at(0.0, 0.0, 0.0), off: v(0.0, 0.0, 0.0), turn: 0.0, start: 0.0, spin: 0.0 })
+    let inner = g.add(wing(0.05, 1.12, 0.58, 0.46, -0.22, -0.2, 0.075))
+    let tip = g.add(wing(1.12, 1.48, 0.46, 0.36, -0.2, -0.17, 0.075))
+    let stab = g.add(wing(0.0, 0.52, 0.34, 0.22, 1.08, 1.13, 0.05))
+    for i in 0..2 {
+        let s: f32 = if i == 0 { 1.0 } else { -1.0 }
+        let face = bloodshot.transform_axis_angle(v(0.0, 0.0, 1.0), if i == 0 { 0.0 } else { PI })
+        let d = i.to_f32() * 0.03
+        out.push(Part { mesh: inner, mat: 0u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.12, 0.0), ..face }, off: v(0.42 * s, 0.45, 0.0), turn: 0.28 * s, start: 0.02 + d, spin: 0.0 })
+        out.push(Part { mesh: tip, mat: 1u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.12, 0.0), ..face }, off: v(0.28 * s, 0.6, 1.0), turn: 0.7 * s, start: 0.1 + d, spin: 0.0 })
+        out.push(Part { mesh: stab, mat: 1u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.08, 0.0), ..face }, off: v(0.55 * s, 0.35, 0.35), turn: -0.5 * s, start: 0.07 + d, spin: 0.0 })
+    }
+    let up = bloodshot.transform_axis_angle(v(0.0, 0.0, 1.0), PI * 0.5)
+    out.push(Part { mesh: g.add(wing(0.0, 0.5, 0.4, 0.22, 1.05, 1.16, 0.05)), mat: 1u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.09, 0.0), ..up }, off: v(0.0, 1.1, 0.35), turn: 1.2, start: 0.13, spin: 0.0 })
+    let glass = bloodshot.Transform3D.scaled(at(0.0, 0.2, -0.22), 0.13, 0.11, 0.3)
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.sphere(1.0, 3)), mat: 5u32, craft: 1u32, rest: glass, off: v(-0.1, 1.5, -0.35), turn: 0.9, start: 0.12, spin: 0.0 })
+    out.push(Part { mesh: g.add(gear()), mat: 2u32, craft: 1u32, rest: at(0.0, 0.0, 0.0), off: v(0.1, 0.0, -0.75), turn: 0.6, start: 0.05, spin: 0.0 })
+    let nose = bloodshot.transform_axis_angle(v(1.0, 0.0, 0.0), -PI * 0.5)
+    out.push(Part { mesh: g.add(prop(0.5, 0.14)), mat: 0u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.02, -1.04), ..nose }, off: v(0.15, 0.5, -0.5), turn: 2.5, start: 0.1, spin: 1.0 })
+    out.push(Part { mesh: g.add(bloodshot.Mesh3D.lathe([
+        bloodshot.profile3d(0.0, 0.0), bloodshot.profile3d(0.105, 0.0), bloodshot.profile3d(0.092, 0.07), bloodshot.profile3d(0.055, 0.14), bloodshot.profile3d(0.0, 0.18)
+    ], 40)), mat: 1u32, craft: 1u32, rest: bloodshot.Transform3D { origin: v(0.0, 0.02, -1.06), ..nose }, off: v(0.3, 0.6, -0.85), turn: 2.0, start: 0.14, spin: 0.0 })
+    out
+}
+
+
+// ---- generated shot table ----
+@SHOTS@
+
+priv fn ease(u: f32) -> f32 { bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.3, y1: 0.0, x2: 0.3, y2: 1.0 }, ui.clamp01(u)) }
+
+priv fn home_of(craft: u32) -> bloodshot.Transform3D {
+    if craft == 0u32 { bloodshot.Transform3D { origin: v(0.0, 0.31, -1.72), ..bloodshot.transform_axis_angle(v(0.0, 1.0, 0.0), 0.16) } }
+    else { bloodshot.Transform3D { origin: v(0.0, 0.45, 1.38), ..bloodshot.transform_axis_angle(v(0.0, 1.0, 0.0), -0.36) } }
+}
+
+priv fn pose(p: Part, t: f32) -> bloodshot.Transform3D {
+    let k = shot_kind(t)
+    let lt = t - shot_start(t)
+    let building = (k == 6u32 && p.craft == 0u32) || (k == 7u32 && p.craft == 1u32)
+    let bt: f32 = if building { lt * 0.45 - 0.15 } else { 10.0 }
+    let u = ui.clamp01((bt - p.start) / (LOCK_S - 0.18))
+    let gap = 1.0 - bloodshot.ease_at(bloodshot.Ease.Bezier { x1: 0.4, y1: 0.06, x2: 0.3, y2: 1.0 }, u)
+    let run: f32 = if shot_spin(t) > 0u32 { t } else { 0.0 }
+    let local = bloodshot.Transform3D { ..p.rest }
+        .rotated_about(p.rest.y, p.spin * 38.0 * run)
+        .rotated_about(v(0.35, 1.0, 0.25), p.turn * gap)
+    let placed = bloodshot.Transform3D { origin: p.rest.origin.add(p.off.mul(gap)), ..local }
+    if p.craft == 0u32 {
+        let a = shot_tilt(t) * ease(lt / 0.8)
+        return home_of(p.craft).compose(bloodshot.transform_axis_angle(v(1.0, 0.0, 0.0), a)).compose(placed)
+    }
+    home_of(p.craft).compose(placed)
+}
+
+// look at a point nearer the camera so the subject sits in the upper-middle of the frame (captions live low)
+priv fn raise(aim: bloodshot.V3, eye: bloodshot.V3, k: f32) -> bloodshot.V3 { v(aim.x + (eye.x - aim.x) * k, aim.y, aim.z + (eye.z - aim.z) * k) }
+
+priv fn camera(t: f32) -> bloodshot.Camera3D {
+    let k = shot_kind(t)
+    let u = ease((t - shot_start(t)) / shot_len(t))
+    let dr = v(0.0, 0.31, -1.72)
+    let pl = v(0.0, 0.45, 1.38)
+    let eye = v(0.0, 0.0, 0.0)
+    let aim = v(0.0, 0.0, 0.0)
+    if k == 0u32 { eye = v(3.6 - 1.0 * u, 7.8 - 0.5 * u, 9.0 - 0.6 * u); aim = v(0.0, 0.3, -0.1) }
+    else if k == 1u32 || k == 6u32 { let a = 0.55 + 0.55 * u; eye = dr.add(v(7.4 * std.f32.sin(a), 3.6, 7.4 * std.f32.cos(a))); aim = dr }
+    else if k == 2u32 || k == 7u32 { let a = -1.0 + 0.55 * u; eye = pl.add(v(7.4 * std.f32.sin(a), 3.0, 7.4 * std.f32.cos(a))); aim = pl }
+    else if k == 3u32 { eye = dr.add(v(0.25, 6.2 - 1.4 * u, 0.9)); aim = dr }
+    else if k == 4u32 { eye = pl.add(v(5.2 - 0.9 * u, 0.75, -0.9 + 0.6 * u)); aim = pl.add(v(0.0, 0.1, 0.0)) }
+    else if k == 5u32 { let m = dr.add(v(0.95, 0.1, 0.7)); eye = m.add(v(1.5 - 0.35 * u, 1.05, 1.6 - 0.3 * u)); aim = m }
+    else { eye = v(6.2 - 1.2 * u, 3.1, 10.8 - 0.8 * u); aim = v(0.0, 1.1, -1.2) }
+    let look = raise(aim, eye, 0.1)
+    bloodshot.Camera3D.photograph(eye, look, aim.sub(eye).length(), 0.36, 0.52, 0.0)
+}
+
+impl bloodshot.Painter for Build {
+    fn draw(r: Build, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("hangar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let t = bloodshot.secs(sample.t_ns)
+            let end = t + stage.shutter_s
+            expose(r, mut stage.scene3d, t, end)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.06, vignette: 0.16 })
+        }
+    }
+}
+
+priv fn expose(r: Build, mut s: bloodshot.Scene3D, t: f32, end: f32) {
+    s.begin_shutter(camera(t), camera(end), bloodshot.Trace3D {
+        spp: 24u32, bounces: 3u32, sample_key: .Some(30u64), denoise_passes: 3u32
+        environment: v(0.22, 0.22, 0.22), exposure: 1.25
+    })
+    s.instance(r.floor, at(0.0, -0.1, 0.0), bloodshot.Material3D { albedo: v(0.11, 0.105, 0.10), roughness: 0.55 })
+    s.instance(r.stripe, at(0.0, -0.085, 0.0), bloodshot.Material3D { albedo: v(0.75, 0.52, 0.04), roughness: 0.5 })
+    s.instance(r.wall, at(0.0, 0.0, 0.0), bloodshot.Material3D { albedo: v(0.30, 0.31, 0.32), roughness: 0.45, metallic: 0.6 })
+    s.instance(r.side, at(0.0, 0.0, 0.0), bloodshot.Material3D { albedo: v(0.26, 0.27, 0.28), roughness: 0.5, metallic: 0.5 })
+    s.instance(r.door, at(0.0, 0.0, 0.0), bloodshot.Material3D { albedo: v(0.05, 0.055, 0.06), roughness: 0.4, metallic: 0.7 })
+    s.instance(r.cabinet, at(0.0, 0.0, 0.0), bloodshot.Material3D { albedo: v(0.55, 0.05, 0.03), roughness: 0.35, clearcoat: 0.5, coat_roughness: 0.2 })
+    s.instance(r.lamp, at(0.0, 0.0, 0.0), bloodshot.Material3D { albedo: v(0.9, 0.9, 0.9), emission: v(14.0, 13.0, 11.5) })
+    for p in r.parts {
+        s.moving_instance_trs(p.mesh, pose(p, t), pose(p, end), material(p.mat))
+    }
+    let up = v(0.0, 0.0, -1.0)
+    s.area_light(r.card, v(-4.5, 8.5, -2.5), v(0.0, 0.0, 0.0), up, 4.0, 4.0, v(1050.0, 990.0, 880.0))
+    s.area_light(r.card, v(6.0, 5.0, 4.0), v(0.0, 0.2, 0.0), up, 2.5, 4.0, v(230.0, 228.0, 222.0))
+    s.area_light(r.card, v(0.0, 6.0, 8.0), v(0.0, 0.5, 0.0), up, 3.0, 2.0, v(160.0, 165.0, 175.0))
+}
+
+priv fn hangar_wall() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-12.0, -0.1, -7.6), v(12.0, 9.0, -7.4), 0.02, 1)
+    for i in 0..48 {
+        let x = -12.0 + i.to_f32() * 0.5
+        m.push_beveled_aabb(v(x, -0.1, -7.4), v(x + 0.14, 9.0, -7.25), 0.03, 2)
+    }
+    for j in 0..4 {
+        let y = 2.2 + j.to_f32() * 2.0
+        m.push_beveled_aabb(v(-12.0, y, -7.3), v(12.0, y + 0.12, -7.1), 0.02, 1)
+    }
+    m
+}
+
+priv fn hangar_side() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-9.2, -0.1, -8.0), v(-9.0, 9.0, 14.0), 0.02, 1)
+    for i in 0..44 {
+        let z = -8.0 + i.to_f32() * 0.5
+        m.push_beveled_aabb(v(-9.0, -0.1, z), v(-8.85, 9.0, z + 0.14), 0.03, 2)
+    }
+    m
+}
+
+priv fn hangar_door() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..4 {
+        let x = -5.0 + i.to_f32() * 2.5
+        m.push_beveled_aabb(v(x + 0.05, -0.1, -7.2), v(x + 2.45, 6.0, -7.05), 0.03, 2)
+    }
+    m.push_beveled_aabb(v(-5.3, 6.0, -7.2), v(5.3, 6.4, -6.95), 0.04, 2)
+    m
+}
+
+priv fn floor_stripe() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-7.0, 0.0, 4.6), v(7.0, 0.012, 4.85), 0.004, 1)
+    m.push_beveled_aabb(v(-7.0, 0.0, -5.2), v(7.0, 0.012, -4.95), 0.004, 1)
+    m.push_beveled_aabb(v(-6.0, 0.0, -5.2), v(-5.75, 0.012, 4.85), 0.004, 1)
+    m.push_beveled_aabb(v(5.75, 0.0, -5.2), v(6.0, 0.012, 4.85), 0.004, 1)
+    m
+}
+
+priv fn tool_cabinet() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_beveled_aabb(v(-8.6, -0.1, -6.8), v(-6.4, 2.2, -5.6), 0.06, 3)
+    m.push_beveled_aabb(v(6.6, -0.1, -6.9), v(8.4, 1.5, -5.8), 0.06, 3)
+    m
+}
+
+priv fn lamps() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    for i in 0..3 {
+        for j in 0..3 {
+            let x = -5.0 + i.to_f32() * 5.0
+            let z = -5.0 + j.to_f32() * 5.5
+            m.push_beveled_aabb(v(x - 0.9, 8.4, z - 0.25), v(x + 0.9, 8.5, z + 0.25), 0.02, 1)
+        }
+    }
+    m
+}
+
+priv fn film() -> bloodshot.Scene<Build> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let built = parts(mut g)
+    let rig = Build {
+        parts: move built
+        floor: g.add(bloodshot.Mesh3D.slab_segs(v(40.0, 0.2, 40.0), 0.02, 2))
+        wall: g.add(hangar_wall())
+        side: g.add(hangar_side())
+        door: g.add(hangar_door())
+        stripe: g.add(floor_stripe())
+        cabinet: g.add(tool_cabinet())
+        lamp: g.add(lamps())
+        card: g.add(bloodshot.Mesh3D.panel())
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Start")
+    seq.seek(bloodshot.ms(@DUR_MS@))
+    bloodshot.Scene<Build> {
+        title: "Hangar Stage", duration_ns: bloodshot.ms(@DUR_MS@), rig: move rig, geometry: move g
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(24u32), deep: true, ..bloodshot.CanvasSpec.hd1080p60().with_size_px(bloodshot.EvenPx(1080u32), bloodshot.EvenPx(1920u32)) }
+        tl: seq.compile_timeline()?, audio: []
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let params = try { bloodshot.FilmParams.parse(std.os.args())? } catch { u => return cli.report(u) }
+        try {
+            params.apply_cli_overrides()?
+            let .Some(opts) = params.finish()? else { return 0u8 }
+            bloodshot.run_scene_cli(film()?, opts)
+        } catch {
+            e => { std.sys.Stdio.eprintln("Hangar Stage: ${e.detail}"); 1u8 }
+        }
+    }
+}

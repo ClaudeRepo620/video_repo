@@ -1,0 +1,609 @@
+/// Self-update fetch, verification, executable mode-bit policy, and staged installation for
+/// `bloodshot.cli`.
+namespace bloodshot.cli
+
+priv const EXE_MODE: u16 = 493u16 // 0o755
+priv const MODE_PERM_MASK: u16 = 4095u16 // 0o7777 (special + rwx bits)
+priv const MODE_ALLOWED_MASK: u16 = 493u16 // 0o755 (drop special and group/other write bits)
+priv const MODE_EXEC_ANY: u16 = 73u16 // 0o111
+priv const MODE_EXEC_OWNER: u16 = 64u16 // 0o100
+
+priv fn resolve_self_exe() -> ExeResolution needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let invoked = match std.sys.Env.arg0_bytes() {
+        .Some(b) => b.to_str() ?? ""
+        .None => ""
+    }
+    if invoked.starts_with("/") && is_managed_path(invoked) {
+        return ExeResolution.Managed { path: invoked }
+    }
+    let raw_self = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "failed to query executable path" }
+    }
+    if raw_self.len() == 0 || !std.path.is_abs_in(std.path.host_flavor(), raw_self) {
+        return ExeResolution.Invalid { reason: "could not determine absolute executable path" }
+    }
+    let canonical = try { std.sys.Fs.resolve(raw_self)? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "failed to resolve executable path '$raw_self'" }
+    }
+    let checked = validate_exe_paths(invoked, raw_self, canonical)
+    let ExeResolution.Ok { path } = checked else { return checked }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return ExeResolution.Invalid { reason: "executable path '$path' does not exist" }
+    }
+    if st.kind != std.sys.FileKind.File {
+        return ExeResolution.Invalid { reason: "executable path '$path' is not a regular file" }
+    }
+    ExeResolution.Ok { path: path.clone() }
+}
+
+priv const CMD_REASON_MAX_BYTES: u64 = 160
+
+priv enum CmdResult {
+    Ok { stdout: str }
+    Exited { status: std.sys.Exit, stderr: str }
+    SpawnFailed
+}
+
+priv fn CmdResult.is_ok(r: CmdResult) -> bool {
+    r is .Ok
+}
+
+/// First non-empty line of `raw`, restricted to printable ASCII and capped in length so subprocess
+/// stderr stays safe and concise in a single-line diagnostic.
+priv fn sanitize_cmd_stderr(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == '\n' || b == '\r' {
+            if started { break }
+            continue
+        }
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            if !started && b == ' ' { continue }
+            started = true
+            if out.len() >= CMD_REASON_MAX_BYTES { break }
+            out.push_byte(b)
+        } else if started && out.len() < CMD_REASON_MAX_BYTES {
+            out.push_byte(' ')
+        }
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+priv fn CmdResult.failure_reason(r: CmdResult) -> str {
+    match r {
+        .Ok => "ok"
+        .SpawnFailed => "failed to start command"
+        .Exited { status, stderr } => {
+            let head = match status {
+                .Code { code } => "exit $code"
+                .Signal { number } => "signal $number"
+                .Unknown => "unknown exit status"
+            }
+            let detail = sanitize_cmd_stderr(stderr)
+            if detail.is_empty() { head } else { "$head: $detail" }
+        }
+    }
+}
+
+priv fn run_cmd_in(prog: str, cwd: str, args: Vec<str>) -> CmdResult needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .SpawnFailed
+    }
+    if ran.status is std.sys.Exit.Code { code: 0u8 } {
+        .Ok { stdout: ran.stdout }
+    } else {
+        .Exited { status: ran.status, stderr: ran.stderr }
+    }
+}
+
+priv fn run_cmd(prog: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+    run_cmd_in(prog, "", args).is_ok()
+}
+
+priv fn make_temp_dir(parent: str, prefix: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let flavor = std.path.host_flavor()
+    if parent.len() == 0 || !std.path.is_abs_in(flavor, parent) { return .None }
+    if std.os.windows() {
+        for attempt in 0..64u64 {
+            let (pid, nonce) = std.sys.Fs.temp_seed(prefix)
+            let dir = std.path.join_in(flavor, parent, "${prefix}.${pid}-${nonce}-${attempt}")
+            let made = try { std.sys.Fs.create_dir_mode(dir, 448u32)?; true } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind is std.sys.IoKind.Exists { false } else { return .None }
+                }
+            }
+            if made {
+                let st = try { std.sys.Fs.lstat(dir)? } catch {
+                    std.sys.IoError { .. } => { remove_tree_quiet(dir); return .None }
+                }
+                if st.kind != std.sys.FileKind.Dir {
+                    remove_tree_quiet(dir)
+                    return .None
+                }
+                return .Some(dir)
+            }
+        }
+        return .None
+    }
+    let tmpl = std.path.join(parent, "$prefix.XXXXXX")
+    let .Ok { stdout: out } = run_cmd_in("mktemp", "", ["-d", tmpl]) else { return .None }
+    let dir = trim_trailing_newlines(out)
+    if dir.len() == 0 || !std.path.is_abs_in(flavor, dir) {
+        if dir.len() > 0 && dir != parent { remove_tree_quiet(dir) }
+        return .None
+    }
+    let st = try { std.sys.Fs.lstat(dir)? } catch {
+        std.sys.IoError { .. } => {
+            if dir != parent { remove_tree_quiet(dir) }
+            return .None
+        }
+    }
+    if st.kind != std.sys.FileKind.Dir { return .None }
+    .Some(dir)
+}
+
+priv fn temp_base_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("TMPDIR") is .Some(val) && val.len() > 0 && val.starts_with("/") {
+        return val
+    }
+    "/tmp"
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn is_valid_target_mode(mode: u16) -> bool {
+    (mode & MODE_ALLOWED_MASK) == mode && (mode & MODE_EXEC_ANY) != 0u16
+}
+
+priv fn intended_exe_mode(existing_mode: u16) -> u16 {
+    let perms = existing_mode & MODE_ALLOWED_MASK
+    if perms == 0u16 { return EXE_MODE }
+    if (perms & MODE_EXEC_ANY) == 0u16 { return perms | MODE_EXEC_OWNER }
+    perms
+}
+
+priv fn mode_to_octal(mode: u16) -> str {
+    let d3 = (mode >> 9u16) & 7u16
+    let d2 = (mode >> 6u16) & 7u16
+    let d1 = (mode >> 3u16) & 7u16
+    let d0 = mode & 7u16
+    "${d3}${d2}${d1}${d0}"
+}
+
+priv fn chmod_and_verify_fd(fd: std.os.Fd, target_mode: u16, want_id: std.sys.FileId) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to inspect extracted binary")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Some("extracted binary is not a regular file")
+    }
+    if st.file_id() != .Some(want_id) {
+        return .Some("extracted binary changed before setting permissions")
+    }
+    if std.sys.Fs.native_fd(fd).is_none() {
+        return .Some("cannot set executable mode on non-native filesystem")
+    }
+    try { std.os.fchmod(fd.borrow().raw_fd(), target_mode.to_u32())? } catch {
+        std.os.Errno { code } => return .Some("failed to set permissions on extracted binary (errno $code)")
+    }
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to verify permissions on extracted binary")
+    }
+    let actual = after.mode & MODE_PERM_MASK
+    if after.kind != std.sys.FileKind.File || after.file_id() != .Some(want_id) {
+        return .Some("extracted binary changed while verifying permissions")
+    }
+    if actual != target_mode {
+        return .Some("extracted binary mode mismatch (got ${mode_to_octal(actual)}, expected ${mode_to_octal(target_mode)})")
+    }
+    .None
+}
+
+priv fn apply_staged_mode(path: str, target_mode: u16) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    if !is_valid_target_mode(target_mode) {
+        return .Some("refusing to apply invalid executable mode ${mode_to_octal(target_mode)}")
+    }
+    apply_staged_regular_mode(path, target_mode)
+}
+
+priv fn apply_staged_regular_mode(path: str, target_mode: u16) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    if (target_mode & MODE_ALLOWED_MASK) != target_mode {
+        return .Some("refusing to apply invalid file mode ${mode_to_octal(target_mode)}")
+    }
+    let initial = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("extracted binary missing")
+    }
+    if initial.kind != std.sys.FileKind.File {
+        return .Some("extracted binary is not a regular file")
+    }
+    let .Some(want_id) = initial.file_id() else {
+        return .Some("failed to identify extracted binary before setting permissions")
+    }
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to open extracted binary without following symlinks")
+    }
+    let fd_err = chmod_and_verify_fd(fd, target_mode, want_id)
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+    match fd_err {
+        .Some(reason) => return .Some(reason)
+        .None => {}
+    }
+    let verified = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("extracted binary missing after setting permissions")
+    }
+    let actual = verified.mode & MODE_PERM_MASK
+    if verified.kind != std.sys.FileKind.File || verified.file_id() != .Some(want_id) || actual != target_mode {
+        return .Some("extracted binary changed or mode mismatch after setting permissions")
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct InstallReceipt {
+    app: str
+    artifact: str
+    channel: str
+    method: str
+    root: str
+}
+
+priv fn install_support_dir() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.len() == 0 { return .None }
+    let data_home = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if v.len() > 0 { v.clone() } else { std.path.join(home, ".local/share") }
+        .None => std.path.join(home, ".local/share")
+    }
+    .Some(std.path.join(data_home, "bloodshot"))
+}
+
+priv fn direct_install_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(support_dir) = install_support_dir() else { return .None }
+    let receipt_path = std.path.join(support_dir, "install.json")
+    let raw = try { std.sys.Fs.read(receipt_path)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let receipt = try { std.json.decode_bytes<InstallReceipt>(raw.view_of())? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    if receipt.app != "bloodshot" || receipt.artifact != "cli" || receipt.method != "direct" {
+        return .None
+    }
+    .Some(receipt.root.clone())
+}
+
+priv fn verify_sha256_file(dir: str, name: str, expected: str) -> bool needs { std.sys.Fs } {
+    if !is_valid_sha256(expected) { return false }
+    let path = std.path.join(dir, name)
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let off = 0u64
+    let ok = try {
+        loop {
+            chunk.clear()
+            let got = std.sys.Fs.read_at(fd, off, 65536u64, mut chunk)?
+            if got == 0 { break }
+            h.update(chunk.view_of())
+            off += got
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok { return false }
+    let got = std.enc.hex_32(h.finish())
+    let want = std.text.ascii_lower_str(expected)
+    std.crypto.ct_eq(got, want)
+}
+
+priv fn verify_linux_signature(stage_dir: str, tarball_name: str, binary_sha: str, sig: ReleaseTarget) -> Option<str>
+    needs { std.sys.Fs, std.sys.Process } {
+    if !is_valid_sha256(sig.sha256) { return .Some("invalid SHA-256 digest for Linux signature in manifest") }
+    let .Some(sig_url) = resolve_download_url(sig.url) else {
+        return .Some("rejected untrusted Linux signature URL in manifest")
+    }
+    let sig_path = std.path.join(stage_dir, "bloodshot.sig")
+    if !run_cmd("curl", [
+        "-fsSL",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--proto-redir", "=https",
+        "--retry", "2",
+        "--max-time", "60",
+        "-A", user_agent(),
+        "-o", sig_path.clone(),
+        sig_url,
+    ]) {
+        return .Some("Linux signature download failed")
+    }
+    let st = try { std.sys.Fs.lstat(sig_path)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to inspect downloaded Linux signature")
+    }
+    if st.kind != std.sys.FileKind.File || st.len != 64u64 {
+        return .Some("Linux signature is not 64 bytes")
+    }
+    if sig.size > 0 && st.len != sig.size {
+        return .Some("Linux signature size mismatch")
+    }
+    if !verify_sha256_file(stage_dir, "bloodshot.sig", sig.sha256) {
+        return .Some("Linux signature SHA-256 verification failed")
+    }
+    let pem_path = std.path.join(stage_dir, "linux-signing.pub")
+    let pem = "-----BEGIN PUBLIC KEY-----\n$LINUX_SIGNING_KEY\n-----END PUBLIC KEY-----\n"
+    try { std.sys.Fs.write_atomic(pem_path, pem)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to write Linux signing key")
+    }
+    let msg_path = std.path.join(stage_dir, "linux-signed.txt")
+    let msg = "anomaly.bloodshot.linux-artifact.v1\n$binary_sha\n"
+    try { std.sys.Fs.write_atomic(msg_path, msg)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to write Linux signature message")
+    }
+    if !run_cmd("openssl", [
+        "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", pem_path, "-in", msg_path, "-sigfile", sig_path,
+    ]) {
+        return .Some("Linux release signature does not verify")
+    }
+    .None
+}
+
+priv fn fetch_manifest(tmp_path: str) -> Option<ReleaseManifest> needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    let url = manifest_url()
+    let res = run_cmd_in("curl", "", [
+        "-fsS",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--retry", "2",
+        "--max-time", "30",
+        "-A", user_agent(),
+        "-o", tmp_path.clone(),
+        url.clone(),
+    ])
+    if !res.is_ok() {
+        let reason = res.failure_reason()
+        std.sys.Stdio.eprintln("bloodshot update: failed to fetch $url ($reason)")
+        return .None
+    }
+    let body = try { std.sys.Fs.read(tmp_path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to read downloaded manifest")
+            return .None
+        }
+    }
+    let parsed = try { std.json.decode_bytes<ReleaseManifest>(body.view_of())? } catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: invalid manifest at byte $at (expected $expected)")
+            return .None
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn run_update(check_only: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let .Some(manifest_dir) = make_temp_dir(temp_base_dir(), "bloodshot-update") else {
+        std.sys.Stdio.eprintln("bloodshot update: failed to create temporary directory")
+        return 1u8
+    }
+    defer { remove_tree_quiet(manifest_dir) }
+
+    let manifest_file = std.path.join(manifest_dir, "manifest.json")
+    let .Some(m) = fetch_manifest(manifest_file) else { return 1u8 }
+    let latest = m.release.version
+    if latest == BLOODSHOT_VERSION {
+        let _ = bloodshot.write_stdout("up to date: bloodshot $BLOODSHOT_VERSION ($BLOODSHOT_CHANNEL)\n")
+        return 0u8
+    }
+
+    let host = host_targets(m.release.targets)
+    let sig_opt = host.signature
+    let .Some(target) = host.target else {
+        std.sys.Stdio.eprintln("bloodshot update: no ${host_target_label()} target in manifest for $latest")
+        return 1u8
+    }
+
+    if check_only {
+        let _ = bloodshot.write_stdout("update available: bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+        return 0u8
+    }
+
+    if BLOODSHOT_VERSION == "0.0.0-local" {
+        std.sys.Stdio.eprintln("bloodshot update: refusing to self-update a source build (0.0.0-local)")
+        return 1u8
+    }
+
+    let exe = match resolve_self_exe() {
+        .Ok { path } => path
+        .Managed { path } => {
+            std.sys.Stdio.eprintln("bloodshot update: install at '$path' is externally managed; update via its package manager")
+            return 1u8
+        }
+        .Invalid { reason } => {
+            std.sys.Stdio.eprintln("bloodshot update: $reason")
+            return 1u8
+        }
+    }
+
+    let exe_stat = try { std.sys.Fs.lstat(exe)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to inspect executable '$exe'")
+            return 1u8
+        }
+    }
+    if exe_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: executable path '$exe' is not a regular file")
+        return 1u8
+    }
+    let target_mode = intended_exe_mode(exe_stat.mode)
+
+    if !is_valid_sha256(target.sha256) {
+        std.sys.Stdio.eprintln("bloodshot update: invalid SHA-256 digest in manifest")
+        return 1u8
+    }
+
+    let .Some(dl_url) = resolve_download_url(target.url) else {
+        std.sys.Stdio.eprintln("bloodshot update: rejected untrusted download URL in manifest")
+        return 1u8
+    }
+
+    let exe_dir = try { std.path.parent(exe)? } catch {
+        std.NotFound {} => {
+            std.sys.Stdio.eprintln("bloodshot update: could not determine parent directory for '$exe'")
+            return 1u8
+        }
+    }
+    let .Some(receipt_root) = direct_install_root() else {
+        std.sys.Stdio.eprintln("bloodshot update: install at '$exe' has no direct install.json receipt; reinstall with the install script or use your package manager")
+        return 1u8
+    }
+    if receipt_root != exe_dir {
+        std.sys.Stdio.eprintln("bloodshot update: install at '$exe' is not owned by the Bloodshot installer receipt '$receipt_root'")
+        return 1u8
+    }
+
+    let .Some(stage_dir) = make_temp_dir(exe_dir, ".bloodshot-update") else {
+        std.sys.Stdio.eprintln("bloodshot update: failed to create staging directory in '$exe_dir'")
+        return 1u8
+    }
+    defer { remove_tree_quiet(stage_dir) }
+
+    let tarball = std.path.join(stage_dir, "bloodshot.tar.gz")
+    if !run_cmd("curl", [
+        "-fsSL",
+        "--proto", "=https",
+        "--tlsv1.2",
+        "--proto-redir", "=https",
+        "--retry", "2",
+        "--max-time", "120",
+        "-A", user_agent(),
+        "-o", tarball.clone(),
+        dl_url,
+    ]) {
+        std.sys.Stdio.eprintln("bloodshot update: download failed")
+        return 1u8
+    }
+
+    let tb_stat = try { std.sys.Fs.lstat(tarball)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: failed to inspect downloaded archive")
+            return 1u8
+        }
+    }
+    if tb_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: downloaded archive is not a regular file")
+        return 1u8
+    }
+    if target.size > 0 && tb_stat.len != target.size {
+        std.sys.Stdio.eprintln("bloodshot update: downloaded size mismatch (got ${tb_stat.len}, expected ${target.size})")
+        return 1u8
+    }
+
+    if !verify_sha256_file(stage_dir, "bloodshot.tar.gz", target.sha256) {
+        std.sys.Stdio.eprintln("bloodshot update: SHA-256 verification failed")
+        return 1u8
+    }
+
+    if std.os.target() is .Linux {
+        let .Some(sig) = sig_opt else {
+            std.sys.Stdio.eprintln("bloodshot update: no linux-x64-sig target in manifest for $latest")
+            return 1u8
+        }
+        if verify_linux_signature(stage_dir, "bloodshot.tar.gz", target.sha256, sig) is .Some(reason) {
+            std.sys.Stdio.eprintln("bloodshot update: $reason")
+            return 1u8
+        }
+    }
+
+    let bundle_plan = empty_linux_bundle_plan()
+    let extract_args: Vec<str> = [
+        "--no-same-owner", "--no-same-permissions",
+        "-xzf", tarball.clone(), "-C", stage_dir.clone(), "--", "bloodshot",
+    ]
+    if std.os.target() is .Linux {
+        match inspect_linux_bundle(tarball) {
+            .Ok { plan } => {
+                for name in plan.libs { extract_args.push("lib/$name") }
+                if plan.has_license { extract_args.push(FFMPEG_LICENSE_NAME.clone()) }
+                bundle_plan = plan
+            }
+            .Invalid { reason } => {
+                std.sys.Stdio.eprintln("bloodshot update: $reason")
+                return 1u8
+            }
+        }
+    }
+    if !run_cmd("tar", extract_args) {
+        std.sys.Stdio.eprintln("bloodshot update: failed to extract release archive")
+        return 1u8
+    }
+
+    let staged = std.path.join(stage_dir, "bloodshot")
+    let staged_stat = try { std.sys.Fs.lstat(staged)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("bloodshot update: extracted binary missing")
+            return 1u8
+        }
+    }
+    if staged_stat.kind != std.sys.FileKind.File {
+        std.sys.Stdio.eprintln("bloodshot update: extracted binary is not a regular file")
+        return 1u8
+    }
+
+    if std.os.target() is .MacOs {
+        let req_arg = "-R=$UPDATE_REQUIREMENT"
+        if !run_cmd("codesign", ["--verify", "--strict", "--check-notarization", req_arg, staged.clone()]) {
+            std.sys.Stdio.eprintln("bloodshot update: codesign update requirement verification failed")
+            return 1u8
+        }
+    }
+
+    if apply_staged_mode(staged, target_mode) is .Some(reason) {
+        std.sys.Stdio.eprintln("bloodshot update: $reason")
+        return 1u8
+    }
+
+    let bundle_rb = empty_bundle_rollback()
+    if std.os.target() is .Linux && (!bundle_plan.libs.is_empty() || bundle_plan.has_license) {
+        let .Some(support_dir) = install_support_dir() else {
+            std.sys.Stdio.eprintln("bloodshot update: failed to resolve support directory")
+            return 1u8
+        }
+        match install_linux_bundle(stage_dir, exe_dir, support_dir, bundle_plan) {
+            .Ok { rollback } => bundle_rb = rollback
+            .Failed { reason } => {
+                std.sys.Stdio.eprintln("bloodshot update: $reason")
+                return 1u8
+            }
+        }
+    }
+
+    try { std.sys.Fs.rename(staged, exe)? } catch {
+        std.sys.IoError { .. } => {
+            match rollback_bundle(bundle_rb) {
+                .Some(rb_err) => std.sys.Stdio.eprintln("bloodshot update: failed to replace $exe ($rb_err)")
+                .None => std.sys.Stdio.eprintln("bloodshot update: failed to replace $exe")
+            }
+            return 1u8
+        }
+    }
+    commit_bundle(bundle_rb)
+
+    let _ = bloodshot.write_stdout("updated bloodshot $BLOODSHOT_VERSION -> $latest ($BLOODSHOT_CHANNEL)\n")
+    0u8
+}
+
+/// Cross-file helper exposing file-local `CmdResult.failure_reason` to `bloodshot_install_tests.blood`.
+priv fn cmd_failure_reason(r: CmdResult) -> str { r.failure_reason() }

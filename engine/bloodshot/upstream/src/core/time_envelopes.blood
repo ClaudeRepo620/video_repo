@@ -1,0 +1,23 @@
+/// Pure, zero-allocation scalar envelopes over the nanosecond scene clock (`ramp`, `smoother`,
+/// `ease_window`, `flash`, `secs`), delegated to `pkg/timeline`.
+namespace bloodshot
+
+/// Linear progress of `t_ns` through `[start_ns, start_ns + dur_ns]`, clamped to `[0, 1]`.
+@inline
+pub fn ramp(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 { timeline.ramp(t_ns, start_ns, dur_ns) }
+
+/// Minimum-jerk quintic smootherstep: continuous velocity and acceleration at both rests.
+@inline
+pub fn smoother(u: f32) -> f32 { timeline.smoother(u) }
+
+/// Eased window: `smoother(ramp(t_ns, start_ns, dur_ns))`.
+@inline
+pub fn ease_window(t_ns: u64, start_ns: u64, dur_ns: u64) -> f32 { timeline.ease_window(t_ns, start_ns, dur_ns) }
+
+/// A flash: zero before `at_ns`, instant attack to 1, then a convex decay to 0 over `decay_ns`.
+@inline
+pub fn flash(t_ns: u64, at_ns: u64, decay_ns: u64) -> f32 { timeline.flash(t_ns, at_ns, decay_ns) }
+
+/// Seconds since the scene start, as `f32`.
+@inline
+pub fn secs(t_ns: u64) -> f32 { timeline.to_secs_f32(t_ns) }

@@ -1,0 +1,471 @@
+/// Hermetic regression tests for Batch 1 host/project/macOS fixes.
+namespace bloodshot
+
+priv fn b1_manifest(rate_num: u64, rate_den: u64, start: u64, end: u64, codec: str) -> ProjectManifest {
+    ProjectManifest {
+        width: 64u32, height: 64u32, rate_num, rate_den, start, end
+        codec: codec.clone(), quality: 18u8, files: ["dummy.mp4"], clips: []
+    }
+}
+
+priv fn b1_clip(at: u64, duration: u64, speed_num: u64, speed_den: u64) -> ProjectClip {
+    ProjectClip {
+        file: 0, at, duration, source_in: 0, speed_num, speed_den
+        rect: [0.0f32, 0.0, 64.0, 64.0], crop: [0.0f32, 0.0, 0.0, 0.0]
+        opacity: 1.0, blend: "normal", effects: [], curves: []
+    }
+}
+
+priv fn b1_ramp_spec() -> ProjectRampSpec {
+    ProjectRampSpec {
+        offset: 0, source_frames: 100
+        keys: [
+            ProjectRateKey { at: 0, num: 1i32, den: 1u32 },
+            ProjectRateKey { at: 10, num: 2i32, den: 1u32 },
+        ]
+    }
+}
+
+test "bloodshot.project_clock: rejects zero rate components and non-1x or reverse ramps" {
+    let c = b1_clip(0, 10, 1, 1)
+    for (rn, rd) in [(0u64, 1u64), (24u64, 0u64), (0u64, 0u64)] {
+        let rej = try { let _ = project_clock(b1_manifest(rn, rd, 0, 10, "h264"), c, 0)?; false }
+            catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+        assert rej
+    }
+    let p = b1_manifest(24, 1, 0, 10, "h264")
+    for (sn, sd) in [(1u64, 2u64), (2u64, 1u64)] {
+        let cr = ProjectClip { ramp: .Some(b1_ramp_spec()), ..b1_clip(0, 10, sn, sd) }
+        let rej = try { let _ = project_clock(p, cr, 0)?; false }
+            catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+        assert rej
+    }
+    let bad_clocks: [ProjectClock; 3] = [
+        ProjectClock { first: 0, step: 1, reverse: false, scale: 2, ns_num: NS_PER_S, ns_den: 48 },
+        ProjectClock { first: 0, step: 2, reverse: false, scale: 1, ns_num: NS_PER_S, ns_den: 24 },
+        ProjectClock { first: 10, step: 1, reverse: true, scale: 1, ns_num: NS_PER_S, ns_den: 24 },
+    ]
+    for clk in bad_clocks {
+        let rej = try { let _ = project_ramp_map(b1_ramp_spec(), 0, clk, 5, 100)?; false }
+            catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+        assert rej
+    }
+}
+
+test "bloodshot.project_manifest: project_encoder guards end < start and project_runs skips expired clips" {
+    for (s, e) in [(5u64, 4u64), (5u64, 5u64), (5u64, 7u64)] {
+        let rej = try { let _ = project_encoder(b1_manifest(24, 1, s, e, "png"))?; false }
+            catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+        assert rej
+    }
+    assert project_encoder(b1_manifest(24, 1, 5, 6, "png"))? is .None
+
+    let base = player_test_layer(1.0)
+    let expired = ProjectLayer { index: 0, at: 0, end: 5, duration: 5, triangles: 50000, ..base }
+    let zero_dur = ProjectLayer { index: 1, at: 10, end: 10, duration: 0, triangles: 50000, ..base }
+    let overlap = ProjectLayer { index: 2, at: 2, end: 12, duration: 10, triangles: 4, ..base }
+    let (runs, ids, peak) = project_runs([expired, zero_dur, overlap], 5)?
+    assert runs.len() == 1 && runs[0].at == 5 && ids.len() == 1 && ids[0] == 2 && peak == 4
+}
+
+test "bloodshot.project_player: project_emitter_ns handles reverse clock and static_gradient checks matte/blend" {
+    let base = player_test_layer(1.0)
+    let rev = ProjectLayer {
+        clock: ProjectClock { first: 10, step: 1, reverse: true, scale: 1, ns_num: NS_PER_S, ns_den: 10 }
+        duration: 10
+        ..base
+    }
+    let t0 = project_emitter_ns(rev, 0.0)
+    let tm = project_emitter_ns(rev, 0.5)
+    let t1 = project_emitter_ns(rev, 1.0)
+    assert t0 == NS_PER_S && t1 == 900_000_000 && tm == 950_000_000
+
+    provide { std.sys.SystemFs, Host, TextHost } {
+        let grad = ProjectGradient { from_rgb: 0x112233u32, to_rgb: 0x445566u32 }
+        let r = ui.Rect.new(0.0, 0.0, 64.0, 64.0)
+        let plain = project_style(ProjectClip { gradient: .Some(grad), ..b1_clip(0, 5, 1, 1) }, r, 24, 1, 0u32, 0)?
+        let matte = project_style(ProjectClip { gradient: .Some(grad), matte_route: -1i32, ..b1_clip(0, 5, 1, 1) }, r, 24, 1, 0u32, 0)?
+        let screen = project_style(ProjectClip { gradient: .Some(grad), blend: "screen", ..b1_clip(0, 5, 1, 1) }, r, 24, 1, 0u32, 0)?
+        assert plain.static_gradient && !matte.static_gradient && !screen.static_gradient
+    }
+}
+
+test "bloodshot.linear_preview: rejects zero, oversized, and buffer-exceeding output before draw_linear_plate" {
+    provide { std.sys.SystemFs, Host } {
+        let proj = preview_test_manifest(2, "/tmp/unused_plate.exr")
+        let state = LinearPreviewState {
+            project: move proj, camera_frames: [], exr_frames: [1u64]
+            layers: [], styles: [], runs: [], ids: []
+        }
+        let pixels = std.bytes.Bytes.zeroed(4 * 4 * 4)
+        let stats = std.buf.filled<u64>(LINEAR_PREVIEW_STATS, 0)
+        for (w, h) in [(0u32, 4u32), (4u32, 0u32), (5u32, 4u32), (4u32, 5u32), (0xFFFF_FFFFu32, 0xFFFF_FFFFu32)] {
+            let req = LinearPreviewRequest {
+                reload: false, frame: 0, exr: .None, width: w, height: h
+                crop: PreviewCrop { w: 4u32, h: 4u32 }
+            }
+            let rej = try {
+                let _ = linear_preview_answer(0, mut state, mut pixels, mut stats, req, "/tmp/p.json", "/tmp/f.bgra")?
+                false
+            } catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+            assert rej
+        }
+        let small = std.bytes.Bytes.zeroed(8)
+        let req_small = LinearPreviewRequest {
+            reload: false, frame: 0, exr: .None, width: 4u32, height: 4u32
+            crop: PreviewCrop { w: 4u32, h: 4u32 }
+        }
+        let rej_small = try {
+            let _ = linear_preview_answer(0, mut state, mut small, mut stats, req_small, "/tmp/p.json", "/tmp/f.bgra")?
+            false
+        } catch { Error { kind: ErrorKind.Cli, .. } => true, other => fail other }
+        assert rej_small
+    }
+}
+
+test "bloodshot.mac: avwriter rejects unsupported codec_id and truncated WAV data chunk" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, Host } {
+        let Option.Some(dir) = open_test_dir("b1_av") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let out_mp4 = std.path.join_in(std.path.host_flavor(), dir, "out.mp4")
+        let empty = std.bytes.Bytes.with_capacity(0)
+        for bad_codec in [3u64, 4u64, 63u64, 67u64] {
+            let h = Host.av_open_with_bitrate(out_mp4, 64, 64, 30, bad_codec, 0, 18, 0u32, 0u32, 0, empty.view_of())
+            assert h == 0
+            assert c_last_error_str(HostErrorChannel.Av).contains("codec_id")
+        }
+        // Valid 16-byte PCM fmt chunk (48kHz stereo 16-bit) + data chunk declaring 1000 bytes with only 8 present.
+        let wav_path = std.path.join_in(std.path.host_flavor(), dir, "trunc.wav")
+        let wav: Vec<u8> = [
+            82u8, 73u8, 70u8, 70u8, 0x38u8, 0x04u8, 0u8, 0u8,
+            87u8, 65u8, 86u8, 69u8,
+            102u8, 109u8, 116u8, 32u8, 16u8, 0u8, 0u8, 0u8,
+            1u8, 0u8, 2u8, 0u8,
+            0x80u8, 0xBBu8, 0u8, 0u8,
+            0x00u8, 0xEEu8, 0x02u8, 0u8,
+            4u8, 0u8, 16u8, 0u8,
+            100u8, 97u8, 116u8, 97u8, 0xE8u8, 0x03u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+        std.sys.Fs.write(wav_path, wav)?
+        let h2 = Host.av_open_with_bitrate(out_mp4, 64, 64, 30, 0, 0, 18, 0u32, 0u32, 0, wav_path)
+        assert h2 == 0
+        assert c_last_error_str(HostErrorChannel.Av).contains("truncated")
+        assert !(std.sys.Fs.exists(out_mp4) ?? true)
+    }
+}
+
+test "bloodshot.mac: ink_trail cool_alpha=0 tail, distortion_wave dispersion=0, and blood_rain run cleanly" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        // 1. ink_trail with cool_alpha = 0 at endpoint p2 (bt == 1.0): must draw crimson ink, not NaN/0.
+        let ink_spec = bloodshot.gpu.CustomShaderSpec.ink_trail()
+        let ink_h = Host.shader_compile_msl(ink_spec.source(), ink_spec.entry)
+        assert ink_h != 0
+        let img: buf<u8> = std.buf.filled<u8>(64 * 64 * 4, 0u8)
+        let mi: [u8] = std.buf.slice_mut<u8>(mut img, 0, 64 * 64 * 4)
+        let ip = bloodshot.gpu.ink_trail_params(bloodshot.gpu.InkTrailParams {
+            start_x: 10.0, start_y: 32.0, control_x: 30.0, control_y: 32.0, end_x: 50.0, end_y: 32.0,
+            width_pt: 12.0, cool_alpha: 0.0, seed: 1.0, color: ui.Color.from_rgb(0xFF2020u32, 1.0),
+        })
+        assert Host.shader_dispatch_custom(mut mi, 64u32, 64u32, 1.0, ink_h, 0.0, 0.0, 64.0, 64.0, 0.0, 1.0, ip.raw()) == 1
+        // Pixel (50, 32) is right on p2; BGRA red channel is byte +2 and must be strongly lit.
+        let r_tail = std.buf.get<u8>(img, (32 * 64 + 50) * 4 + 2)
+        assert r_tail > 100u8
+
+        // 2. blood_rain compiles and runs at time_s = 10.0 on wide 320x64 stamp (past int32 prime overflow threshold).
+        let rain_spec = bloodshot.gpu.CustomShaderSpec.blood_rain()
+        let rain_h = Host.shader_compile_msl(rain_spec.source(), rain_spec.entry)
+        assert rain_h != 0
+        let rimg: buf<u8> = std.buf.filled<u8>(320 * 64 * 4, 0u8)
+        let mr: [u8] = std.buf.slice_mut<u8>(mut rimg, 0, 320 * 64 * 4)
+        let rp = bloodshot.gpu.blood_rain_params(1.0, 0.15, 1.0, 0.5, 3.0)
+        assert Host.shader_dispatch_custom(mut mr, 320u32, 64u32, 1.0, rain_h, 0.0, 0.0, 320.0, 64.0, 10.0, 1.0, rp.raw()) == 1
+
+        // 3. distortion_wave compiles and matches between dispersion=0 and tiny dispersion=1e-5 (blur + card + non-blur).
+        let wv_spec = bloodshot.gpu.CustomShaderSpec.distortion_wave()
+        let wv_h = Host.shader_compile_msl(wv_spec.source(), wv_spec.entry)
+        assert wv_h != 0
+        let base_w: buf<u8> = std.buf.filled<u8>(128 * 128 * 4, 255u8)
+        for y in 0u64..128 {
+            for x in 0u64..128 {
+                let i = (y * 128 + x) * 4
+                std.buf.set(mut base_w, i, ((x * 2) & 255).to_u8())
+                std.buf.set(mut base_w, i + 1, ((y * 2) & 255).to_u8())
+                std.buf.set(mut base_w, i + 2, (((x + y)) & 255).to_u8())
+            }
+        }
+        let packed_w: Vec<f32> = []
+        let none_w: [bloodshot.gpu.LayerInst; 0] = []
+        for blur in [0.0f32, 10.0f32] {
+            let a = base_w.clone()
+            let b = base_w.clone()
+            let ma: [u8] = std.buf.slice_mut<u8>(mut a, 0, 128 * 128 * 4)
+            let mb: [u8] = std.buf.slice_mut<u8>(mut b, 0, 128 * 128 * 4)
+            let p0 = bloodshot.gpu.DistortionWave {
+                origin_x_norm: 0.5, origin_y_norm: 0.5, radius_norm: 0.35, band_width: 0.25
+                strength: 0.9, refract_px: 12.0, dispersion: 0.0, blur_px: blur
+                tint_strength: 0.0, speckle: 0.0, light_mode: 0.0, corner_r_norm: 0.12, seed: 1.0
+            }.params()
+            let pe = bloodshot.gpu.DistortionWave {
+                origin_x_norm: 0.5, origin_y_norm: 0.5, radius_norm: 0.35, band_width: 0.25
+                strength: 0.9, refract_px: 12.0, dispersion: 1.0e-5, blur_px: blur
+                tint_strength: 0.0, speckle: 0.0, light_mode: 0.0, corner_r_norm: 0.12, seed: 1.0
+            }.params()
+            let sa: Vec<bloodshot.gpu.ShaderInst> = [bloodshot.gpu.ShaderInst {
+                rect: ui.Rect.new(8.0, 8.0, 112.0, 112.0)
+                kind: bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_DISTORTION_WAVE, p0.raw())
+                time_s: 0.5, alpha: 1.0
+            }]
+            let sb: Vec<bloodshot.gpu.ShaderInst> = [bloodshot.gpu.ShaderInst {
+                rect: ui.Rect.new(8.0, 8.0, 112.0, 112.0)
+                kind: bloodshot.gpu.ShaderKind.custom(bloodshot.gpu.CUSTOM_SHADER_DISTORTION_WAVE, pe.raw())
+                time_s: 0.5, alpha: 1.0
+            }]
+            shader_apply_pass(sa, none_w, ShaderPassSpec { width: 128u32, height: 128u32, scale: 1.0 }, mut packed_w, mut ma)?
+            shader_apply_pass(sb, none_w, ShaderPassSpec { width: 128u32, height: 128u32, scale: 1.0 }, mut packed_w, mut mb)?
+            for i in 0u64..(128 * 128 * 4) {
+                let va = std.buf.get<u8>(a, i).to_i32()
+                let vb = std.buf.get<u8>(b, i).to_i32()
+                assert va - vb >= -1i32 && va - vb <= 1i32
+            }
+        }
+    }
+}
+
+test "bloodshot.cli: --render resolves valid format, preset, case, and alpha combinations" {
+    assert resolve_render_format("clip.mp4", .None, false)? is Format.Mp4H264
+    assert resolve_render_format("clip.MP4", .None, false)? is Format.Mp4H264
+    assert resolve_render_format("clip.hevc.mp4", .None, false)? is Format.Mp4Hevc
+    assert resolve_render_format("clip.H265.MP4", .None, false)? is Format.Mp4Hevc
+    assert resolve_render_format("clip.10bit.mp4", .None, false)? is Format.Mp4Hevc10
+    assert resolve_render_format("clip.HEVC10.MP4", .None, false)? is Format.Mp4Hevc10
+    assert resolve_render_format("clip.AV1.MP4", .None, false)? is Format.Mp4Av1
+    assert resolve_render_format("clip.mov", .None, false)? is Format.MovProRes4444
+    assert resolve_render_format("clip.Mov", .None, false)? is Format.MovProRes4444
+    assert resolve_render_format("clip.RGB.MOV", .None, false)? is Format.MovLosslessRgb
+    assert resolve_render_format("clip.RGB16.MOV", .None, false)? is Format.MovLosslessRgb16
+    assert resolve_render_format("clip.webm", .None, false)? is Format.WebmVp9
+    assert resolve_render_format("clip.WEBM", .None, false)? is Format.WebmVp9
+    assert resolve_render_format("anim.GIF", .None, false)? is Format.Gif
+
+    // Public format_from_path stays case-insensitive for compound suffixes and keeps its default.
+    assert format_from_path("clip.RGB16.MOV") is Format.MovLosslessRgb16
+    assert format_from_path("clip.RGB.MOV") is Format.MovLosslessRgb
+    assert format_from_path("clip.10BIT.MP4") is Format.Mp4Hevc10
+    assert format_from_path("unknown.mkv") is Format.Mp4H264
+
+    // Alpha auto-selection without a preset.
+    assert resolve_render_format("alpha.mov", .None, true)? is Format.MovProRes4444
+    assert resolve_render_format("alpha.MOV", .None, true)? is Format.MovProRes4444
+    assert resolve_render_format("alpha.webm", .None, true)? is Format.WebmVp9
+    assert resolve_render_format("alpha.WEBM", .None, true)? is Format.WebmVp9
+
+    // Valid preset + container + alpha pairings.
+    let base = CanvasSpec.hd1080p60()
+    let blur = BlurConfig {}
+    let vp9 = resolve_preset(base, blur, .Some("web-vp9"), false, false, false)?
+    assert resolve_render_format("clip.webm", vp9.format, false)? is Format.WebmVp9
+    assert resolve_render_format("alpha.WEBM", vp9.format, true)? is Format.WebmVp9
+    let prores = resolve_preset(base, blur, .Some("prores"), false, false, false)?
+    assert resolve_render_format("clip.mov", prores.format, false)? is Format.MovProRes4444
+    assert resolve_render_format("alpha.MOV", prores.format, true)? is Format.MovProRes4444
+    let m10 = resolve_preset(base, blur, .Some("master-10bit"), false, false, false)?
+    assert resolve_render_format("clip.mp4", m10.format, false)? is Format.Mp4Hevc10
+    assert resolve_render_format("clip.10bit.mp4", m10.format, false)? is Format.Mp4Hevc10
+    let pr = resolve_preset(base, blur, .Some("print"), false, false, false)?
+    assert resolve_render_format("clip.mp4", pr.format, false)? is Format.Mp4H264
+    let sx = resolve_preset(base, blur, .Some("social-x"), false, false, false)?
+    assert resolve_render_format("clip.MP4", sx.format, false)? is Format.Mp4H264
+    let pv = resolve_preset(base, blur, .None, false, true, false)?
+    assert resolve_render_format("clip.mp4", pv.format, false)? is Format.Mp4H264
+    let master = resolve_preset(base, blur, .Some("master"), false, false, false)?
+    assert resolve_render_format("clip.mp4", master.format, false)? is Format.Mp4H264
+    assert resolve_render_format("alpha.mov", master.format, true)? is Format.MovProRes4444
+    let draft = resolve_preset(base, blur, .Some("draft"), false, false, false)?
+    assert resolve_render_format("alpha.webm", draft.format, true)? is Format.WebmVp9
+
+    // Additional rejected path, container, and alpha combinations.
+    let bad: Vec<(str, Option<Format>, bool, str)> = [
+        ("dir.mp4/out", .None, false, "unsupported or missing output extension"),
+        ("film.mkv", vp9.format, false, ".webm"),
+        ("clip.mov", pr.format, false, ".mp4"),
+        ("clip.webm", sx.format, false, ".mp4"),
+        ("clip.mov", m10.format, false, ".mp4"),
+        ("alpha.rgb16.mov", .None, true, "--transparent is not supported"),
+        ("alpha.hevc.mp4", .None, true, "--transparent is not supported"),
+        ("alpha.10bit.mp4", .None, true, "--transparent is not supported"),
+        ("alpha.av1.mp4", .None, true, "--transparent is not supported"),
+        ("alpha.mp4", master.format, true, "--transparent is not supported"),
+        ("alpha.mp4", sx.format, true, "--transparent is not supported"),
+        ("alpha.mp4", pv.format, true, "--transparent is not supported"),
+    ]
+    for i in 0..bad.len() {
+        let rej = try {
+            let _ = resolve_render_format(bad[i].0, bad[i].1, bad[i].2)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains(bad[i].3)
+            other => fail other
+        }
+        assert rej
+    }
+}
+
+test "bloodshot.cli: --render refuses bad extension, preset mismatch, and opaque --transparent before writing" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("render-fmt-cli")
+        let root = "target/render-fmt-cli-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let sc = build_audio_copy_scene(2)
+        let cases: Vec<(Vec<str>, str, str)> = [
+            (["--render", "$root/film.mkv", "--no-verify", "--no-audio"], "$root/film.mkv", "unsupported or missing output extension"),
+            (["--render", "$root/out", "--no-verify", "--no-audio"], "$root/out", "unsupported or missing output extension"),
+            (["--render", "$root/clip.mp4", "--preset", "web-vp9", "--no-verify", "--no-audio"], "$root/clip.mp4", ".webm"),
+            (["--render", "$root/anim.gif", "--preset", "prores", "--no-verify", "--no-audio"], "$root/anim.gif", ".mov"),
+            (["--render", "$root/clip.mov", "--previs"], "$root/clip.mov", ".mp4"),
+            (["--transparent", "--render", "$root/alpha.mp4", "--no-verify", "--no-audio"], "$root/alpha.mp4", "--transparent is not supported"),
+            (["--transparent", "--render", "$root/alpha_print.mp4", "--preset", "print", "--no-verify", "--no-audio"], "$root/alpha_print.mp4", "--transparent is not supported"),
+            (["--transparent", "--render", "$root/alpha_10.mp4", "--preset", "master-10bit", "--no-verify", "--no-audio"], "$root/alpha_10.mp4", "--transparent is not supported"),
+            (["--transparent", "--render", "$root/alpha.rgb.mov", "--no-verify", "--no-audio"], "$root/alpha.rgb.mov", "--transparent is not supported"),
+            (["--transparent", "--render", "$root/alpha.gif", "--no-verify", "--no-audio"], "$root/alpha.gif", "--transparent is not supported"),
+        ]
+        for i in 0..cases.len() {
+            let .Ok(req) = parse_request(cases[i].0.clone()) else { assert false; return }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_scene_cli(sc, move req) == 1u8
+            let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err_txt.contains(cases[i].2)
+            assert !std.sys.Fs.exists(cases[i].1)?
+        }
+
+        // Direct Encoder.open also refuses transparent output on opaque formats before creating files.
+        let none: Vec<AudioClip> = []
+        let enc_out = "$root/enc_alpha.mp4"
+        let bad_alpha = RenderOptions { format: Format.Mp4H264, backend: Backend.Ffmpeg, transparent: true, ..RenderOptions {} }
+        let enc_rej = try {
+            let enc = Encoder.open(enc_out, sc.spec, none.view_of(), bad_alpha)?
+            Encoder.abort(move enc)
+            false
+        } catch {
+            Error { kind: ErrorKind.Encode, detail } => detail.contains("ProRes 4444") && detail.contains(".webm")
+            other => fail other
+        }
+        assert enc_rej
+        assert !std.sys.Fs.exists(enc_out)?
+    }
+}
+
+priv fn generate_short_audio_movie(path: str, live: bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let gen = std.sys.command("ffmpeg")
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10:d=3",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.25",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
+    ]
+    if live {
+        args.push("-live")
+        args.push("1")
+    }
+    args.push(path.clone())
+    gen.args = args
+    gen.stdout = std.sys.Stream.Null {}
+    gen.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(gen)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+test "bloodshot.encode: --audio-copy rejects past-end offset on MKV/MP4/MOV with longer video" {
+    assert parse_probe_duration_ns("00:00:00.271000000") is .Some(271_000_000u64)
+    assert parse_probe_duration_ns("01:02:03.5") is .Some(3_723_500_000_000u64)
+    assert parse_probe_duration_ns("00:99:00") is .None
+    let mkv_tagged = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\nTAG:DURATION=00:00:00.271000000\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_tagged.duration_ns is .Some(271_000_000u64)
+    let mkv_untagged = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_untagged.duration_ns is .None
+    let mka_single = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\ncodec_name=aac\nduration=N/A\n[/STREAM]\n[FORMAT]\nnb_streams=1\nduration=0.250000\n[/FORMAT]\n",
+    )
+    assert mka_single.duration_ns is .Some(250_000_000u64)
+    let mkv_lower = parse_media_probe_output(
+        "[STREAM]\ncodec_type=audio\nduration=N/A\nTAG:duration=00:00:00.250000000\n[/STREAM]\n[FORMAT]\nnb_streams=2\nduration=3.000000\n[/FORMAT]\n",
+    )
+    assert mkv_lower.duration_ns is .Some(250_000_000u64)
+    assert !framehash_has_audio_frame("#format: frame checksums\n#stream#, dts, pts, duration, size, hash\n")
+    assert !framehash_has_audio_frame("0, 0, 0, 0, 0, deadbeef\n")
+    assert framehash_has_audio_frame("#tb 0: 1/48000\n0, 0, 0, 816, 1632, deadbeef\n")
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-mkv-past")
+        let root = "target/audio-copy-mkv-past-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let src_mkv = "$root/src.mkv"
+        let src_live_mkv = "$root/live.mkv"
+        let src_mp4 = "$root/src.mp4"
+        let src_mov = "$root/src.mov"
+        generate_short_audio_movie(src_mkv, false)?
+        generate_short_audio_movie(src_live_mkv, true)?
+        generate_short_audio_movie(src_mp4, false)?
+        generate_short_audio_movie(src_mov, false)?
+
+        let sources: Vec<(str, str)> = [
+            (src_mkv.clone(), "$root/past_mkv.mp4"),
+            (src_live_mkv, "$root/past_live_mkv.mp4"),
+            (src_mp4, "$root/past_mp4.mp4"),
+            (src_mov, "$root/past_mov.mp4"),
+        ]
+        for i in 0..sources.len() {
+            let src = sources[i].0.clone()
+            let out = sources[i].1.clone()
+            let .Ok(req) = parse_request([
+                "--render", out.clone(), "--audio-copy", src,
+                "--from", "f10", "--to", "f20",
+                "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+            ]) else { assert false; return }
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_scene_cli(build_audio_copy_scene(20), move req) == 1u8
+            let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert err_text.contains("--audio-copy") && err_text.contains("no audio remains")
+            assert !std.sys.Fs.exists(out)?
+            assert !std.sys.Fs.exists(audio_copy_stage_path(out, Format.Mp4H264, "video"))?
+            assert !std.sys.Fs.exists(audio_copy_stage_path(out, Format.Mp4H264, "mux"))?
+        }
+
+        // Valid no-skip and in-range (0.1 s) controls on the same MKV still decode audio.
+        let out_noskip = "$root/noskip.mp4"
+        let .Ok(req_noskip) = parse_request([
+            "--render", out_noskip.clone(), "--audio-copy", src_mkv.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_noskip) == 0u8
+        let (noskip_bytes, _) = decode_audio_pcm_hash(out_noskip, "$root/noskip.pcm")?
+        assert noskip_bytes > 0u64
+
+        let out_inrange = "$root/inrange.mp4"
+        let .Ok(req_inrange) = parse_request([
+            "--render", out_inrange.clone(), "--audio-copy", src_mkv,
+            "--from", "f1", "--to", "f11",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(20), move req_inrange) == 0u8
+        let (inrange_bytes, _) = decode_audio_pcm_hash(out_inrange, "$root/inrange.pcm")?
+        assert inrange_bytes > 0u64
+    }
+}

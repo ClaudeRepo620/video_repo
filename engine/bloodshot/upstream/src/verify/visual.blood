@@ -1,0 +1,572 @@
+/// The visual verification of one evaluated frame as it reaches the screen (`AuditView`): WCAG 2.1
+/// relative-luminance contrast (>= 4.5:1 body, >= 3.0:1 at >= 24 pt), the `ui.audit_frame_panes` pass,
+/// the per-scene `VisualTally`, the GPU instance and shader-rect budget (`GpuCapExceeded`), and
+/// `audit_scene_frame`, which runs them over the composited frame. The `MacroLens` bounds are
+/// `visual_lens.blood`, the typography audits (word collisions, pills, font size, padding) and the
+/// exact advance of a registered face `visual_text.blood`.
+namespace bloodshot
+
+/// WCAG 2.1 relative luminance from linear RGB channels in `[0, 1]`.
+pub fn wcag_luminance(r: f32, g: f32, b: f32) -> f32 {
+    0.2126 * ui.clamp01(r) + 0.7152 * ui.clamp01(g) + 0.0722 * ui.clamp01(b)
+}
+
+/// WCAG 2.1 contrast ratio `(L1 + 0.05) / (L2 + 0.05)` in `[1.0, 21.0]`.
+pub fn wcag_contrast(l1: f32, l2: f32) -> f32 {
+    let hi = if l1 > l2 { l1 } else { l2 }
+    let lo = if l1 > l2 { l2 } else { l1 }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+pub fn run_rect(tr: ui.engine.TextRun) -> ui.Rect {
+    let a = std.simd.f32x4.to_array(tr.rect)
+    let sh = std.simd.f32x2.to_array(tr.shift)
+    ui.Rect.new(a[0] + sh[0], a[1] + sh[1], a[2], a[3])
+}
+
+pub fn clip_box4(r: ui.Rect, clip_v: simd<f32, 4>) -> ui.Rect {
+    let c = std.simd.f32x4.to_array(clip_v)
+    if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { return r }
+    let x0 = std.num.max<f32>(r.x, c[0])
+    let y0 = std.num.max<f32>(r.y, c[1])
+    let x1 = std.num.min<f32>(r.right(), c[0] + c[2])
+    let y1 = std.num.min<f32>(r.bottom(), c[1] + c[3])
+    ui.Rect.new(x0, y0, ui.nonneg_f32(x1 - x0), ui.nonneg_f32(y1 - y0))
+}
+
+/// The part of a run its clip leaves visible (all of it when the clip is all-zero).
+pub fn visible_run_rect(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect] = []) -> ui.Rect {
+    clip_box4(run_rect(tr), std.simd.f32x4.from_array(clip_array_or_empty(resolve_run_clip(tr, clips))))
+}
+
+/// Unclipped glyph-advance ink box of `tr` given measured advance `adv`, respecting horizontal alignment.
+pub fn ink_run_rect(tr: ui.engine.TextRun, adv: f32) -> ui.Rect {
+    let r = run_rect(tr)
+    if !(adv > 0.0) || adv >= r.w { return r }
+    let al = tr.align & 3u8
+    let ix = if al == 1u8 { r.x + (r.w - adv) * 0.5 } else if al == 2u8 { r.x + (r.w - adv) } else { r.x }
+    ui.Rect.new(ix, r.y, adv, r.h)
+}
+
+/// Clipped visible glyph-advance ink box of `tr`.
+pub fn visible_ink_run_rect(tr: ui.engine.TextRun, adv: f32, clips: [ui.engine.ClipRect] = []) -> ui.Rect {
+    clip_box4(ink_run_rect(tr, adv), std.simd.f32x4.from_array(clip_array_or_empty(resolve_run_clip(tr, clips))))
+}
+
+/// WCAG 2.1 contrast of run `ri` of `fb` against what lies behind its visible glyphs
+/// (`sample_bg_linear`), and the ratio its size requires; `.None` when invisible or covered.
+@budget(max_heap_allocs: 0)
+priv fn run_contrast(fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cfg: VerifyConfig, ri: u64) -> Option<(f32, f32)> {
+    let tr = fb.runs[ri]
+    let a_f = tr.rgba[3].to_f32() / 255.0
+    if tr.byte_len == 0u32 || a_f < 0.85 { return .None }
+    let rr = visible_run_rect(tr, fb.clips.view_of())
+    if !(rr.w > 0.0 && rr.h > 0.0) { return .None }
+    let cx = rr.x + rr.w * 0.5
+    let cy = rr.y + rr.h * 0.5
+    let .Some(bg) = sample_bg_linear(fb, av, theme, cx, cy, av.seg_of_run(ri)) else { return .None }
+    let fg_r = color.from_srgb_u8(tr.rgba[0])
+    let fg_g = color.from_srgb_u8(tr.rgba[1])
+    let fg_b = color.from_srgb_u8(tr.rgba[2])
+    let raw_fg = (fg_r * a_f + bg.0 * (1.0 - a_f), fg_g * a_f + bg.1 * (1.0 - a_f), fg_b * a_f + bg.2 * (1.0 - a_f))
+    let eff = av.apply_cinema_ambient(cx, cy, (tr.align & 128u8) != 0u8, raw_fg)
+    let ratio = wcag_contrast(wcag_luminance(eff.0, eff.1, eff.2), wcag_luminance(bg.0, bg.1, bg.2))
+    let pt = tr.size_milli.to_f32() / 64.0
+    let req = if pt >= 24.0 { cfg.min_contrast_large } else { cfg.min_contrast_body }
+    .Some((ratio, req))
+}
+
+/// Checks WCAG 2.1 contrast on every visible `TextRun` (`alpha >= 0.85`) of `fb` in one pass,
+/// returning `(bad_count, first_offending)` with `(run_index, ratio, required)`.
+pub fn check_frame_contrast(
+    fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, config: VerifyConfig,
+) -> (u64, Option<(u64, f32, f32)>) {
+    if !config.check_contrast { return (0, .None) }
+    let bad: u64 = 0
+    let first: Option<(u64, f32, f32)> = .None
+    for ri in 0..fb.runs.len() {
+        if run_contrast(fb, av, theme, config, ri) is .Some(c) {
+            if c.0 < c.1 {
+                if first is .None { first = .Some((ri, c.0, c.1)) }
+                bad += 1
+            }
+        }
+    }
+    (bad, first)
+}
+
+/// Formats one low-contrast run for the defect log without recomputing `run_contrast`.
+priv fn format_low_contrast(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect], ratio: f32, req: f32) -> str {
+    let r = visible_run_rect(tr, clips)
+    "run at (${r.x}, ${r.y}) ${r.w}x${r.h}, ${tr.size_milli / 64} pt: contrast ${ratio} < ${req}"
+}
+
+/// What the per-frame visual audit has found so far across a scene.
+pub struct VisualTally {
+    pub dropped_shapes: u64 = 0
+    pub gpu_cap_exceeded: u64 = 0
+    pub missing_scene_fonts: u64 = 0
+    pub gpu_peak: bloodshot.gpu.Budget = bloodshot.gpu.Budget { tris: 0, quads: 0, strokes: 0 }
+    pub clip_violations: u64 = 0
+    pub text_overflows: u64 = 0
+    pub sibling_overlaps: u64 = 0
+    pub zero_size_draws: u64 = 0
+    pub contrast_low: u64 = 0
+    pub word_collisions: u64 = 0
+    pub pill_crowding: u64 = 0
+    pub pill_text_collisions: u64 = 0
+    pub min_font_pt: f32 = 0.0
+    pub max_pad_asymmetry_pt: f32 = 0.0
+}
+
+pub fn note_defect(mut defects: DefectLog, frame: u64, key: u64, rule: ExtraRule, move detail: str) {
+    defects.push(DefectHit { frame, key, rule: rule.slug(), detail })
+}
+
+pub fn note_defect_at(mut defects: DefectLog, frame: u64, key: u64, rule: ExtraRule, bbox: ui.Rect, move detail: str) {
+    defects.push(DefectHit { frame, key, rule: rule.slug(), detail, bbox: .Some(bbox) })
+}
+
+/// Per-frame metadata and verification thresholds for `audit_evaluated_frame`.
+pub struct FrameAuditOptions {
+    pub frame: u64 = 0
+    pub dropped_shapes: u64 = 0
+    pub theme: ui.tokens.Theme = ui.tokens.Theme.Dark
+    pub config: VerifyConfig = VerifyConfig {}
+}
+
+/// Reusable scratch buffers, measured font tables, and accumulated findings for `audit_evaluated_frame`.
+pub struct FrameAuditScratch {
+    pub view: AuditView = AuditView.new()
+    pub run_advances: Vec<f32> = []
+    pub audit_warnings: Vec<ui.AuditWarning> = []
+    pub word_hits: Vec<WordCollisionHit> = []
+    pub tally: VisualTally = VisualTally {}
+    pub defects: DefectLog = DefectLog {}
+    pub audit_config: ui.AuditConfig = ui.AuditConfig { viewport: ui.Rect.zero(), check_all_text_runs: true }
+    pub tables: FaceTables = FaceTables.empty()
+}
+
+/// The per-frame spatial audit of a frame as it reaches the screen. When `scratch.view.layered`
+/// is true, audits the composited `scratch.view.fb`; otherwise audits `fb`.
+pub fn audit_evaluated_frame<T: ui.engine.TextSystem>(
+    fb: ui.engine.FrameBuffers,
+    text_bytes: Vec<u8>,
+    text: T,
+    options: FrameAuditOptions,
+    mut scratch: FrameAuditScratch,
+) {
+    if scratch.view.layered {
+        audit_frame_buffers(
+            scratch.view.fb, scratch.view, text_bytes, text, options, scratch.audit_config, scratch.tables,
+            mut scratch.run_advances, mut scratch.audit_warnings, mut scratch.word_hits,
+            mut scratch.tally, mut scratch.defects,
+        )
+    } else {
+        audit_frame_buffers(
+            fb, scratch.view, text_bytes, text, options, scratch.audit_config, scratch.tables,
+            mut scratch.run_advances, mut scratch.audit_warnings, mut scratch.word_hits,
+            mut scratch.tally, mut scratch.defects,
+        )
+    }
+}
+
+priv fn audit_frame_buffers<T: ui.engine.TextSystem>(
+    fb: ui.engine.FrameBuffers,
+    av: AuditView,
+    text_bytes: Vec<u8>,
+    text: T,
+    options: FrameAuditOptions,
+    audit_cfg: ui.AuditConfig,
+    tables: FaceTables,
+    mut run_advs: Vec<f32>,
+    mut audit_warns: Vec<ui.AuditWarning>,
+    mut word_hits: Vec<WordCollisionHit>,
+    mut tally: VisualTally,
+    mut defects: DefectLog,
+) {
+    let f = options.frame
+    let dropped_f = options.dropped_shapes
+    let theme = options.theme
+    let config = options.config
+    if dropped_f > 0 {
+        tally.dropped_shapes += dropped_f
+        if defects.has_room() {
+            note_defect(mut defects, f, 0, ExtraRule.DroppedShapes, "$dropped_f shape(s)/probe(s) dropped by Stage capacity overflow")
+        }
+    }
+
+    // Measure advances; for rotated pre-comp layers check overflow in un-rotated rest pose so a
+    // rotated narrower/taller AABB never triggers a false TextOverflow.
+    run_advs.clear()
+    for ri in 0..fb.runs.len() {
+        let tr = fb.runs[ri]
+        let pt = tr.size_milli.to_f32() / 64.0
+        let w = measured_run_w(text, tr, text_bytes, pt, tables)
+        let sc = av.scale_of_run(ri)
+        if av.run_is_rotated(ri) && ri < av.run_local.len() {
+            let lr = av.run_local[ri]
+            if w > lr.w + 1.5 {
+                tally.text_overflows += 1
+                if defects.has_room() {
+                    note_defect_at(mut defects, f, av.key_of_run(ri), ExtraRule.TextOverflow, run_rect(tr),
+                        "rotated layer run:$ri text advance ${w} > rest box ${lr.w}")
+                }
+            }
+            run_advs.push(std.num.min<f32>(w * sc, run_rect(tr).w))
+        } else {
+            run_advs.push(w * sc)
+        }
+    }
+
+    audit_warns.clear()
+    let no_icons: [ui.engine.IconRun; 0] = []
+    let no_items: [ui.AuditItem; 0] = []
+    ui.audit_frame_panes(fb, no_icons, run_advs.view_of(), no_items, [], [], [], [], [], [], [], audit_cfg, mut audit_warns)
+    for wi in 0..audit_warns.len() {
+        let w = audit_warns[wi]
+        match w.kind {
+            ui.AuditKind.ClipViolation => {
+                if !av.in_bleed(w.rect) && !image_explicitly_clipped_to_viewport(fb, av, w, audit_cfg) {
+                    tally.clip_violations += 1
+                    if defects.has_room() {
+                        note_defect_at(
+                            mut defects, f, 0, ExtraRule.ClipViolation, w.rect,
+                            "${w.ref_id}: ${w.detail} rect=(${w.rect.x},${w.rect.y},${w.rect.w},${w.rect.h})",
+                        )
+                    }
+                }
+            }
+            ui.AuditKind.TextOverflow => {
+                tally.text_overflows += 1
+                if defects.has_room() { note_defect_at(mut defects, f, 0, ExtraRule.TextOverflow, w.rect, w.detail.clone()) }
+            }
+            ui.AuditKind.SiblingOverlap => {
+                tally.sibling_overlaps += 1
+                if defects.has_room() { note_defect_at(mut defects, f, 0, ExtraRule.SiblingOverlap, w.rect, w.detail.clone()) }
+            }
+            ui.AuditKind.ZeroSizeDraw => {
+                tally.zero_size_draws += 1
+                if defects.has_room() { note_defect_at(mut defects, f, 0, ExtraRule.ZeroSizeDraw, w.rect, w.detail.clone()) }
+            }
+            _ => ()
+        }
+    }
+
+    check_lens_bounds(f, fb, av, run_advs.view_of(), 1.5, mut tally, mut defects)
+
+    let (bad_c, first_bad_c) = check_frame_contrast(fb, av, theme, config)
+    if bad_c > 0 {
+        tally.contrast_low += bad_c
+        if defects.has_room() {
+            if first_bad_c is .Some(hit) {
+                note_defect_at(
+                    mut defects, f, 0, ExtraRule.ContrastLow, run_rect(fb.runs[hit.0]),
+                    "$bad_c text run(s) below WCAG contrast threshold; first ${format_low_contrast(fb.runs[hit.0], fb.clips.view_of(), hit.1, hit.2)}",
+                )
+            }
+        }
+    }
+
+    tally.word_collisions = check_frame_word_collisions(f, fb, av, text_bytes.view_of(), run_advs.view_of(), mut word_hits)
+    tally.pill_crowding += check_frame_pill_crowding(fb)
+    tally.pill_text_collisions += check_frame_pill_text_collisions(fb, run_advs.view_of())
+    tally.min_font_pt = frame_min_font_pt(fb, tally.min_font_pt)
+    tally.max_pad_asymmetry_pt = frame_max_pad_asymmetry_pt(fb, run_advs.view_of(), tally.max_pad_asymmetry_pt)
+}
+
+/// `pkg/ui` treats a clip rect equal to the viewport as "unclipped" because layout nodes inherit
+/// the viewport clip by default. For `Stage.image_clipped` / `Stage.video_clipped`, an explicit
+/// non-empty clip is intentional; allow it when the clipped visible region stays inside the viewport.
+priv fn image_explicitly_clipped_to_viewport(
+    fb: ui.engine.FrameBuffers,
+    av: AuditView,
+    w: ui.AuditWarning,
+    cfg: ui.AuditConfig,
+) -> bool {
+    let rest = w.ref_id.strip_prefix("image:") catch { NotFound => return false }
+    let ii = std.num.parse_u64(rest) catch { std.Malformed => return false, std.Overflow => return false }
+    if ii >= fb.images.len() || ii >= av.image_explicit_clip.len() || !av.image_explicit_clip[ii] { return false }
+    let im = fb.images[ii]
+    let .Some(ca) = resolve_image_clip(im, fb.clips.view_of()) else { return false }
+    let c = ui.Rect.new(ca[0], ca[1], ca[2], ca[3])
+    if ui.engine.is_no_clip(c) || !(c.w > 0.0 && c.h > 0.0) { return false }
+    let ra = std.simd.f32x4.to_array(im.rect)
+    let iv = clip_box4(ui.Rect.new(ra[0], ra[1], ra[2], ra[3]), std.simd.f32x4.from_array(ca))
+    if !(iv.w > 0.0 && iv.h > 0.0) { return true }
+    let vp = cfg.viewport
+    let tol = cfg.clip_tol
+    iv.x >= vp.x - tol && iv.y >= vp.y - tol && iv.right() <= vp.right() + tol && iv.bottom() <= vp.bottom() + tol
+}
+
+/// One half of the verifier's double-buffered evaluated frame.
+priv struct FrameSlot {
+    slab: ui.engine.Frame<PreviewMsg>
+    fb: ui.engine.FrameBuffers
+    f: u64 = 0
+    t_ns: u64 = 0
+    dropped: u64 = 0
+    has_3d: bool = false
+}
+
+/// Reusable scratch buffers and accumulated visual findings across a `verify_frames` pass.
+priv struct VisualAuditState {
+    stage: Stage
+    scratch: EvalScratch
+    audit: FrameAuditScratch
+    seen_missing_fonts: [bool; 256] = [false; 256]
+}
+
+priv fn scene_declares_font(fonts: [FontSpec], slot: u8) -> bool {
+    for i in 0..fonts.len() {
+        if fonts[i].slot == slot && !fonts[i].spec.is_empty() { return true }
+    }
+    false
+}
+
+/// Flags each distinct visible custom face slot (`>= ui.FACE_USER`) absent from `Scene.fonts`.
+/// `register_font_file` only populates `TextHost` metrics; the renderer binds fonts solely from
+/// `Scene.fonts`, so capture fails closed with `ErrorKind.Host` when a visible slot is omitted.
+priv fn check_missing_scene_fonts(
+    f: u64,
+    fb: ui.engine.FrameBuffers,
+    av: AuditView,
+    fonts: [FontSpec],
+    mut seen: [bool; 256],
+    mut tally: VisualTally,
+    mut defects: DefectLog,
+) {
+    for ri in 0..fb.runs.len() {
+        let tr = fb.runs[ri]
+        if tr.face < ui.FACE_USER || tr.byte_len == 0u32 || tr.rgba[3] == 0u8 { continue }
+        let idx = tr.face.to_u64()
+        if seen[idx] { continue }
+        if scene_declares_font(fonts, tr.face) { continue }
+        seen[idx] = true
+        tally.missing_scene_fonts += 1
+        if defects.has_room() {
+            note_defect_at(
+                mut defects, f, av.key_of_run(ri), ExtraRule.MissingSceneFont, run_rect(tr),
+                "custom face slot ${tr.face} is drawn but missing from Scene.fonts (capture fails closed without a matching FontSpec)",
+            )
+        }
+    }
+}
+
+/// The per-frame visual audit of `slot`, which `eval_scene_frame_into` just evaluated at `slot.t_ns`.
+priv fn audit_scene_frame<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    text: T,
+    cfg: VerifyConfig,
+    mut slot: FrameSlot,
+    mut st: VisualAuditState,
+) needs { TextHost } {
+    st.stage.bleed_rects_into(slot.slab.v.decl, slot.slab.shown, mut st.audit.view.bleed_rects)
+    st.audit.view.build(scene, slot.t_ns, mut st.stage, mut slot.slab, mut st.scratch)
+    let theme = st.stage.output.theme
+    if st.audit.view.layered {
+        measure_uncovered_runs(mut st.audit.tables, st.audit.view.fb.runs.view_of(), slot.slab.v.decl.bytes.view_of())
+        check_missing_scene_fonts(slot.f, st.audit.view.fb, st.audit.view, scene.fonts.view_of(), mut st.seen_missing_fonts, mut st.audit.tally, mut st.audit.defects)
+    } else {
+        append_pass_image_clips(slot.fb.images.len(), bloodshot.gpu.LayerPass.All, st.stage, mut st.audit.view.image_explicit_clip)
+        measure_uncovered_runs(mut st.audit.tables, slot.fb.runs.view_of(), slot.slab.v.decl.bytes.view_of())
+        check_missing_scene_fonts(slot.f, slot.fb, st.audit.view, scene.fonts.view_of(), mut st.seen_missing_fonts, mut st.audit.tally, mut st.audit.defects)
+    }
+    let options = FrameAuditOptions {
+        frame: slot.f, dropped_shapes: slot.dropped, theme, config: cfg.clone(),
+    }
+    audit_evaluated_frame(slot.fb, slot.slab.v.decl.bytes, text, options, mut st.audit)
+    if st.audit.view.layered {
+        check_display_text(slot.f, st.audit.view.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
+    } else {
+        check_display_text(slot.f, slot.fb, st.audit.view, st.stage, theme, cfg, st.audit.audit_config, mut st.audit.tally, mut st.audit.defects)
+    }
+    if st.stage.layered_tri_limit is .Some(limit) && !st.stage.layers.is_empty() {
+        check_layered_gpu_budget(slot.f, slot.fb, st.stage, limit, mut st.audit.tally, mut st.audit.defects)
+    } else {
+        check_gpu_budget(slot.f, slot.fb, st.stage.shaders, st.stage.layers, mut st.audit.tally, mut st.audit.defects)
+    }
+}
+
+priv fn layer_is_tri_only(stage: Stage, index: u64) -> bool {
+    let l = stage.layers[index]
+    if l.node_lo != l.node_hi || l.light_lo != l.light_hi
+        || l.image_lo != l.image_hi || l.shader_lo != l.shader_hi {
+        return false
+    }
+    if stage.particle_queue.active() {
+        for job in stage.particle_queue.jobs {
+            if job.layer == index + 1 && job.count != 0 { return false }
+        }
+    }
+    for job in stage.puppets.jobs {
+        if job.layer == index { return false }
+    }
+    true
+}
+
+/// Counts `(clipped, overlay)` triangles rejected by the native oversized-mesh upload
+/// (`bs_mesh_upload` in `src/mac/canvas_mesh_mac.m`, `mesh_layer` in `src/linux/geometry.h`):
+/// `meta[0] != ui.engine.NO_CLIP` (including a zero `clip_ix`) or `meta[1] & ui.engine.QUAD_OVERLAY`.
+priv fn oversized_mesh_flag_counts(tris: [ui.engine.TriInst]) -> (u64, u64) {
+    let clipped: u64 = 0
+    let overlay: u64 = 0
+    for i in 0..tris.len() {
+        let meta = std.simd.u32x4.to_array(tris[i].meta)
+        if meta[0] != ui.engine.NO_CLIP { clipped += 1 }
+        if (meta[1] & ui.engine.QUAD_OVERLAY) != 0u32 { overlay += 1 }
+    }
+    (clipped, overlay)
+}
+
+/// Returns the first native oversized-mesh contract violation for layer `li`, or `.None`.
+priv fn layered_tri_violation(stage: Stage, li: u64, n: u64, cap: u64) -> Option<str> {
+    let layer_no = li + 1
+    if n > cap {
+        return .Some("layer $layer_no tris $n > $cap")
+    }
+    if n <= bloodshot.gpu.GPU_MAX_TRIS { return .None }
+    let l = stage.layers[li]
+    let hi = std.num.min<u64>(l.tri_hi, stage.tris.len())
+    let lo = std.num.min<u64>(l.tri_lo, hi)
+    let (clipped, overlay) = oversized_mesh_flag_counts(stage.tris.view_of()[lo..hi])
+    let bad_scale = stage.output.scale != BackingScale.OneX
+    if !bad_scale && clipped == 0 && overlay == 0 { return .None }
+    let msg = "layer $layer_no has $n tris (>${bloodshot.gpu.GPU_MAX_TRIS}): "
+    if bad_scale {
+        msg.push("oversized project mesh requires a 1x canvas (got ${stage.output.scale.factor()}x)")
+    }
+    if clipped > 0 || overlay > 0 {
+        if bad_scale { msg.push("; ") }
+        msg.push("oversized project mesh cannot contain clipped or overlay triangles ($clipped clipped, $overlay overlay; pass ui.engine.NO_CLIP when unclipped)")
+    }
+    .Some(msg)
+}
+
+/// Matches `project_mesh_count` and the native oversized-mesh upload when `Stage.layered_tri_limit`
+/// is active: the base pass and mixed layers stay capped at `GPU_MAX_TRIS`, while triangle-only
+/// layers on a 1x canvas with no clipped or overlay triangles may upload up to
+/// `min(limit, TEXT_MESH_MAX_TRIS)`.
+priv fn check_layered_gpu_budget(
+    f: u64,
+    fb: ui.engine.FrameBuffers,
+    stage: Stage,
+    limit: u64,
+    mut tally: VisualTally,
+    mut defects: DefectLog,
+) {
+    let b = bloodshot.gpu.Budget.from_frame(fb, stage.shaders, stage.layers)
+    tally.gpu_peak = bloodshot.gpu.Budget.peak(tally.gpu_peak, b)
+    let tri_only_cap = std.num.max<u64>(
+        bloodshot.gpu.GPU_MAX_TRIS,
+        std.num.min<u64>(limit, TEXT_MESH_MAX_TRIS),
+    )
+    let in_layers: u64 = 0
+    let over_tris: Option<str> = .None
+    for li in 0..stage.layers.len() {
+        let l = stage.layers[li]
+        let n = if l.tri_hi > l.tri_lo { l.tri_hi - l.tri_lo } else { 0 }
+        in_layers += n
+        let cap = if layer_is_tri_only(stage, li) { tri_only_cap } else { bloodshot.gpu.GPU_MAX_TRIS }
+        if over_tris is .None {
+            over_tris = layered_tri_violation(stage, li, n, cap)
+        }
+    }
+    let total = fb.tris.len()
+    let base = if total > in_layers { total - in_layers } else { 0 }
+    if base > bloodshot.gpu.GPU_MAX_TRIS && over_tris is .None {
+        over_tris = .Some("base pass tris $base > ${bloodshot.gpu.GPU_MAX_TRIS}")
+    }
+    let rest = bloodshot.gpu.Budget { tris: 0, ..b }
+    if over_tris is .None && !rest.exceeded() { return }
+    tally.gpu_cap_exceeded += 1
+    if defects.has_room() {
+        let detail = ""
+        if over_tris is .Some(reason) { detail.push(reason) }
+        let rest_desc = rest.describe()
+        if rest_desc.len() > 0 {
+            if detail.len() > 0 { detail.push(", ") }
+            detail.push(rest_desc)
+        }
+        note_defect(
+            mut defects, f, 0, ExtraRule.GpuCapExceeded,
+            "$detail (exceeds per-pass GPU upload contract)",
+        )
+    }
+}
+
+/// `ExtraRule.GpuCapExceeded`: counts frame `f` when its tris, quads or strokes pass Metal's
+/// caps, or its busiest shader pass packs more than `SHADER_MAX_RECTS` 16-float rects (the stamps
+/// `stage` emitted, split over `stage`'s layers exactly as the runner splits them).
+pub fn check_gpu_budget(
+    f: u64,
+    fb: ui.engine.FrameBuffers,
+    shaders: [bloodshot.gpu.ShaderInst],
+    layers: [bloodshot.gpu.LayerInst],
+    mut tally: VisualTally,
+    mut defects: DefectLog,
+) {
+    let b = bloodshot.gpu.Budget.from_frame(fb, shaders, layers)
+    tally.gpu_peak = bloodshot.gpu.Budget.peak(tally.gpu_peak, b)
+    if !b.exceeded() { return }
+    tally.gpu_cap_exceeded += 1
+    if defects.has_room() {
+        note_defect(
+            mut defects, f, 0, ExtraRule.GpuCapExceeded,
+            "${b.describe()} (Metal silently drops every instance past its per-frame cap)",
+        )
+    }
+}
+
+test "bloodshot.verify: ink_run_rect masks TextRun.align to bits 0..1 across polarity, clip and overlay flags" {
+    let r = ui.Rect.new(10.0, 20.0, 200.0, 30.0)
+    let none = ui.Rect.zero()
+    let adv: f32 = 80.0
+    for flags in [
+        0u8, ui.engine.RUN_ON_DARK, ui.engine.RUN_ON_LIGHT, ui.engine.RUN_ON_DARK | 128u8,
+        ui.engine.RUN_ON_LIGHT | ui.engine.RUN_CLIP_INDEX | 128u8,
+    ] {
+        let left = ink_run_rect(
+            ui.engine.text_run(r, none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8 | flags, 255u8, 255u8, 255u8, 255u8), adv,
+        )
+        let center = ink_run_rect(
+            ui.engine.text_run(r, none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 1u8 | flags, 255u8, 255u8, 255u8, 255u8), adv,
+        )
+        let right = ink_run_rect(
+            ui.engine.text_run(r, none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 2u8 | flags, 255u8, 255u8, 255u8, 255u8), adv,
+        )
+        assert left.x == 10.0 && left.y == 20.0 && left.w == 80.0 && left.h == 30.0
+        assert center.x == 70.0 && center.y == 20.0 && center.w == 80.0 && center.h == 30.0
+        assert right.x == 130.0 && right.y == 20.0 && right.w == 80.0 && right.h == 30.0
+    }
+}
+
+test "bloodshot.verify: check_frame_contrast returns count and first offending run in one zero-alloc pass" {
+    let fb = ui.engine.FrameBuffers.new()
+    let av = AuditView.new()
+    let none = ui.Rect.zero()
+    let cfg = VerifyConfig.default()
+    let off = VerifyConfig { check_contrast: false, ..VerifyConfig.default() }
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 10.0, 100.0, 20.0), none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8,
+    ))
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 40.0, 100.0, 20.0), none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8, 20u8, 20u8, 20u8, 100u8,
+    ))
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 70.0, 100.0, 20.0), none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8, 20u8, 20u8, 20u8, 255u8,
+    ))
+    fb.runs.push(ui.engine.text_run(
+        ui.Rect.new(10.0, 100.0, 100.0, 20.0), none, 0u32, 4u32, 16.0, ui.FACE_REGULAR, 0u8, 25u8, 25u8, 25u8, 255u8,
+    ))
+    let a0 = std.perf.heap_allocs()
+    let (n_off, h_off) = check_frame_contrast(fb, av, ui.tokens.Theme.Dark, off)
+    let (n_bad, h_bad) = check_frame_contrast(fb, av, ui.tokens.Theme.Dark, cfg)
+    assert std.perf.heap_allocs() == a0
+    assert n_off == 0 && h_off is .None
+    assert n_bad == 2
+    let .Some(hit) = h_bad else { assert false; return }
+    assert hit.0 == 2 && hit.1 < hit.2
+    let msg = format_low_contrast(fb.runs[hit.0], fb.clips.view_of(), hit.1, hit.2)
+    assert msg == "run at (${10.0f32}, ${70.0f32}) ${100.0f32}x${20.0f32}, 16 pt: contrast ${hit.1} < ${hit.2}"
+}

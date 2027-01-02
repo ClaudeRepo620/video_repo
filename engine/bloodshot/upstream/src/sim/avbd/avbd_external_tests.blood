@@ -1,0 +1,39 @@
+/// Verifies external film namespaces can construct `AvbdConfig`, `AvbdClothShape`,
+/// and `AvbdClothSpec` as struct literals (no `priv` fields blocking callers).
+namespace bloodshot.avbd_external_tests
+
+test "bloodshot.avbd: external namespace constructs AvbdConfig and AvbdClothSpec literals" {
+    let cfg = bloodshot.AvbdConfig {
+        gravity: bloodshot.v3(0.0, -9.81, 0.0),
+        substeps: 2u32,
+        iterations: 2u32,
+        damping: 0.05,
+        deform_damping: 0.2,
+        bend_friction_share: 0.06,
+        air_density: 0.0,
+        alpha: 0.95,
+        beta: 3.0e5,
+        gamma: 0.99,
+        chebyshev_rho: 0.0,
+        self_friction: 0.25,
+        max_speed: 60.0,
+        self_collision: false,
+    }
+    let w = bloodshot.AvbdWorld.new(cfg)
+    let spec = bloodshot.AvbdClothSpec {
+        shape: .Grid { spec: bloodshot.ClothGridSpec {
+            center: bloodshot.v3(0.0, 0.1, 0.0), width: 0.1, depth: 0.1, cols: 2u32, rows: 2u32,
+        } },
+        material: bloodshot.ClothMaterial.silk(),
+        weft_ratio: 0.9,
+        poisson: 0.2,
+        shear_lock_rad: 0.65,
+        shear_lock_stiffness: 1500.0,
+        compression_ratio: 0.25,
+        hem: .None,
+    }
+    let body = w.push_cloth(spec)
+    let st = w.step(1.0 / 60.0)
+    let mesh = w.to_mesh(body)
+    assert st.particle_count == 9 && mesh.positions.len() == 9
+}

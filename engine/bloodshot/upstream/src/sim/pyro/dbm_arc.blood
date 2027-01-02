@@ -1,0 +1,250 @@
+/// Deterministic 3D Dielectric Breakdown Model (DBM) lightning and electrical arcs.
+///
+/// Implements fast incremental electrostatic DBM growth (Niemeyer, Pietronero &
+/// Wiesmann 1984; Kim & Lin 2004/2007) on a jittered 26-connected sparse 3D
+/// lattice aligned with `source -> target`. Candidate breakdown probability
+/// follows `p_i ∝ E_i^eta` with `eta` clamped to `[1.0, 6.0]`: low `eta` grows
+/// bushy Lichtenberg/Tesla crowns, `~2.5–3.0` grows natural forked lightning,
+/// and high `eta` pulls a taut single-channel bolt.
+///
+/// Supports grounded point/plane attractors, insulating sphere/box obstacles
+/// (both dielectric field repulsion and exact segment-clearance rejection),
+/// main return-stroke extraction, Horton-Strahler / current-weighted branch
+/// hierarchy, a pure multi-phase temporal envelope (`t_s` -> stepped leader,
+/// return stroke, exponential cooling, deterministic restrikes), twist-free
+/// Bishop-frame tapered `Mesh3D` output, and energy-conserving `ArcLightSample`
+/// placement.
+///
+/// Units: SI metres, seconds, watts, kelvin; right-handed Y-up; pure (no I/O).
+namespace bloodshot
+
+/// Insulating obstacle that repels the electrostatic field and blocks arc segments.
+@derive(Copy)
+pub enum ArcObstacle {
+    /// Insulating sphere in world space (m).
+    Sphere { center: V3, radius_m: f32 }
+    /// Axis-aligned insulating box in world space (m).
+    Box { min: V3, max: V3 }
+}
+
+/// Optional grounded conductor that attracts the growing leader.
+@derive(Copy)
+pub enum ArcAttractor {
+    /// Grounded point attractor with dimensionless relative weight (`> 0`).
+    Point { pos: V3, weight: f32 }
+    /// Grounded infinite plane `(x - point) · normal = 0` with relative weight (`> 0`).
+    Plane { point: V3, normal: V3, weight: f32 }
+}
+
+/// One directed, ionized segment of a solved `DbmArc` tree.
+@derive(Copy)
+pub struct ArcSegment {
+    pub start: V3
+    pub end: V3
+    pub radius_start_m: f32
+    pub radius_end_m: f32
+    /// Normalized peak current in `[0, 1]` (`1.0` on the main return-stroke channel).
+    pub current: f32
+    /// Normalized peak ohmic emission intensity in `[0, 1]` (`I^2` weighted).
+    pub intensity: f32
+    /// Normalized stepped-leader arrival in `[0, 1]` (`1.0` at target attachment).
+    pub reveal: f32
+    /// Branch hierarchy order (`0` = main return-stroke channel, `1` = primary fork, ...).
+    pub order: u32
+    /// Horton-Strahler order of the downstream subtree (`>= 1`).
+    pub strahler: u32
+}
+
+/// One energy-conserving point-light sample placed along a `DbmArc`.
+@derive(Copy)
+pub struct ArcLightSample {
+    pub position: V3
+    pub power_w: f32
+    pub radius_m: f32
+    /// Normalized linear RGB plasma chromaticity.
+    pub color: V3
+}
+
+/// Multi-phase temporal envelope parameters for a `DbmArc` strike (seconds).
+@derive(Copy)
+pub struct ArcEnvelope {
+    /// Stepped-leader onset time (s). Output is strictly zero for `t_s <= start_s`.
+    pub start_s: f32 = 0.0
+    /// Stepped-leader descent duration before attachment (s).
+    pub leader_s: f32 = 0.025
+    /// Discrete stepped-leader jumps (`0` or `1` gives continuous descent).
+    pub leader_steps: u32 = 10
+    /// Relative brightness during the stepped leader in `[0, 1]`.
+    pub leader_level: f32 = 0.06
+    /// Return-stroke rise time from attachment to peak (s).
+    pub rise_s: f32 = 0.002
+    /// Exponential cooling decay time constant `tau` (s).
+    pub decay_s: f32 = 0.06
+    /// Number of deterministic dart-leader restrike pulses.
+    pub restrikes: u32 = 2
+    /// Mean spacing between consecutive restrikes (s).
+    pub restrike_interval_s: f32 = 0.075
+    /// Amplitude multiplier applied per subsequent restrike in `[0, 1]`.
+    pub restrike_gain: f32 = 0.55
+    /// Subtle deterministic plasma flicker depth in `[0, 0.5]` (zero at exact peak).
+    pub flicker: f32 = 0.04
+}
+
+/// Instantaneous temporal state of a `DbmArc` evaluated at `t_s`.
+@derive(Copy)
+pub struct ArcPulse {
+    /// Overall stroke intensity multiplier in `[0, 1]`.
+    pub intensity: f32
+    /// Relative side-branch emission gain in `[0, 1]` (lower during restrikes).
+    pub branch_gain: f32
+    /// Visible stepped-leader fraction in `[0, 1]`.
+    pub reach: f32
+    /// Thermal channel-radius multiplier relative to `core_radius_m`.
+    pub radius_scale: f32
+    /// Approximate plasma core temperature (K).
+    pub temperature_k: f32
+    /// Normalized linear RGB plasma chromaticity (includes `color_tint`).
+    pub color: V3
+}
+
+/// Options for building a twist-free Bishop-frame `Mesh3D` from a `DbmArc`.
+@derive(Copy)
+pub struct ArcMeshOptions {
+    /// Radial sides per tube ring (clamped to `3..=16`).
+    pub sides: u32 = 6
+    /// Core radius multiplier (use `> 1` to bake a standalone corona mesh).
+    pub radius_scale: f32 = 1.0
+    /// Optional concentric outer corona sheath multiplier (`<= 1.0` disables).
+    pub corona_scale: f32 = 0.0
+    /// Optional evaluation time (s); `.None` bakes the full peak return stroke.
+    pub time_s: Option<f32> = .None
+    /// Highest branch order included (`0` = main channel only).
+    pub max_order: u32 = 8
+}
+
+/// Configuration for solving a 3D DBM discharge.
+pub struct DbmArcOptions {
+    pub source: V3
+    pub target: V3
+    /// DBM field exponent `eta` in `[1.0, 6.0]` (default `2.7` for forked lightning).
+    pub eta: f32 = 2.7
+    /// Nominal lattice steps between `source` and `target` (clamped to `4..=96`).
+    pub grid_steps: u32 = 28
+    /// Maximum stochastic DBM nodes before guided attachment (clamped to `8..=2048`).
+    pub max_nodes: u32 = 360
+    /// Peak main-channel core radius (m).
+    pub core_radius_m: f32 = 0.015
+    /// Peak return-stroke radiant power (W) distributed across `sample_lights`.
+    pub peak_power_w: f32 = 50000.0
+    /// Lattice and midpoint jitter as a fraction of step length (clamped to `[0, 0.35]`).
+    pub jitter: f32 = 0.26
+    /// Current decay factor per branch hierarchy order (clamped to `[0.1, 0.9]`).
+    pub branch_decay: f32 = 0.48
+    /// Deterministic seed.
+    pub seed: u64 = 1
+    /// Multiplicative linear RGB tint applied to plasma chromaticity.
+    pub color_tint: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Optional grounded point or plane attractors.
+    pub attractors: Vec<ArcAttractor> = []
+    /// Optional insulating obstacles that the arc bends around.
+    pub obstacles: Vec<ArcObstacle> = []
+    /// Multi-phase temporal envelope.
+    pub envelope: ArcEnvelope = ArcEnvelope {}
+}
+
+@derive(Copy)
+priv struct DbmChainPoint {
+    priv pos: V3
+    priv radius_m: f32
+    priv current: f32
+    priv reveal: f32
+    priv clearance_m: f32
+}
+
+priv struct DbmChain {
+    priv order: u32
+    priv length_m: f32
+    priv points: Vec<DbmChainPoint>
+}
+
+/// Solved deterministic 3D DBM discharge tree.
+pub struct DbmArc {
+    /// All refined segments in growth order, with each lattice step sharing one reveal time.
+    pub segments: Vec<ArcSegment>
+    /// Continuous polyline of the winning return-stroke channel from `source` to `target`.
+    pub main_channel: Vec<V3>
+    pub peak_power_w: f32
+    pub core_radius_m: f32
+    pub envelope: ArcEnvelope
+    pub color_tint: V3
+    pub seed: u64
+    /// `true` when the main channel attached directly to `target` without crossing an obstacle.
+    pub reached_target: bool
+    priv chains: Vec<DbmChain>
+}
+
+// ── Presets ──────────────────────────────────────────────────────────────────
+
+/// Natural forked cloud-to-ground lightning bolt (`eta = 2.7`, 1.5 cm core, 2 restrikes).
+pub fn DbmArcOptions.lightning_bolt(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 2.7, grid_steps: 28, max_nodes: 360,
+        core_radius_m: 0.015, peak_power_w: 50000.0,
+        jitter: 0.28, branch_decay: 0.48,
+        color_tint: v3(0.96, 0.96, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.025, leader_steps: 10, leader_level: 0.06,
+            rise_s: 0.002, decay_s: 0.06, restrikes: 2,
+            restrike_interval_s: 0.075, restrike_gain: 0.55, flicker: 0.04,
+        },
+    }
+}
+
+/// Bushy violet-blue Tesla coil streamer arc (`eta = 1.6`, 3 mm core, rapid flicker).
+pub fn DbmArcOptions.tesla_arc(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 1.6, grid_steps: 22, max_nodes: 280,
+        core_radius_m: 0.003, peak_power_w: 1800.0,
+        jitter: 0.30, branch_decay: 0.56,
+        color_tint: v3(0.88, 0.80, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.008, leader_steps: 6, leader_level: 0.14,
+            rise_s: 0.001, decay_s: 0.035, restrikes: 3,
+            restrike_interval_s: 0.025, restrike_gain: 0.72, flicker: 0.10,
+        },
+    }
+}
+
+/// Taut, crisp high-current welding/contact arc (`eta = 5.2`, 2 mm core, minimal forks).
+pub fn DbmArcOptions.welding_spark_arc(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 5.2, grid_steps: 16, max_nodes: 120,
+        core_radius_m: 0.002, peak_power_w: 3200.0,
+        jitter: 0.18, branch_decay: 0.32,
+        color_tint: v3(0.92, 0.97, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.002, leader_steps: 2, leader_level: 0.20,
+            rise_s: 0.0005, decay_s: 0.04, restrikes: 1,
+            restrike_interval_s: 0.03, restrike_gain: 0.65, flicker: 0.08,
+        },
+    }
+}
+
+/// Dense, heavily branched Lichtenberg dielectric tree (`eta = 1.15`, 1.5 mm core).
+pub fn DbmArcOptions.lichtenberg(source: V3, target: V3, seed: u64) -> DbmArcOptions {
+    DbmArcOptions {
+        source, target, seed,
+        eta: 1.15, grid_steps: 20, max_nodes: 380,
+        core_radius_m: 0.0015, peak_power_w: 600.0,
+        jitter: 0.28, branch_decay: 0.62,
+        color_tint: v3(0.84, 0.90, 1.0),
+        envelope: ArcEnvelope {
+            start_s: 0.0, leader_s: 0.015, leader_steps: 12, leader_level: 0.18,
+            rise_s: 0.001, decay_s: 0.08, restrikes: 0,
+            restrike_interval_s: 0.06, restrike_gain: 0.5, flicker: 0.03,
+        },
+    }
+}

@@ -1,0 +1,360 @@
+/// Shared strict SVG XML reader for bounded SVG documents, backed by `pkg/xml` (`xml.Scanner`).
+///
+/// Used by both `parse_svg` (equation and scientific-graphics profile) and
+/// `src/project/text/` (strict editable-project profile). Rejects NUL bytes,
+/// processing instructions, declarations, CDATA, and entities. Projects allow comments,
+/// an initial XML 1.0 declaration, and bounded, well-formed descriptive subtrees.
+namespace bloodshot
+
+priv struct SvgXmlAttr { priv key: str, priv value: str }
+priv struct SvgXmlNode { priv depth: u64, priv tag: str, priv attrs: Vec<SvgXmlAttr> }
+
+@derive(Copy)
+priv struct SvgXmlPolicy {
+    priv max_bytes: u64
+    priv max_nodes: u64
+    priv max_depth: u64
+    priv strict_project: bool
+}
+
+priv fn find_svg_attr(attrs: [SvgXmlAttr], key: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if attrs[i].key == key { return .Some(attrs[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn SvgXmlNode.is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn SvgXmlNode.first_non_ws(text: str, start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && SvgXmlNode.is_ws(text.byte(i)) { i += 1 }
+    i
+}
+
+priv fn SvgXmlNode.malformed(text: str, pos: u64, what: str) -> Error {
+    let line: u64 = 1
+    let col: u64 = 0
+    let i: u64 = 0
+    let stop = std.num.min<u64>(pos, text.len())
+    while i < stop {
+        let (cp, step) = decode_svg_cp(text, i)
+        if cp == 0xau32 { line += 1; col = 0 } else { col += 1 }
+        i += step
+    }
+    err(ErrorKind.InvalidInput, "malformed SVG: $what: line ${line}, column ${col}")
+}
+
+priv fn SvgXmlNode.map_scan_error(text: str, e: xml.Error) -> Error {
+    match e {
+        .Truncated { at } => SvgXmlNode.malformed(text, at, "unclosed token"),
+        .TooManyAttributes { .. } => err(ErrorKind.BudgetExceeded, "SVG attribute limit exceeded"),
+        .TooLarge { .. } => err(ErrorKind.BudgetExceeded, "SVG node or depth limit exceeded"),
+        .WrongState { at } => SvgXmlNode.malformed(text, at, "not well-formed (invalid token)"),
+        .Malformed { at, fault } => match fault {
+            .InvalidComment => SvgXmlNode.malformed(text, at, "invalid comment"),
+            _ => SvgXmlNode.malformed(text, at, "not well-formed (invalid token)"),
+        },
+    }
+}
+
+priv fn SvgXmlNode.normalize_attr_value(raw: str) -> str {
+    let n = raw.len()
+    let needs_norm = for i in 0..n {
+        let b = raw.byte(i)
+        if b == '\t' || b == '\n' || b == '\r' { break true }
+    } else { false }
+    if !needs_norm { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = raw.byte(i)
+        out.push_byte(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn SvgXmlNode.collect_attrs(
+    text: str, buf: [u8], tok: xml.Token, project: bool,
+) -> Vec<SvgXmlAttr> fails { Error } {
+    let attrs: Vec<SvgXmlAttr> = Vec.with_capacity(tok.attr_count)
+    let it = tok.attrs(buf)
+    while it.next(buf) is .Some(a) {
+        let key = text[a.name_start..a.name_end].clone()
+        let raw = text[a.value_start..a.value_end].clone()
+        if project {
+            require_svg(raw.find_byte_in(0, raw.len(), '&') == raw.len(), "XML entities are unsupported")?
+        }
+        if find_svg_attr(attrs.view_of(), key) is .Some(_) {
+            fail SvgXmlNode.malformed(text, a.name_start, "duplicate attribute")
+        }
+        attrs.push(SvgXmlAttr { key, value: SvgXmlNode.normalize_attr_value(raw) })
+    }
+    attrs
+}
+
+priv fn is_svg_paint_attr(key: str, strict_project: bool) -> bool {
+    if key == "fill" || key == "fill-rule" || key == "stroke" || key == "stroke-width"
+        || key == "stroke-linecap" || key == "stroke-linejoin" || key == "color" {
+        return true
+    }
+    key == "opacity" || key == "fill-opacity" || key == "stroke-opacity"
+        || (!strict_project && key == "stroke-miterlimit")
+}
+
+priv fn SvgXmlNode.is_allowed_attr(tag: str, key: str, strict_project: bool) -> bool {
+    if key == "id" || key == "transform" || is_svg_paint_attr(key, strict_project) { return true }
+    if key == "style" || key == "class" || key == "role"
+        || key == "focusable" || key == "aria-hidden" || key.starts_with("data-") {
+        return true
+    }
+    if tag == "svg" {
+        if key == "viewBox" || key == "width" || key == "height" || key == "preserveAspectRatio" { return true }
+        return key == "version" || key == "xmlns:xlink"
+    }
+    if tag == "path" { return key == "d" }
+    if tag == "circle" { return key == "cx" || key == "cy" || key == "r" }
+    if tag == "rect" { return key == "x" || key == "y" || key == "width" || key == "height" || key == "rx" || key == "ry" }
+    if !strict_project {
+        if tag == "ellipse" { return key == "cx" || key == "cy" || key == "rx" || key == "ry" }
+        if tag == "line" { return key == "x1" || key == "y1" || key == "x2" || key == "y2" }
+        if tag == "polyline" || tag == "polygon" { return key == "points" }
+    }
+    false
+}
+
+priv fn SvgXmlNode.is_known_tag(tag: str, strict_project: bool) -> bool {
+    if tag == "svg" || tag == "g" || tag == "path" || tag == "circle" || tag == "rect" { return true }
+    !strict_project && (tag == "ellipse" || tag == "line" || tag == "polyline" || tag == "polygon")
+}
+
+priv fn SvgXmlNode.validate_start(
+    tag: str, attrs: Vec<SvgXmlAttr>, stack: [str], nodes_len: u64, policy: SvgXmlPolicy,
+) -> Vec<SvgXmlAttr> fails { Error } {
+    let depth = stack.len()
+    require_svg_budget(nodes_len < policy.max_nodes && depth < policy.max_depth,
+        "SVG node or depth limit exceeded")?
+    if depth == 0 {
+        let xmlns = find_svg_attr(attrs.view_of(), "xmlns")
+        let root_ok = if policy.strict_project {
+            tag == "svg" && (xmlns ?? "") == "http://www.w3.org/2000/svg"
+        } else {
+            tag == "svg" && match xmlns {
+                .Some(ns) => ns == "http://www.w3.org/2000/svg"
+                .None => true
+            }
+        }
+        require_svg(root_ok,
+            "expected an <svg> root with xmlns=\"http://www.w3.org/2000/svg\"")?
+    } else {
+        let parent = stack[depth - 1]
+        require_svg((parent == "svg" || parent == "g")
+            && SvgXmlNode.is_known_tag(tag, policy.strict_project) && tag != "svg",
+            "unsupported element: ${trunc_svg_text(tag, 60)}")?
+    }
+    let cleaned: Vec<SvgXmlAttr> = []
+    for i in 0..attrs.len() {
+        let key = attrs[i].key
+        if depth == 0 && key == "xmlns" { continue }
+        if policy.strict_project && key.starts_with("xmlns:") && key.len() > 6 { continue }
+        require_svg(SvgXmlNode.is_allowed_attr(tag, key, policy.strict_project),
+            "$tag: unsupported attribute ${trunc_svg_text(key, 60)}")?
+        cleaned.push(SvgXmlAttr { key: key.clone(), value: attrs[i].value.clone() })
+    }
+    cleaned
+}
+
+priv fn SvgXmlNode.normalize_newlines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1 < s.len() && s.byte(i + 1) == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Validates an initial `<?xml ...?>` declaration by re-scanning its pseudo-attributes as `<xml .../>`.
+priv fn SvgXmlNode.validate_xml_decl(text: str, tok: xml.Token) fails { Error } {
+    let target = text[tok.name_start..tok.name_end]
+    require_svg(tok.start == 0u64 && target == "xml", "expected XML 1.0 declaration")?
+    let body = text[tok.body_start..tok.body_end]
+    let synth = "<xml ${body}/>"
+    let opts = xml.Options {
+        max_token_bytes: synth.len() + 1u64,
+        max_attributes: 64u64,
+        reject_duplicate_attrs: false,
+    }
+    let s = xml.Scanner.with_options(opts)
+    s.push(synth)
+    s.finish()
+    let step = try { s.next()? } catch {
+        e => fail SvgXmlNode.map_scan_error(text, e),
+    }
+    let .Token { token: dt } = step else {
+        fail SvgXmlNode.malformed(text, 0u64, "not well-formed (invalid token)")
+    }
+    if !(dt.kind is .EmptyTag) || dt.end != synth.len() {
+        fail SvgXmlNode.malformed(text, 0u64, "not well-formed (invalid token)")
+    }
+    let attrs = SvgXmlNode.collect_attrs(synth, s.buffer(), dt, true)?
+    require_svg(attrs.len() > 0 && attrs[0].key == "version" && attrs[0].value == "1.0",
+        "expected XML 1.0 declaration")?
+    for i in 1..attrs.len() {
+        let key = attrs[i].key
+        let value = attrs[i].value
+        if i == 1 && key == "encoding" && (value == "UTF-8" || value == "utf-8") { continue }
+        require_svg(key == "standalone" && (value == "yes" || value == "no"), "unsupported XML declaration")?
+    }
+}
+
+priv fn SvgXmlNode.parse_text(text: str, policy: SvgXmlPolicy) -> Vec<SvgXmlNode> fails { Error } {
+    let n = text.len()
+    let opts = xml.Options {
+        max_token_bytes: std.num.max<u64>(n, 1u64),
+        max_attributes: if policy.strict_project { 64u64 } else { 65_536u64 },
+        reject_duplicate_attrs: false,
+    }
+    let scanner = xml.Scanner.with_options(opts)
+    scanner.push(text)
+    scanner.finish()
+    let nodes: Vec<SvgXmlNode> = []
+    let stack: Vec<str> = []
+    let ignored: Option<u64> = .None
+    let seen: u64 = 0
+    let done_root = false
+    loop {
+        let step = try { scanner.next()? } catch {
+            e => fail SvgXmlNode.map_scan_error(text, e),
+        }
+        let .Token { token: tok } = step else { break }
+        let buf = scanner.buffer()
+        if done_root {
+            if tok.kind is .Comment && policy.strict_project { continue }
+            if tok.kind is .Text {
+                let p = SvgXmlNode.first_non_ws(text, tok.start, tok.end)
+                if p == tok.end { continue }
+                fail SvgXmlNode.malformed(text, p, "junk after document element")
+            }
+            if tok.kind is .EndTag {
+                fail SvgXmlNode.malformed(text, tok.start + 1u64, "not well-formed (invalid token)")
+            }
+            fail SvgXmlNode.malformed(text, tok.start, "junk after document element")
+        }
+        match tok.kind {
+            .Comment => {
+                if !policy.strict_project {
+                    fail SvgXmlNode.malformed(text, tok.start, "not well-formed (invalid token)")
+                }
+            },
+            .Pi => {
+                if policy.strict_project && seen == 0u64 && tok.start == 0u64
+                    && text[tok.name_start..tok.name_end] == "xml" {
+                    SvgXmlNode.validate_xml_decl(text, tok)?
+                } else {
+                    fail SvgXmlNode.malformed(text, tok.start, "not well-formed (invalid token)")
+                }
+            },
+            .Declaration | .Cdata => {
+                fail SvgXmlNode.malformed(text, tok.start, "not well-formed (invalid token)")
+            },
+            .Text => {
+                if seen == 0u64 {
+                    let p = SvgXmlNode.first_non_ws(text, tok.start, tok.end)
+                    if p == tok.end { continue }
+                    let has_ws = for i in p..tok.end {
+                        if SvgXmlNode.is_ws(text.byte(i)) { break true }
+                    } else { false }
+                    if tok.end < n && text.byte(tok.end) == '<' && !has_ws {
+                        fail SvgXmlNode.malformed(text, tok.end, "not well-formed (invalid token)")
+                    }
+                    fail SvgXmlNode.malformed(text, p, "syntax error")
+                }
+                let amp = text.find_byte_in(tok.start, tok.end, '&')
+                if amp < tok.end {
+                    fail SvgXmlNode.malformed(text, amp, "XML entities are unsupported")
+                }
+                require_svg(ignored.is_some() || !is_svg_nonblank(text[tok.start..tok.end].clone()),
+                    "unexpected SVG text")?
+            },
+            .StartTag | .EmptyTag => {
+                let self_close = tok.kind is .EmptyTag
+                let tag = text[tok.name_start..tok.name_end].clone()
+                let attrs = SvgXmlNode.collect_attrs(text, buf, tok, policy.strict_project)?
+                if seen > 0u64 && policy.strict_project
+                    && (ignored.is_some() || tag == "title" || tag == "desc" || tag == "metadata") {
+                    require_svg_budget(seen < policy.max_nodes && stack.len() < policy.max_depth,
+                        "SVG node or depth limit exceeded")?
+                    // Prefixes are arbitrary, including aliases for the SVG namespace.
+                    let active = tag == "style" || tag == "script"
+                        || tag.ends_with(":style") || tag.ends_with(":script")
+                    require_svg(!active, "unsupported element: ${trunc_svg_text(tag, 60)}")?
+                    if !self_close && !ignored.is_some() { ignored = .Some(stack.len()) }
+                } else {
+                    let cleaned = SvgXmlNode.validate_start(tag, attrs, stack.view_of(), seen, policy)?
+                    nodes.push(SvgXmlNode { depth: stack.len(), tag: tag.clone(), attrs: move cleaned })
+                }
+                seen += 1u64
+                if !self_close { stack.push(tag) } else if stack.is_empty() { done_root = true }
+            },
+            .EndTag => {
+                if stack.is_empty() {
+                    fail SvgXmlNode.malformed(text, tok.start + 1u64, "not well-formed (invalid token)")
+                }
+                let ename = text[tok.name_start..tok.name_end]
+                if stack[stack.len() - 1u64] != ename {
+                    fail SvgXmlNode.malformed(text, tok.name_start, "mismatched tag")
+                }
+                stack.truncate(stack.len() - 1u64)
+                if ignored is .Some(depth) && stack.len() == depth { ignored = .None }
+                if stack.is_empty() { done_root = true }
+            },
+        }
+    }
+    if seen == 0u64 || !stack.is_empty() {
+        fail SvgXmlNode.malformed(text, n, "no element found")
+    }
+    nodes
+}
+
+priv fn SvgXmlNode.check_and_parse(body: str, policy: SvgXmlPolicy) -> Vec<SvgXmlNode> fails { Error } {
+    if !policy.strict_project {
+        let n = body.len()
+        for i in 0..n {
+            let b = body.byte(i)
+            if b == 0u8 || b == '&' || (b == '<' && i + 1 < n && (body.byte(i + 1) == '!' || body.byte(i + 1) == '?')) {
+                fail err(ErrorKind.InvalidInput,
+                    "XML declarations, comments, processing instructions and entities are unsupported")
+            }
+        }
+    }
+    SvgXmlNode.parse_text(SvgXmlNode.normalize_newlines(body), policy)?
+}
+
+/// Reject forbidden XML constructs according to the profile,
+/// strip one optional UTF-8 BOM, normalize line endings, and parse into nodes.
+priv fn parse_svg_xml_str(raw: str, policy: SvgXmlPolicy) -> Vec<SvgXmlNode> fails { Error } {
+    require_svg_budget(raw.len() > 0 && raw.len() <= policy.max_bytes,
+        "expected 1..${policy.max_bytes} bytes")?
+    let skip: u64 = if raw.len() >= 3 && raw.byte(0) == 0xefu8 && raw.byte(1) == 0xbbu8 && raw.byte(2) == 0xbfu8 { 3 } else { 0 }
+    let body = if skip > 0 { raw[skip..raw.len()].clone() } else { raw.clone() }
+    SvgXmlNode.check_and_parse(body, policy)?
+}
+
+/// Validate byte budget, strip one optional UTF-8 BOM, decode UTF-8, and parse.
+priv fn parse_svg_xml_bytes(data: [u8], policy: SvgXmlPolicy) -> Vec<SvgXmlNode> fails { Error } {
+    require_svg_budget(data.len() > 0 && data.len() <= policy.max_bytes,
+        "expected 1..${policy.max_bytes} bytes")?
+    let skip: u64 = if data.len() >= 3 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(data.len() - skip)
+    for i in skip..data.len() { out.push_byte(data[i]) }
+    let raw = try { out.to_str()? } catch {
+        std.Malformed { .. } => fail err(ErrorKind.InvalidInput, "expected UTF-8 SVG")
+    }
+    SvgXmlNode.check_and_parse(raw, policy)?
+}

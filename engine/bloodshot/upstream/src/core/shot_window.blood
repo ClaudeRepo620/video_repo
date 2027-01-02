@@ -1,0 +1,241 @@
+/// A sample belongs to the shot containing the delivered frame's centre.
+/// Lookahead and blur can query that same interval in any order. Edit lists
+/// need not be sorted, and repeated cuts at one timestamp are harmless.
+namespace bloodshot
+
+@derive(Copy)
+pub struct ShotWindow {
+    pub first_ns: u64 = 0
+    pub last_ns: u64 = 0xffffffffffffffffu64
+}
+
+/// Collapse an inverted window to `first_ns` before delegating to `pkg/timeline`
+/// (which otherwise swaps `first_ns` and `last_ns`).
+@inline
+priv fn to_timeline_shot(shot: ShotWindow) -> timeline.ShotWindow {
+    let last = if shot.last_ns < shot.first_ns { shot.first_ns } else { shot.last_ns }
+    timeline.ShotWindow { first_ns: shot.first_ns, last_ns: last }
+}
+
+@inline
+pub fn ShotWindow.at(cuts: [u64], t_ns: u64) -> ShotWindow {
+    let s = timeline.ShotWindow.at(cuts, t_ns)
+    ShotWindow { first_ns: s.first_ns, last_ns: s.last_ns }
+}
+
+/// The first frame whose integer-nanosecond timestamp is at or after the cut.
+@inline
+pub fn cut_frame(cut_ns: u64, fps: Fps) -> u64 {
+    timeline.cut_frame(cut_ns, timeline.Fps(fps))
+}
+
+/// Replicate the nearest in-shot pose rather than measuring a glide across
+/// an edit. A still can be inside a shot shorter than a frame.
+@inline
+pub fn ShotWindow.pose_ns(shot: ShotWindow, t_ns: u64, fps: Fps) -> u64 {
+    timeline.ShotWindow { first_ns: shot.first_ns, last_ns: shot.last_ns }.pose_ns(t_ns, timeline.Fps(fps))
+}
+
+@inline
+pub fn ShotWindow.span(shot: ShotWindow, centre: u64, spec: CanvasSpec) -> (u64, u64) {
+    to_timeline_shot(shot).span(centre, timeline.Fps(spec.fps), timeline.ShutterDeg(spec.shutter_deg))
+}
+
+/// Places shutter tap `ix` centered on `centre` within `shot`. At a cut, distribute the
+/// taps across `shot.span(centre, spec)`; everywhere else keep the exact midpoint grid,
+/// including the clamp at the very beginning of the film.
+@inline
+priv fn shot_tap_at(shot: ShotWindow, centre: u64, ix: u8, spec: CanvasSpec) -> u64 {
+    if spec.shutter_samples.to_u64() <= 1 || spec.shutter_deg == 0 { return centre }
+    to_timeline_shot(shot).tap_ns(
+        centre, ix, timeline.Fps(spec.fps), timeline.SubSamples(spec.shutter_samples), timeline.ShutterDeg(spec.shutter_deg),
+    )
+}
+
+/// At a cut, distribute the same weighted taps over the exposed part of
+/// this shot. Keep the exact original sampling grid everywhere else,
+/// including the clamp at the very beginning of the film.
+@inline
+pub fn ShotWindow.tap(shot: ShotWindow, frame: u64, ix: u8, spec: CanvasSpec) -> u64 {
+    shot_tap_at(shot, frame_to_ns(frame, spec.fps), ix, spec)
+}
+
+/// Euclidean `(base - delta) mod period` in `[0, period)` without underflow (`period > 0`).
+@budget(max_heap_allocs: 0)
+priv fn wrap_sub_ns(base: u64, delta: u64, period: u64) -> u64 {
+    let b = base % period
+    let d = delta % period
+    if b >= d { b - d } else { period - (d - b) }
+}
+
+/// Euclidean `(base + delta) mod period` in `[0, period)` without overflow (`period > 0`).
+@budget(max_heap_allocs: 0)
+priv fn wrap_add_ns(base: u64, delta: u64, period: u64) -> u64 {
+    let b = base % period
+    let d = delta % period
+    if d < period - b { b + d } else { d - (period - b) }
+}
+
+/// True when `spec.temporal_loop` may wrap shutter taps across the `duration_ns -> 0` seam.
+/// A declared cut at `0` or `duration_ns` closes the seam, matching `merge_window`.
+@budget(max_heap_allocs: 0)
+priv fn loop_seam_open(spec: CanvasSpec, cuts: [u64], duration_ns: u64) -> bool {
+    if !spec.temporal_loop || duration_ns == 0 { return false }
+    for cut in cuts {
+        if cut == 0 || cut == duration_ns { return false }
+    }
+    true
+}
+
+/// Backward and forward shutter reach `(back, fwd)` in `0..=half` around `centre % duration_ns`
+/// on an open loop `[0, duration_ns)`, stopping at any interior cut `0 < cut < duration_ns`.
+@budget(max_heap_allocs: 0)
+priv fn loop_shutter_reach(cuts: [u64], duration_ns: u64, centre: u64, spec: CanvasSpec) -> (u64, u64) {
+    let half = frame_step_ns(spec.fps) * spec.shutter_deg.to_u64() / 720
+    let c = centre % duration_ns
+    let back = half
+    let fwd = half
+    for cut in cuts {
+        if cut == 0 || cut >= duration_ns { continue }
+        if cut <= c {
+            if c - cut < back { back = c - cut }
+            let head = duration_ns - 1 - c
+            if head < fwd && cut < fwd - head { fwd = head + cut }
+        } else {
+            let tail = duration_ns - cut
+            if tail < back && c < back - tail { back = c + tail }
+            let d = cut - 1 - c
+            if d < fwd { fwd = d }
+        }
+    }
+    (back, fwd)
+}
+
+/// Places shutter tap `ix` centered on `centre` for a scene of length `duration_ns`.
+/// When `loop_seam_open` holds, wraps taps across `[0, duration_ns)` modulo `duration_ns`
+/// while still stopping at interior cuts; otherwise delegates to `shot_tap_at` unchanged.
+@budget(max_heap_allocs: 0)
+priv fn scene_shutter_tap(
+    shot: ShotWindow, cuts: [u64], duration_ns: u64, frame: u64, centre: u64, ix: u8, spec: CanvasSpec,
+) -> u64 {
+    if !loop_seam_open(spec, cuts, duration_ns) {
+        return if centre == frame_to_ns(frame, spec.fps) { shot.tap(frame, ix, spec) } else { shot_tap_at(shot, centre, ix, spec) }
+    }
+    let n = spec.shutter_samples.to_u64()
+    let c = centre % duration_ns
+    if n <= 1 || spec.shutter_deg == 0 { return c }
+    let half = frame_step_ns(spec.fps) * spec.shutter_deg.to_u64() / 720
+    let (back, fwd) = loop_shutter_reach(cuts, duration_ns, c, spec)
+    if back == half && fwd == half {
+        let (neg, mag) = subsample_delta_ns(spec.fps, ix, spec.shutter_samples, spec.shutter_deg)
+        return if neg { wrap_sub_ns(c, mag, duration_ns) } else { wrap_add_ns(c, mag, duration_ns) }
+    }
+    let k = std.num.min<u64>(ix.to_u64(), n - 1)
+    let off = (back + fwd) * (2 * k + 1) / (2 * n)
+    wrap_add_ns(wrap_sub_ns(c, back, duration_ns), off, duration_ns)
+}
+
+/// A camera that samples moving geometry internally opens only once per
+/// delivered frame. When outer taps own the exposure, their poses are sharp.
+pub fn CanvasSpec.in_path_s(spec: CanvasSpec) -> f32 {
+    if spec.shutter_samples > 1u8 { 0.0 }
+    else { spec.shutter_deg.to_f32() / (360.0 * spec.fps.to_f32()) }
+}
+
+/// Maps peak physical-pixel shutter displacement `l_eff_px` to `N in {1, 2, 4, 8, 16}`
+/// (strictly `1` when `l_eff_px < 0.35 px`). Shared by adaptive capture and `verify`.
+@inline
+pub fn adaptive_samples_for_disp(l_eff_px: f32) -> SubSamples {
+    if !(l_eff_px >= 0.35) {
+        SubSamples(1u8)
+    } else if l_eff_px < 2.0 {
+        SubSamples(2u8)
+    } else if l_eff_px < 6.0 {
+        SubSamples(4u8)
+    } else if l_eff_px < 14.0 {
+        SubSamples(8u8)
+    } else {
+        SubSamples(16u8)
+    }
+}
+
+test "bloodshot.time: cut ownership is exact at rounded boundaries and between frames" {
+    for rate in [24u32,30,60,120] {
+        let fps = Fps(rate)
+        let tick = frame_to_ns(89,fps)
+        assert cut_frame(tick,fps) == 89 && cut_frame(tick+1,fps) == 90
+        let spec = CanvasSpec { fps, shutter_samples:SubSamples(8u8), ..CanvasSpec.hd1080p60() }
+        // Two edits inside this frame's nominal exposure, with the later one listed first.
+        let a = tick-480001
+        let b = tick+360000
+        let shot = ShotWindow.at([b,a,b],tick)
+        let last = a
+        for i in 0..8 {
+            let t = shot.tap(89,i.to_u8(),spec)
+            assert t > last && t < b
+            last = t
+        }
+    }
+}
+
+test "bloodshot.time: ShotWindow span and tap guard out-of-shot, inverted and u64.MAX centres" {
+    let spec = CanvasSpec { fps: Fps(60u32), shutter_samples: SubSamples(4u8), ..CanvasSpec.hd1080p60() }
+    let half = frame_step_ns(spec.fps) * spec.shutter_deg.to_u64() / 720
+    let shot = ShotWindow { first_ns: ms(200), last_ns: ms(400) }
+
+    // Strictly before and strictly after the shot clamp to the nearest shot edge without inverting.
+    assert shot.span(ms(10), spec) == (ms(200), ms(200))
+    assert shot.span(ms(900), spec) == (ms(400), ms(400))
+    assert shot.span(ms(200) - half, spec) == (ms(200), ms(200))
+    assert shot.span(ms(400) + half, spec) == (ms(400), ms(400))
+
+    // Partially overlapping out-of-shot centres stay non-inverted and inside the shot.
+    let (la, lb) = shot.span(ms(200) - half / 2, spec)
+    assert la == ms(200) && lb > la && lb <= ms(400)
+    let (ra, rb) = shot.span(ms(400) + half / 2, spec)
+    assert rb == ms(400) && ra >= ms(200) && ra < rb
+
+    // Out-of-shot tap frames never underflow and stay clamped to the shot.
+    for i in 0u8..4u8 {
+        assert shot.tap(0, i, spec) == ms(200)
+        assert shot.tap(60, i, spec) == ms(400)
+    }
+
+    // Inverted ShotWindow collapses to first_ns without trapping.
+    let inv = ShotWindow { first_ns: ms(300), last_ns: ms(100) }
+    assert inv.span(ms(200), spec) == (ms(300), ms(300))
+    assert inv.tap(12, 1u8, spec) == ms(300)
+
+    // Near u64.MAX saturates `centre + half` without overflowing.
+    let full = ShotWindow {}
+    let (ma, mb) = full.span(std.u64.MAX, spec)
+    assert ma == std.u64.MAX - half && mb == std.u64.MAX
+
+    // Frame-aligned parity with ShotWindow.tap across normal, start-of-film, and cut-clamped frames.
+    let spec8 = CanvasSpec { fps: Fps(60u32), shutter_samples: SubSamples(8u8), ..CanvasSpec.hd1080p60() }
+    for f in [0u64, 1, 6, 12, 24] {
+        let c = frame_to_ns(f, spec8.fps)
+        for i in 0u8..8u8 {
+            assert shot_tap_at(full, c, i, spec8) == full.tap(f, i, spec8)
+            assert shot_tap_at(shot, c, i, spec8) == shot.tap(f, i, spec8)
+        }
+    }
+
+    // Sub-frame center just after a mid-frame cut stays strictly inside the new shot.
+    let cut = ms(105)
+    let sub = ms(106)
+    assert ns_to_frame(sub, spec8.fps) == 6 && frame_to_ns(6, spec8.fps) == ms(100)
+    let post = ShotWindow.at([cut], sub)
+    let prev = cut
+    for i in 0u8..8u8 {
+        let t = shot_tap_at(post, sub, i, spec8)
+        assert t > prev && t < sub + half
+        prev = t
+    }
+    assert prev > sub
+
+    // Sub-frame start-of-film preserves the clamp at 0; u64.MAX does not overflow.
+    assert shot_tap_at(full, ms(1), 0u8, spec8) == 0 && shot_tap_at(full, ms(1), 7u8, spec8) > ms(1)
+    let hi = shot_tap_at(full, std.u64.MAX, 7u8, spec8)
+    assert hi <= std.u64.MAX && hi >= std.u64.MAX - half
+}

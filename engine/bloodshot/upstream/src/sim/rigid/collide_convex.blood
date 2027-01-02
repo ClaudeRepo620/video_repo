@@ -1,0 +1,410 @@
+/// SAT face-axis check/fallback and 4-point Sutherland-Hodgman clipped contact
+/// manifolds for `ConvexHull` against `ConvexHull`, `Obb`, `Sphere`, `Capsule`, and `StaticTriMesh` triangles
+/// (built on `collide_gjk.blood`, reusing `RigidScratch` across warm substeps).
+///
+/// Convention: `RawContact.normal` points from B toward A (pushing A along `+normal` separates).
+namespace bloodshot
+
+// ── Face-polygon extraction & 4-point clipped manifold ───────────────────────
+
+priv struct WorldFacePoly {
+    priv normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    priv offset: f32 = 0.0
+    priv verts: Vec<V3> = []
+    priv id: u32 = 0
+}
+
+priv fn convex_best_face(h: ConvexHull, pos: V3, rot: RigidQuat, dir: V3, mut out: WorldFacePoly) -> bool {
+    out.verts.clear()
+    if h.faces.is_empty() { return false }
+    let ld = rot.inv_rotate(dir)
+    let best_i: u64 = 0
+    let best_d = -1.0e30f32
+    for i in 0..h.faces.len() {
+        let d = h.faces[i].normal.dot(ld)
+        if d > best_d { best_d = d; best_i = i }
+    }
+    let f = h.faces[best_i]
+    let wn = vector_unit_or(rot.rotate(f.normal), dir)
+    out.verts.reserve(f.count.to_u64())
+    for k in 0..f.count.to_u64() {
+        let vi = h.face_indices[f.first.to_u64() + k].to_u64()
+        out.verts.push(pos.add(rot.rotate(h.vertices[vi])))
+    }
+    if out.verts.len() < 3 { return false }
+    out.normal = wn
+    out.offset = wn.dot(out.verts[0])
+    out.id = best_i.to_u32()
+    true
+}
+
+priv fn obb_best_face(b: WorldObb, dir: V3, mut out: WorldFacePoly) {
+    let best_ax: u64 = 0
+    let best_s = 1.0f32
+    let best_d = -1.0e30f32
+    for k in 0u64..3u64 {
+        let d = b.axes[k].dot(dir)
+        if d > best_d { best_d = d; best_ax = k; best_s = 1.0f32 }
+        if -d > best_d { best_d = -d; best_ax = k; best_s = -1.0f32 }
+    }
+    let n = b.axes[best_ax].mul(best_s)
+    let ui = (best_ax + 1) % 3
+    let vi = (best_ax + 2) % 3
+    let u = b.axes[ui].mul(vector_axis(b.half, ui))
+    let v = b.axes[vi].mul(vector_axis(b.half, vi))
+    let c = b.center.add(n.mul(vector_axis(b.half, best_ax)))
+    // Ensure CCW winding around outward `n`.
+    out.verts.clear()
+    if best_s > 0.0f32 {
+        out.verts.push(c.sub(u).sub(v))
+        out.verts.push(c.add(u).sub(v))
+        out.verts.push(c.add(u).add(v))
+        out.verts.push(c.sub(u).add(v))
+    } else {
+        out.verts.push(c.sub(u).add(v))
+        out.verts.push(c.add(u).add(v))
+        out.verts.push(c.add(u).sub(v))
+        out.verts.push(c.sub(u).sub(v))
+    }
+    out.normal = n
+    out.offset = n.dot(c)
+    out.id = best_ax.to_u32() * 2u32 + (if best_s > 0.0f32 { 1u32 } else { 0u32 })
+}
+
+/// Clip `inc_face` against the outward side planes of `ref_face` and append
+/// penetrating (or within 1 mm) contacts to `raw` without clearing it.
+/// `flip_normal` is true when `ref_face` belongs to A (so contact normal B->A is `-ref_face.normal`).
+priv fn append_clipped_face_contacts(
+    ref_face: WorldFacePoly,
+    inc_face: WorldFacePoly,
+    flip_normal: bool,
+    surface_b: SurfaceKind,
+    mut clip_a: Vec<ClipVertex>,
+    mut clip_b: Vec<ClipVertex>,
+    mut raw: Vec<RawContact>,
+) -> bool {
+    let base_id = ((ref_face.id & 0xffu32) << 12u32) | ((inc_face.id & 0xffu32) << 4u32) |
+        (if flip_normal { 1u32 << 22u32 } else { 0u32 })
+    clip_a.clear()
+    for i in 0..inc_face.verts.len() {
+        clip_a.push(ClipVertex { p: inc_face.verts[i], id: base_id | ((i.to_u32() + 1u32) & 0xfu32) })
+    }
+    let rn = ref_face.normal
+    let rm = ref_face.verts.len()
+    for i in 0..rm {
+        let p0 = ref_face.verts[i]
+        let p1 = ref_face.verts[(i + 1) % rm]
+        let edge = p1.sub(p0)
+        // Outward side normal for CCW polygon around `rn`: edge x rn.
+        let sn = edge.cross(rn)
+        let sl = sn.length()
+        if sl < 1.0e-7f32 { continue }
+        let side_n = sn.mul(1.0f32 / sl)
+        clip_polygon_plane(mut clip_a, mut clip_b, side_n, side_n.dot(p0), (i.to_u32() + 1u32) & 0x3fu32)
+        if clip_a.is_empty() { return false }
+    }
+    let contact_n = if flip_normal { rn.mul(-1.0f32) } else { rn }
+    let start = raw.len()
+    for i in 0..clip_a.len() {
+        let sep = rn.dot(clip_a[i].p) - ref_face.offset
+        if sep <= 0.001f32 {
+            let pen = std.num.max<f32>(-sep, 0.0f32)
+            let pt = clip_a[i].p.sub(rn.mul(0.5f32 * sep))
+            raw.push(RawContact { point: pt, normal: contact_n, penetration: pen, feature: clip_a[i].id, surface_b })
+        }
+    }
+    raw.len() > start
+}
+
+/// Clip `inc_face` against the outward side planes of `ref_face` and reduce to <= 4 contacts.
+/// `flip_normal` is true when `ref_face` belongs to A (so contact normal B->A is `-ref_face.normal`).
+priv fn convex_clip_faces(
+    ref_face: WorldFacePoly,
+    inc_face: WorldFacePoly,
+    flip_normal: bool,
+    surface_b: SurfaceKind,
+    mut clip_a: Vec<ClipVertex>,
+    mut clip_b: Vec<ClipVertex>,
+    mut raw: Vec<RawContact>,
+    mut chosen: Vec<bool>,
+    mut out: Vec<RawContact>,
+) -> bool {
+    raw.clear()
+    if !append_clipped_face_contacts(ref_face, inc_face, flip_normal, surface_b, mut clip_a, mut clip_b, mut raw) {
+        return false
+    }
+    reduce_manifold(raw, 4, mut chosen, mut out)
+    true
+}
+
+/// Test face-normal SAT axes of hull `h` (at `pos, rot`) against `other`.
+/// Returns `(separated, min_pen, best_normal_outward_from_h)`.
+priv fn convex_sat_hull_faces(
+    h: ConvexHull, pos: V3, rot: RigidQuat,
+    other: SupportShape, hulls: Vec<ConvexHull>,
+) -> (bool, f32, V3) {
+    let best_pen = 1.0e30f32
+    let best_n = v3(0.0, 1.0, 0.0)
+    for i in 0..h.faces.len() {
+        let f = h.faces[i]
+        let wn = vector_unit_or(rot.rotate(f.normal), v3(0.0, 1.0, 0.0))
+        let plane_d = wn.dot(pos) + f.offset
+        let sup = dvec3_to_v3(support_shape_point(other, hulls, dvec3_from_v3(wn.mul(-1.0f32))))
+        let pen = plane_d - wn.dot(sup)
+        if pen < -1.0e-5f32 { return (true, 0.0f32, wn) }
+        if pen < best_pen { best_pen = pen; best_n = wn }
+    }
+    (false, std.num.max<f32>(best_pen, 0.0f32), best_n)
+}
+
+priv fn convex_emit_pair_manifold(
+    has_both_faces: bool,
+    normal_b_to_a: V3,
+    depth: f32,
+    fallback_pt: V3,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    if has_both_faces {
+        let align_a = -sc.face_a.normal.dot(normal_b_to_a)
+        let align_b = sc.face_b.normal.dot(normal_b_to_a)
+        if align_a > 0.70f32 || align_b > 0.70f32 {
+            let ok = if align_b >= align_a - 0.002f32 {
+                convex_clip_faces(sc.face_b, sc.face_a, false, surface_b, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw, mut sc.chosen, mut out)
+            } else {
+                convex_clip_faces(sc.face_a, sc.face_b, true, surface_b, mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw, mut sc.chosen, mut out)
+            }
+            if ok { return }
+        }
+    }
+    out.push(RawContact {
+        point: fallback_pt
+        normal: normal_b_to_a
+        penetration: std.num.max<f32>(depth, 0.0f32)
+        feature: 0x0200_0001u32
+        surface_b
+    })
+}
+
+// ── Narrowphase entry points ─────────────────────────────────────────────────
+
+priv fn collide_convex_convex(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pa: V3, qa: RigidQuat,
+    hb_idx: u32, pb: V3, qb: RigidQuat,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    if ha_idx.to_u64() >= hulls.len() || hb_idx.to_u64() >= hulls.len() { return }
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos: pa, rot: qa }
+    let sb = SupportShape.Hull { hull_idx: hb_idx, pos: pb, rot: qb }
+
+    let (sep_a, pen_a, na) = convex_sat_hull_faces(hulls[ha_idx.to_u64()], pa, qa, sb, hulls)
+    if sep_a { return }
+    let (sep_b, pen_b, nb) = convex_sat_hull_faces(hulls[hb_idx.to_u64()], pb, qb, sa, hulls)
+    if sep_b { return }
+    let (sat_pen, sat_n) = if pen_b <= pen_a { (pen_b, nb) } else { (pen_a, na.mul(-1.0f32)) }
+
+    let (overlap, hit_opt) = gjk_epa_query(sa, sb, hulls, mut sc)
+    if !overlap { return }
+    let (n, depth, pt) = match hit_opt {
+        .Some(hit) => {
+            if hit.depth + 1.0e-4f32 < sat_pen * 0.96f32 {
+                (hit.normal, hit.depth, hit.point)
+            } else {
+                (sat_n, sat_pen, hit.point)
+            }
+        }
+        .None => (sat_n, sat_pen, pa.add(pb).mul(0.5f32))
+    }
+    let has_a = convex_best_face(hulls[ha_idx.to_u64()], pa, qa, n.mul(-1.0f32), mut sc.face_a)
+    let has_b = convex_best_face(hulls[hb_idx.to_u64()], pb, qb, n, mut sc.face_b)
+    convex_emit_pair_manifold(has_a && has_b, n, depth, pt, surface_b, mut sc, mut out)
+}
+
+priv fn collide_convex_obb(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pa: V3, qa: RigidQuat,
+    ob: WorldObb,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    if ha_idx.to_u64() >= hulls.len() { return }
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos: pa, rot: qa }
+    let sb = SupportShape.Box { obb: ob }
+
+    let (sep_a, pen_a, na) = convex_sat_hull_faces(hulls[ha_idx.to_u64()], pa, qa, sb, hulls)
+    if sep_a { return }
+    let sat_pen = pen_a
+    let sat_n = na.mul(-1.0f32)
+    for k in 0u64..3u64 {
+        let h = vector_axis(ob.half, k)
+        for s_idx in 0u64..2u64 {
+            let sgn = if s_idx == 0 { 1.0f32 } else { -1.0f32 }
+            let wn = ob.axes[k].mul(sgn)
+            let plane_d = wn.dot(ob.center) + h
+            let sup = dvec3_to_v3(support_shape_point(sa, hulls, dvec3_from_v3(wn.mul(-1.0f32))))
+            let pen = plane_d - wn.dot(sup)
+            if pen < -1.0e-5f32 { return }
+            if pen < sat_pen { sat_pen = std.num.max<f32>(pen, 0.0f32); sat_n = wn }
+        }
+    }
+
+    let (overlap, hit_opt) = gjk_epa_query(sa, sb, hulls, mut sc)
+    if !overlap { return }
+    let (n, depth, pt) = match hit_opt {
+        .Some(hit) => {
+            if hit.depth + 1.0e-4f32 < sat_pen * 0.96f32 {
+                (hit.normal, hit.depth, hit.point)
+            } else {
+                (sat_n, sat_pen, hit.point)
+            }
+        }
+        .None => (sat_n, sat_pen, pa.add(ob.center).mul(0.5f32))
+    }
+    let has_a = convex_best_face(hulls[ha_idx.to_u64()], pa, qa, n.mul(-1.0f32), mut sc.face_a)
+    obb_best_face(ob, n, mut sc.face_b)
+    convex_emit_pair_manifold(has_a, n, depth, pt, surface_b, mut sc, mut out)
+}
+
+priv fn collide_convex_sphere(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pa: V3, qa: RigidQuat,
+    cb: V3, rb: f32,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    if ha_idx.to_u64() >= hulls.len() { return }
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos: pa, rot: qa }
+    let sb = SupportShape.Sphere { center: cb, radius: rb }
+    let (sep_a, pen_a, na) = convex_sat_hull_faces(hulls[ha_idx.to_u64()], pa, qa, sb, hulls)
+    if sep_a { return }
+    let (overlap, hit_opt) = gjk_epa_query(sa, sb, hulls, mut sc)
+    if !overlap { return }
+    match hit_opt {
+        .Some(hit) => {
+            out.push(RawContact { point: hit.point, normal: hit.normal, penetration: hit.depth, feature: 0x0300_0001u32, surface_b })
+        }
+        .None => {
+            let n = na.mul(-1.0f32)
+            out.push(RawContact { point: cb.add(n.mul(rb - 0.5f32 * pen_a)), normal: n, penetration: pen_a, feature: 0x0300_0002u32, surface_b })
+        }
+    }
+}
+
+priv fn collide_convex_capsule(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pa: V3, qa: RigidQuat,
+    cap: WorldCapsule,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    if ha_idx.to_u64() >= hulls.len() { return }
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos: pa, rot: qa }
+    let sb = SupportShape.Capsule { a: cap.a, b: cap.b, radius: cap.radius }
+    let (overlap, hit_opt) = gjk_epa_query(sa, sb, hulls, mut sc)
+    if !overlap { return }
+    if hit_opt is .Some(hit) {
+        out.push(RawContact { point: hit.point, normal: hit.normal, penetration: hit.depth, feature: 0x0400_0001u32, surface_b })
+    }
+}
+
+@derive(Copy)
+priv struct ConvexTriTarget {
+    priv a: V3, priv b: V3, priv c: V3, priv normal: V3
+    priv active_mask: u8, priv id: u32
+}
+
+/// Append contacts for one `ConvexHull` (A) against one CCW `StaticTriMesh`
+/// triangle `(a, b, c)` with unit normal `tri_n` (B) into `sc.manifold_raw`.
+/// Clips the hull's best opposing face against the triangle when aligned with
+/// `tri_n`, and falls back to the single EPA contact for vertex, edge, or side hits.
+priv fn collide_convex_triangle(
+    hulls: Vec<ConvexHull>,
+    ha_idx: u32, pos: V3, rot: RigidQuat,
+    tri: ConvexTriTarget,
+    surface_b: SurfaceKind,
+    mut sc: RigidScratch,
+) {
+    let (a, b, c, tri_n, active_mask, tri_id) = (tri.a, tri.b, tri.c, tri.normal, tri.active_mask, tri.id)
+    let sa = SupportShape.Hull { hull_idx: ha_idx, pos, rot }
+    let st = SupportShape.Triangle { a, b, c }
+    let (ov, hit_opt) = gjk_epa_query(sa, st, hulls, mut sc)
+    if !ov { return }
+
+    let h_idx = ha_idx.to_u64()
+    let tri_offset = tri_n.dot(a)
+    let sup_down = dvec3_to_v3(support_shape_point(sa, hulls, dvec3_from_v3(tri_n.mul(-1.0f32))))
+    let tri_pen = std.num.max<f32>(tri_offset - tri_n.dot(sup_down), 0.0f32)
+    let world_com = pos.add(rot.rotate(hulls[h_idx].centroid))
+    let center_side = tri_n.dot(world_com) - tri_offset
+    let r_tri = std.num.max<f32>(center_side + tri_pen, 0.0f32)
+
+    // Prefer the triangle face normal for smooth face and seam contacts (matching
+    // `collide_obb_triangle`), while keeping back-facing and true side-edge hits on EPA.
+    let front_ok = center_side >= -r_tri * 0.65f32 && tri_n.dot(tri_n) > 0.5f32
+    let hit_inactive = front_ok && match hit_opt {
+        .Some(hit) => {
+            hit.normal.dot(tri_n) < TRI_FLAT_COS_F32 &&
+                hit_on_inactive_feature(
+                    a, b, c, active_mask, hit.point, hit.normal,
+                    std.num.max<f32>(0.002f32, hit.depth * 2.0f32),
+                )
+        }
+        .None => false
+    }
+    let use_tri_face = front_ok && match hit_opt {
+        .Some(hit) => {
+            let nd = hit.normal.dot(tri_n)
+            (nd >= 0.0f32 || center_side >= 0.0f32) &&
+                (hit_inactive || nd > 0.70f32 || !(hit.depth + 0.004f32 < tri_pen * 0.85f32))
+        }
+        .None => center_side >= 0.0f32
+    }
+
+    if use_tri_face && convex_best_face(hulls[h_idx], pos, rot, tri_n.mul(-1.0f32), mut sc.face_a) {
+        let align_a = -sc.face_a.normal.dot(tri_n)
+        if align_a > 0.70f32 {
+            sc.face_b.verts.clear()
+            sc.face_b.verts.push(a)
+            sc.face_b.verts.push(b)
+            sc.face_b.verts.push(c)
+            sc.face_b.normal = tri_n
+            sc.face_b.offset = tri_offset
+            sc.face_b.id = tri_id
+            let start = sc.manifold_raw.len()
+            let clipped = append_clipped_face_contacts(
+                sc.face_b, sc.face_a, false, surface_b,
+                mut sc.clip_a, mut sc.clip_b, mut sc.manifold_raw,
+            )
+            if clipped {
+                // Fold upper triangle-index bits in so meshes with > 256 triangles
+                // retain distinct warm-start feature keys per triangle.
+                let hi_tag = ((tri_id >> 8u32) << 20u32) ^ (tri_id >> 20u32)
+                if hi_tag != 0u32 {
+                    for k in start..sc.manifold_raw.len() {
+                        sc.manifold_raw[k].feature = sc.manifold_raw[k].feature ^ hi_tag
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    if hit_opt is .Some(hit) {
+        let n = if hit_inactive || hit.normal.dot(tri_n) < 0.0f32 { tri_n } else { hit.normal }
+        let pen = if hit_inactive && tri_pen > 0.0f32 { std.num.min<f32>(hit.depth, tri_pen) } else { hit.depth }
+        sc.manifold_raw.push(RawContact {
+            point: hit.point
+            normal: n
+            penetration: pen
+            feature: tri_id
+            surface_b
+        })
+    }
+}

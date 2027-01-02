@@ -1,0 +1,474 @@
+/// ABI packing, validation, and MetalRT transport tests for opt-in
+/// volumetric Random-Walk subsurface scattering.
+namespace bloodshot
+
+priv fn sss_mean_rgb(frame: [f32]) -> V3 {
+    let n = frame.len() / 4
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in 0..n {
+        sum = sum.add(v3(frame[4 * i], frame[4 * i + 1], frame[4 * i + 2]))
+    }
+    sum.mul(1.0 / n.to_f32())
+}
+
+priv fn sss_assert_finite_nonneg(frame: [f32]) {
+    for i in 0..frame.len() {
+        let v = frame[i]
+        assert (std.f32.to_bits(v) & 0x7f80_0000u32) != 0x7f80_0000u32 && v >= 0.0
+    }
+}
+
+priv fn sss_pack_one(mat: Material3D) -> Vec<f32> {
+    let s = Scene3D {}
+    s.instance(MeshId { index: 0u32 }, Transform3D {}, mat)
+    s.params
+}
+
+priv fn sss_render_sphere(mat: Material3D) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let sphere = g.add(Mesh3D.sphere(0.55, 3))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 2.5), target: v3(0.0, 0.0, 0.0), focus_distance: 2.5, fov_y_deg: 28.0 },
+        Trace3D { sample_key: .Some(19u64), spp: 32u32, bounces: 2u32, firefly_limit: 0.0 })
+    s.instance(sphere, Transform3D {}, mat)
+    s.directional(panel, v3(-0.6, -0.3, -0.8), 0.0, v3(6.0, 6.0, 6.0))
+    trace_size(g, s, 16u32, 16u32)?
+}
+
+priv fn sss_backlit_slab(mat: Material3D, thickness: f32) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(3.0, 3.0, thickness), 0.0))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 6.0 },
+        Trace3D { sample_key: .Some(31u64), spp: 256u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.instance(slab, Transform3D {}, mat)
+    s.directional(panel, v3(0.0, 0.0, 1.0), 0.0, v3(12.0, 12.0, 12.0))
+    let frame = trace_size(g, s, 16u32, 16u32)?
+    sss_assert_finite_nonneg(frame.view_of())
+    sss_mean_rgb(frame.view_of())
+}
+
+priv fn sss_render_furnace(mat: Material3D, env: f32) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 2.0), 0.0))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 6.0 },
+        Trace3D { sample_key: .Some(53u64), spp: 256u32, bounces: 2u32, firefly_limit: 0.0,
+            environment: v3(env, env, env) })
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, -1.0)), mat)
+    let frame = trace_size(g, s, 16u32, 16u32)?
+    sss_assert_finite_nonneg(frame.view_of())
+    sss_mean_rgb(frame.view_of())
+}
+
+test "bloodshot.gpu: random-walk SSS packs inside INST_WORDS=104 and preserves default ABI bits" {
+    assert INST_WORDS == 104 && INST_DIFFUSE_TRANSMISSION == 78
+    let base = sss_pack_one(Material3D { subsurface: 0.04, subsurface_radius: v3(0.03, 0.01, 0.005) })
+    let off = sss_pack_one(Material3D {
+        subsurface: 0.04, subsurface_radius: v3(0.03, 0.01, 0.005)
+        subsurface_random_walk: false, subsurface_anisotropy: 0.65
+    })
+    assert base.len() == INST_WORDS && off.len() == INST_WORDS
+    for i in 0..INST_WORDS {
+        assert base[i].to_bits() == off[i].to_bits()
+    }
+    assert base[INST_DIFFUSE_TRANSMISSION] == 0.0
+
+    let rw0 = sss_pack_one(Material3D { subsurface: 1.0, subsurface_random_walk: true })
+    let plain = sss_pack_one(Material3D { subsurface: 1.0 })
+    assert rw0[INST_DIFFUSE_TRANSMISSION] == -2.0
+    for i in 0..INST_WORDS {
+        if i != INST_DIFFUSE_TRANSMISSION { assert rw0[i].to_bits() == plain[i].to_bits() }
+    }
+
+    let rw_rad = sss_pack_one(Material3D {
+        subsurface_radius: v3(0.03, 0.01, 0.005)
+        subsurface_random_walk: true, subsurface_anisotropy: 0.5
+    })
+    assert rw_rad[INST_DIFFUSE_TRANSMISSION] == -2.5
+
+    let rw_hi = sss_pack_one(Material3D { subsurface: 1.0, subsurface_random_walk: true, subsurface_anisotropy: 4.0 })
+    let rw_lo = sss_pack_one(Material3D { subsurface: 1.0, subsurface_random_walk: true, subsurface_anisotropy: -4.0 })
+    assert rw_hi[INST_DIFFUSE_TRANSMISSION] == -2.9
+    assert rw_lo[INST_DIFFUSE_TRANSMISSION] == -1.1
+
+    let rw_idle = sss_pack_one(Material3D { subsurface: 0.0, subsurface_random_walk: true, subsurface_anisotropy: 0.5 })
+    assert rw_idle[INST_DIFFUSE_TRANSMISSION] == 0.0
+
+    provide { Host } {
+        assert trace_material_error([Material3D {
+            subsurface: 1.0, subsurface_random_walk: true, subsurface_anisotropy: 0.5
+        }]) is .None
+        assert trace_material_error([Material3D {
+            subsurface: 1.0, subsurface_random_walk: true, subsurface_anisotropy: -0.9
+        }]) is .None
+        assert trace_material_error([Material3D {
+            subsurface: 1.0, subsurface_random_walk: true, subsurface_anisotropy: 0.9
+        }]) is .None
+        assert trace_material_error([Material3D {
+            subsurface: 0.04, diffuse_transmission: 0.3
+        }]) is .None
+        let .Some(combo) = trace_material_error([Material3D {
+            subsurface: 0.04, diffuse_transmission: 0.3, subsurface_random_walk: true
+        }]) else { assert false; return }
+        assert combo.contains("subsurface_random_walk cannot combine with diffuse_transmission")
+    }
+}
+
+test "bloodshot.gpu: random-walk SSS false stays bit-identical to Burley and true transmits warm backlight" {
+    provide { Host, std.sys.SystemStdio } {
+        let a = sss_render_sphere(Material3D {
+            albedo: v3(0.7, 0.12, 0.08), base_ior: 1.38, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.01, 0.005)
+        })?
+        let b = sss_render_sphere(Material3D {
+            albedo: v3(0.7, 0.12, 0.08), base_ior: 1.38, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.01, 0.005)
+            subsurface_random_walk: false, subsurface_anisotropy: 0.5
+        })?
+        assert a.len() == 16 * 16 * 4 && b.len() == a.len()
+        for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+
+        let thin_mat = Material3D {
+            albedo: v3(0.75, 0.12, 0.08), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.05, 0.01, 0.005), subsurface_random_walk: true
+        }
+        let rw_thin = sss_backlit_slab(thin_mat.clone(), 0.04)?
+        let rw_thick = sss_backlit_slab(thin_mat.clone(), 0.6)?
+        let rw_tiny = sss_backlit_slab(Material3D {
+            albedo: v3(0.75, 0.12, 0.08), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.0005, 0.0005, 0.0005), subsurface_random_walk: true
+        }, 0.04)?
+        let rw_fwd = sss_backlit_slab(Material3D { subsurface_anisotropy: 0.6, ..thin_mat.clone() }, 0.08)?
+        let rw_back = sss_backlit_slab(Material3D { subsurface_anisotropy: -0.6, ..thin_mat }, 0.08)?
+        let burley_thin = sss_backlit_slab(Material3D {
+            albedo: v3(0.75, 0.12, 0.08), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.05, 0.01, 0.005), subsurface_random_walk: false
+        }, 0.04)?
+        std.sys.Stdio.eprintln("RW backlit thin=(${rw_thin.x},${rw_thin.y},${rw_thin.z}) thick=${rw_thick.x} tiny=${rw_tiny.x} fwd=${rw_fwd.x} back=${rw_back.x} burley=${burley_thin.x}")
+        assert rw_thin.x > 0.10 && rw_thin.x > rw_thin.y && rw_thin.y > rw_thin.z
+        assert rw_thin.x > rw_thick.x * 5.0 && rw_tiny.x < 0.01 && rw_thin.x > burley_thin.x + 0.05
+        assert rw_fwd.x > rw_back.x
+    }
+}
+
+test "bloodshot.gpu: random-walk SSS matches perceived albedo, stays energy-conserving and finite" {
+    provide { Host, std.sys.SystemStdio } {
+        let mid = sss_render_furnace(Material3D {
+            albedo: v3(0.5, 0.5, 0.5), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.04, 0.04), subsurface_random_walk: true
+        }, 1.0)?
+        let white = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.38, roughness: 0.47, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.04, 0.04), subsurface_random_walk: true
+        }, 1.0)?
+        let dark = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.38, roughness: 0.47, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.04, 0.04), subsurface_random_walk: true
+        }, 0.0)?
+        std.sys.Stdio.eprintln("RW furnace mid=${mid.x} white=${white.x} dark=${dark.x}")
+        assert std.f32.abs(mid.x - 0.5) < 0.06
+        assert white.x > 0.65 && white.x <= 1.04
+        assert dark.length() < 0.0001
+
+        // Edge cases: zero albedo, tiny/zero channel radius, huge radius, open panel, extreme g.
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let sphere = g.add(Mesh3D.sphere(0.3, 2))
+        let s = Scene3D {}
+        s.begin(Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 36.0 },
+            Trace3D { sample_key: .Some(61u64), spp: 16u32, bounces: 3u32, firefly_limit: 0.0,
+                environment: v3(1.0, 1.0, 1.0) })
+        s.instance(sphere, Transform3D.at(v3(-0.7, 0.0, 0.0)), Material3D {
+            albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.04, 0.04), subsurface_random_walk: true
+        })
+        s.instance(sphere, Transform3D.at(v3(-0.25, 0.0, 0.0)), Material3D {
+            albedo: v3(0.8, 0.4, 0.0), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.04, 0.0, 0.0), subsurface_random_walk: true, subsurface_anisotropy: 0.9
+        })
+        s.instance(sphere, Transform3D.at(v3(0.25, 0.0, 0.0)), Material3D {
+            albedo: v3(0.3, 0.6, 0.9), base_ior: 1.0, subsurface: 1.0e-40
+            subsurface_random_walk: true, subsurface_anisotropy: -0.9
+        })
+        s.instance(sphere, Transform3D.at(v3(0.7, 0.0, 0.0)), Material3D {
+            albedo: v3(0.9, 0.7, 0.5), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(10.0, 10.0, 10.0), subsurface_random_walk: true
+        })
+        s.instance(panel, Transform3D.at(v3(0.0, -0.5, 0.0)).scaled(1.5, 0.5, 1.0), Material3D {
+            albedo: v3(0.6, 0.3, 0.2), base_ior: 1.0, subsurface: 1.0
+            subsurface_radius: v3(0.05, 0.02, 0.01), subsurface_random_walk: true
+        })
+        let frame = trace_size(g, s, 24u32, 16u32)?
+        sss_assert_finite_nonneg(frame.view_of())
+    }
+}
+
+priv fn sss_rect_mean(frame: [f32], w: u64, x0: u64, x1: u64, y0: u64, y1: u64) -> V3 {
+    let sum = v3(0.0, 0.0, 0.0)
+    let count = 0u64
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let at = 4 * (y * w + x)
+            sum = sum.add(v3(frame[at], frame[at + 1], frame[at + 2]))
+            count += 1
+        }
+    }
+    sum.mul(1.0 / count.to_f32())
+}
+
+priv fn sss_half_metal_map(mut g: Geometry3D, orm: bool) -> Map3D fails { Error } {
+    let rgba = Vec.with_capacity<u8>(64 * 4)
+    for x in 0..64u64 {
+        let m: u8 = if x < 32 { 0u8 } else { 255u8 }
+        if orm {
+            rgba.push(255u8); rgba.push(128u8); rgba.push(m); rgba.push(255u8)
+        } else {
+            rgba.push(m); rgba.push(m); rgba.push(m); rgba.push(255u8)
+        }
+    }
+    g.image(64u32, 1u32, rgba.view_of())?.clamp()
+}
+
+test "bloodshot.gpu: subsurface combines with metallic maps and partial metallic, conserving energy" {
+    provide { Host, std.sys.SystemStdio } {
+        let rad = v3(0.05, 0.01, 0.005)
+        // Unmapped metallic == 1.0 stays rejected on both CPU verify and native host.
+        let .Some(full_err) = trace_material_error([Material3D {
+            metallic: 1.0, subsurface_radius: rad,
+        }]) else { assert false; return }
+        assert full_err.contains("subsurface cannot combine with metallic")
+        let bad_s = Scene3D {}
+        bad_s.begin(Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 30.0 }, Trace3D {})
+        bad_s.instance(MeshId { index: 0u32 }, Transform3D {}, Material3D { metallic: 1.0, subsurface_radius: rad })
+        let cpu_bad = try { check_scene3d_materials(bad_s, 0u64)?; false } catch {
+            Error { detail, .. } => detail.contains("subsurface cannot combine with metallic")
+        }
+        assert cpu_bad
+
+        // Partial metallic (0 < metallic < 1) is accepted.
+        assert trace_material_error([Material3D {
+            metallic: 0.5, subsurface_radius: rad,
+        }]) is .None
+
+        // Random-walk backlit slab with half-dielectric (left) / half-metal (right) metallic_map.
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let slab = g.add(Mesh3D.slab(v3(2.0, 2.0, 0.04), 0.0))
+        let mm = sss_half_metal_map(mut g, false)?
+        let mr = sss_half_metal_map(mut g, true)?
+        let rw_s = Scene3D {}
+        rw_s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 10.0 },
+            Trace3D { sample_key: .Some(83u64), spp: 128u32, bounces: 1u32, firefly_limit: 0.0 })
+        rw_s.instance(slab, Transform3D {}, Material3D {
+            albedo: v3(0.8, 0.15, 0.08), base_ior: 1.0, roughness: 0.3,
+            metallic: 1.0, metallic_map: mm,
+            subsurface: 1.0, subsurface_radius: rad, subsurface_random_walk: true,
+        })
+        rw_s.directional(panel, v3(0.0, 0.0, 1.0), 0.0, v3(12.0, 12.0, 12.0))
+        check_scene3d_materials(rw_s, 0u64)?
+        let rw_px = trace_size(g, rw_s, 32u32, 16u32)?
+        sss_assert_finite_nonneg(rw_px.view_of())
+        let rw_diel = sss_rect_mean(rw_px.view_of(), 32, 2, 8, 2, 14)
+        let rw_metal = sss_rect_mean(rw_px.view_of(), 32, 24, 30, 2, 14)
+
+        // Burley knife-edge with metallic_map: flag blocks y < 0; dielectric half bleeds warm SSS,
+        // metallic half emits zero SSS glow.
+        let b_s = Scene3D {}
+        b_s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 4.58122 },
+            Trace3D { sample_key: .Some(89u64), spp: 256u32, bounces: 1u32, firefly_limit: 0.0 })
+        b_s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.08,
+            metallic: 1.0, metallic_map: mm,
+            subsurface_radius: v3(0.08, 0.02, 0.01),
+        })
+        // Light travels along (0, -1, -1); rays from y < 0 hit z = 1.7 at y + 1.7 < 1.7 (blocked by flag).
+        b_s.instance(panel, Transform3D.at(v3(0.0, 1.0, 1.7)).scaled(4.0, 1.4, 1.0), Material3D {})
+        b_s.directional(panel, v3(0.0, -1.0, -1.0), 0.0, v3(12.0, 12.0, 12.0))
+        check_scene3d_materials(b_s, 0u64)?
+        let b_px = trace_size(g, b_s, 32u32, 16u32)?
+        sss_assert_finite_nonneg(b_px.view_of())
+        let b_diel_shadow = sss_rect_mean(b_px.view_of(), 32, 2, 8, 9, 12)
+        let b_metal_shadow = sss_rect_mean(b_px.view_of(), 32, 24, 30, 9, 12)
+
+        // metallic_roughness_map also passes verify and reflects as pure metal on the metallic half.
+        let mr_s = Scene3D {}
+        mr_s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 10.0 },
+            Trace3D { sample_key: .Some(97u64), spp: 64u32, bounces: 1u32, firefly_limit: 0.0 })
+        mr_s.instance(slab, Transform3D {}, Material3D {
+            albedo: v3(0.8, 0.15, 0.08), base_ior: 1.0, roughness: 1.0,
+            metallic: 1.0, metallic_roughness_map: mr,
+            subsurface: 1.0, subsurface_radius: rad, subsurface_random_walk: true,
+        })
+        mr_s.directional(panel, v3(0.0, 0.0, 1.0), 0.0, v3(12.0, 12.0, 12.0))
+        check_scene3d_materials(mr_s, 0u64)?
+        let mr_px = trace_size(g, mr_s, 32u32, 16u32)?
+        sss_assert_finite_nonneg(mr_px.view_of())
+        let mr_diel = sss_rect_mean(mr_px.view_of(), 32, 2, 8, 2, 14)
+        let mr_metal = sss_rect_mean(mr_px.view_of(), 32, 24, 30, 2, 14)
+
+        // White-furnace energy conservation at metallic = 0.5 (Burley and Random-Walk, with/without fuzz).
+        let wf_r = v3(0.04, 0.04, 0.04)
+        let wf_burley = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.5, roughness: 0.45,
+            metallic: 0.5, subsurface_radius: wf_r,
+        }, 1.0)?
+        let wf_rw = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.5, roughness: 0.45,
+            metallic: 0.5, subsurface_radius: wf_r, subsurface_random_walk: true,
+        }, 1.0)?
+        let wf_burley_fuzz = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.5, roughness: 0.45,
+            metallic: 0.5, fuzz_weight: 0.8, subsurface_radius: wf_r,
+        }, 1.0)?
+        let wf_rw_fuzz = sss_render_furnace(Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.5, roughness: 0.45,
+            metallic: 0.5, fuzz_weight: 0.8, subsurface_radius: wf_r, subsurface_random_walk: true,
+        }, 1.0)?
+
+        std.sys.Stdio.eprintln("SSS+metal: rw_diel=${rw_diel.x} rw_metal=${rw_metal.x} b_diel=(${b_diel_shadow.x},${b_diel_shadow.z}) b_metal=${b_metal_shadow.x} mr_diel=${mr_diel.x} mr_metal=${mr_metal.x} wf_b=${wf_burley.x} wf_rw=${wf_rw.x} wf_bf=${wf_burley_fuzz.x} wf_rwf=${wf_rw_fuzz.x}")
+        assert rw_diel.x > 0.10 && rw_diel.x > rw_diel.z * 2.0
+        assert rw_metal.length() < 0.0001
+        assert b_diel_shadow.x > 0.05 && b_diel_shadow.x > b_diel_shadow.z * 2.0
+        assert b_metal_shadow.length() < 0.0001
+        assert mr_diel.x > 0.10 && mr_metal.length() < 0.0001
+        assert wf_burley.x > 0.80 && wf_burley.x <= 1.04
+        assert wf_rw.x > 0.70 && wf_rw.x <= 1.04
+        assert wf_burley_fuzz.x > 0.80 && wf_burley_fuzz.x <= 1.04
+        assert wf_rw_fuzz.x > 0.70 && wf_rw_fuzz.x <= 1.04
+    }
+}
+
+priv fn burley_seam_probe(g: Geometry3D, panel: MeshId, mat: Material3D, key: u64) -> V3
+    needs { Host } fails { Error } {
+    let s = Scene3D {}
+    // At z = 0 the 32x16 frame spans x in [-0.32, +0.32], y in [-0.16, +0.16] (0.02/px).
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 4.58122 },
+        Trace3D { sample_key: .Some(key), spp: 256u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), mat)
+    // Light travels along (-1, 0, -1); shadow rays from x < +0.05 hit z = 1.7 at x + 1.7 < 1.75
+    // and are blocked by the flag (x in [0.35, 1.75], outside the camera frustum half-width 0.184).
+    // Only x > +0.05 (strictly inside the right half of the 64-texel map) is lit.
+    s.instance(panel, Transform3D.at(v3(1.05, 0.0, 1.7)).scaled(1.4, 4.0, 1.0), Material3D {})
+    s.directional(panel, v3(-1.0, 0.0, -1.0), 0.0, v3(12.0, 12.0, 12.0))
+    check_scene3d_materials(s, 0u64)?
+    let px = trace_size(g, s, 32u32, 16u32)?
+    sss_assert_finite_nonneg(px.view_of())
+    // Pixels 10..14 cover x in [-0.12, -0.04]: shadowed dielectric side next to the seam.
+    sss_rect_mean(px.view_of(), 32, 10, 14, 2, 14)
+}
+
+test "bloodshot.gpu: Burley SSS probes do not bleed across a metallic_map conductor seam" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 2.0), 0.0))
+        let mm = sss_half_metal_map(mut g, false)?
+        let mr = sss_half_metal_map(mut g, true)?
+        let half_rgba = Vec.with_capacity<u8>(64 * 4)
+        for x in 0..64u64 {
+            let m: u8 = if x < 32 { 0u8 } else { 128u8 }
+            half_rgba.push(m)
+            half_rgba.push(m)
+            half_rgba.push(m)
+            half_rgba.push(255u8)
+        }
+        let mm_half = g.image(64u32, 1u32, half_rgba.view_of())?.clamp()
+        let uni_half = g.image(2u32, 2u32, Vec.filled<u8>(16, 128u8).view_of())?.clamp()
+        let rad = v3(0.18, 0.04, 0.01)
+
+        let ctrl = burley_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.4,
+            subsurface_radius: rad,
+        }, 101u64)?
+        let seam_mm = burley_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.4,
+            metallic: 1.0, metallic_map: mm, subsurface_radius: rad,
+        }, 101u64)?
+        let seam_mr = burley_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 1.0,
+            metallic: 1.0, metallic_roughness_map: mr, subsurface_radius: rad,
+        }, 101u64)?
+        let seam_half = burley_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.4,
+            metallic: 1.0, metallic_map: mm_half, subsurface_radius: rad,
+        }, 101u64)?
+
+        // Uniform mapped metallic = 0.5 must stay energy-conserving in a white furnace.
+        let wf_s = Scene3D {}
+        wf_s.begin(Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 6.0 },
+            Trace3D { sample_key: .Some(103u64), spp: 256u32, bounces: 2u32, firefly_limit: 0.0,
+                environment: v3(1.0, 1.0, 1.0) })
+        wf_s.instance(slab, Transform3D.at(v3(0.0, 0.0, -1.0)), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), base_ior: 1.5, roughness: 0.45,
+            metallic: 1.0, metallic_map: uni_half, subsurface_radius: v3(0.04, 0.04, 0.04),
+        })
+        let wf_px = trace_size(g, wf_s, 16u32, 16u32)?
+        sss_assert_finite_nonneg(wf_px.view_of())
+        let wf = sss_mean_rgb(wf_px.view_of())
+
+        std.sys.Stdio.eprintln("SSS seam: ctrl=${ctrl.x} mm=${seam_mm.x} mr=${seam_mr.x} half=${seam_half.x} wf=${wf.x}")
+        assert ctrl.x > 0.15 && ctrl.x > ctrl.z * 3.0
+        assert seam_mm.length() < 0.0001
+        assert seam_mr.length() < 0.0001
+        assert seam_half.x > ctrl.x * 0.30 && seam_half.x < ctrl.x * 0.70
+        assert wf.x > 0.80 && wf.x <= 1.04
+    }
+}
+
+priv fn burley_sphere_seam_probe(g: Geometry3D, panel: MeshId, mat: Material3D, key: u64) -> V3
+    needs { Host } fails { Error } {
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 4.58122 },
+        Trace3D { sample_key: .Some(key), spp: 256u32, bounces: 1u32, firefly_limit: 0.0 })
+    // Unit analytic sphere with +Z apex at the origin (equirectangular u = 0.75 at +Z,
+    // u < 0.75 for x < 0, u > 0.75 for x > 0).
+    let cloud = SphereCloud3D {}
+    cloud.push(v3(0.0, 0.0, -1.0), 1.0)
+    s.sphere_cloud(cloud, Transform3D {}, mat)
+    // Light arrives from (+1, 0, -0.15), so only n.x > 0.15 * n.z (strictly inside the
+    // metallic u > 0.75 side on the front cap) is lit; x <= 0 is completely self-shadowed.
+    s.directional(panel, v3(-1.0, 0.0, 0.15), 0.0, v3(18.0, 18.0, 18.0))
+    check_scene3d_materials(s, 0u64)?
+    let px = trace_size(g, s, 32u32, 16u32)?
+    sss_assert_finite_nonneg(px.view_of())
+    sss_rect_mean(px.view_of(), 32, 10, 14, 4, 12)
+}
+
+test "bloodshot.gpu: Burley SSS probes do not bleed across a metallic_map seam on analytic spheres" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let mm_rgba = Vec.with_capacity<u8>(256 * 4)
+        let mr_rgba = Vec.with_capacity<u8>(256 * 4)
+        for x in 0..256u64 {
+            // u in [0, 0.25) and [0.75, 1) cover the entire +X hemisphere (x > 0).
+            let m: u8 = if x < 64 || x >= 192 { 255u8 } else { 0u8 }
+            mm_rgba.push(m); mm_rgba.push(m); mm_rgba.push(m); mm_rgba.push(255u8)
+            mr_rgba.push(255u8); mr_rgba.push(128u8); mr_rgba.push(m); mr_rgba.push(255u8)
+        }
+        let mm = g.image(256u32, 1u32, mm_rgba.view_of())?.clamp()
+        let mr = g.image(256u32, 1u32, mr_rgba.view_of())?.clamp()
+        let rad = v3(0.25, 0.04, 0.01)
+
+        let ctrl = burley_sphere_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.4,
+            subsurface_radius: rad,
+        }, 201u64)?
+        let seam_mm = burley_sphere_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 0.4,
+            metallic: 1.0, metallic_map: mm, subsurface_radius: rad,
+        }, 201u64)?
+        let seam_mr = burley_sphere_seam_probe(g, panel, Material3D {
+            albedo: v3(0.8, 0.8, 0.8), base_ior: 1.0, roughness: 1.0,
+            metallic: 1.0, metallic_roughness_map: mr, subsurface_radius: rad,
+        }, 201u64)?
+
+        std.sys.Stdio.eprintln("SSS sphere seam: ctrl=${ctrl.x} mm=${seam_mm.x} mr=${seam_mr.x}")
+        assert ctrl.x > 0.05 && ctrl.x > ctrl.z * 3.0
+        assert seam_mm.length() < 0.0001
+        assert seam_mr.length() < 0.0001
+    }
+}

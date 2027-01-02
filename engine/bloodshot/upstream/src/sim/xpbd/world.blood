@@ -1,0 +1,532 @@
+/// Public `XpbdWorld` constructor, kinematic pins, colliders, wind, small-steps
+/// XPBD `step`, and `Mesh3D` / 2-pose shutter / rod-point export. Body builders
+/// live in `src/sim/xpbd/builders.blood`.
+namespace bloodshot
+
+/// Rigid-mode-preserving cloth deformation damping rate (1/s; ~6.4% per 60 Hz frame).
+priv const CLOTH_DEFORM_DAMP_RATE: f32 = 4.0
+
+/// Create an empty deterministic XPBD simulation world.
+pub fn XpbdWorld.new(config: XpbdConfig) -> XpbdWorld {
+    let cfg = XpbdConfig {
+        substeps: std.num.max<u32>(config.substeps, 1),
+        solver_iters: std.num.max<u32>(config.solver_iters, 1),
+        damping: std.num.max<f32>(config.damping, 0.0),
+        air_density: std.num.max<f32>(config.air_density, 0.0),
+        self_friction: std.num.max<f32>(config.self_friction, 0.0),
+        max_speed: if config.max_speed > 0.1 && std.f32.is_finite(config.max_speed) {
+            config.max_speed
+        } else {
+            60.0
+        },
+        ..config
+    }
+    XpbdWorld {
+        cfg, wind: XpbdWind {}, time_s: 0.0, step_count: 0, tear_count: 0,
+        bodies: [], particles: [], tris: [], dists: [], bends: [], tets: [], tet_plastic: [],
+        rod_segs: [], rod_bends: [], rod_twists: [], pins: [], colliders: [],
+        tear_records: [],
+        tear_seen: Set.new<u64>(),
+        topo_dirty: false, adj_offsets: [], adj_neighbors: [],
+        lra_dirty: false, lra_tethers: [],
+        lambda_dist: [], lambda_bend: [], lambda_bend_f: [], lambda_tet_v: [], lambda_tet_d: [],
+        lambda_rod: [], lambda_rod_twist: [], contacts: [],
+    }
+}
+
+/// Pin `vertex` at its current world-space position (zero inverse mass).
+pub fn XpbdWorld.pin(mut w: XpbdWorld, vertex: u32) {
+    let idx = vertex.to_u64()
+    if idx >= w.particles.len() { return }
+    let target = w.particles[idx].pos
+    w.set_pin_target(vertex, target)
+}
+
+/// Release a previously pinned `vertex`, restoring its original inverse mass.
+pub fn XpbdWorld.unpin(mut w: XpbdWorld, vertex: u32) {
+    let idx = vertex.to_u64()
+    if idx >= w.particles.len() { return }
+    w.particles[idx].inv_mass = w.particles[idx].rest_inv_mass
+    let prev_len = w.pins.len()
+    let out: Vec<XpbdPin> = []
+    for i in 0..prev_len {
+        if w.pins[i].vertex != vertex { out.push(w.pins[i]) }
+    }
+    if out.len() != prev_len { w.lra_dirty = true }
+    w.pins = move out
+}
+
+/// Move the kinematic target of `vertex` (pinning it first if currently free).
+pub fn XpbdWorld.set_pin_target(mut w: XpbdWorld, vertex: u32, target: V3) {
+    let idx = vertex.to_u64()
+    if idx >= w.particles.len() || !vector_finite(target) { return }
+    w.particles[idx].inv_mass = 0.0
+    for i in 0..w.pins.len() {
+        if w.pins[i].vertex == vertex {
+            w.pins[i].target = target
+            return
+        }
+    }
+    w.pins.push(XpbdPin { vertex, target })
+    w.lra_dirty = true
+}
+
+/// Append a rigid analytic collider and return its slot index.
+pub fn XpbdWorld.push_collider(mut w: XpbdWorld, collider: XpbdCollider) -> u32 {
+    let slot = w.colliders.len().to_u32()
+    w.prev_colliders.push(clone_xpbd_collider(collider))
+    w.target_colliders.push(clone_xpbd_collider(collider))
+    w.colliders.push(clone_xpbd_collider(collider))
+    slot
+}
+
+/// Replace the collider at `slot` (no-op if out of range).
+pub fn XpbdWorld.set_collider(mut w: XpbdWorld, slot: u32, collider: XpbdCollider) {
+    let idx = slot.to_u64()
+    if idx >= w.colliders.len() { return }
+    if !colstep_xpbd_same_kind(w.prev_colliders[idx].shape, collider.shape) { w.prev_colliders[idx] = clone_xpbd_collider(collider) }
+    w.colliders[idx] = clone_xpbd_collider(collider)
+}
+
+/// Set the ambient wind and deterministic turbulent gust field.
+pub fn XpbdWorld.set_wind(mut w: XpbdWorld, wind: XpbdWind) {
+    w.wind = XpbdWind {
+        velocity: if vector_finite(wind.velocity) { wind.velocity } else { v3(0.0, 0.0, 0.0) },
+        gust_strength: std.num.max<f32>(wind.gust_strength, 0.0),
+        gust_frequency_hz: std.num.max<f32>(wind.gust_frequency_hz, 0.01),
+        gust_scale: std.num.max<f32>(wind.gust_scale, 0.01),
+    }
+}
+
+/// Advance the world by `dt` seconds using small-steps XPBD.
+pub fn XpbdWorld.step(mut w: XpbdWorld, dt: f32) -> XpbdStats {
+    let unused: Vec<V3> = []
+    w.step_with_capture(dt, .None, 0, mut unused)
+}
+
+/// Advance the world by `dt` seconds and capture `body`'s solver-rate
+/// shutter-close positions in the exact vertex order of `XpbdWorld.to_mesh`.
+///
+/// Unlike `to_shutter_positions`, which linearly extrapolates `pos + vel * dt`,
+/// this snapshots the post-collision pose right after the substep nearest
+/// `shutter_frac * substeps` (clamped to `[1, substeps]`, e.g. `0.5` for a
+/// 180-degree shutter), keeping the full-frame trajectory bit-identical to
+/// `XpbdWorld.step(dt)` and preserving vertex, edge, and triangle clearance
+/// over curved colliders. Non-finite or `<= 0` `shutter_frac` (or `dt`) returns
+/// the shutter-open pose; `>= 1` captures the end-of-frame pose before
+/// end-of-step tearing so the vertex count matches the shutter-open mesh.
+pub fn XpbdWorld.step_shutter(
+    mut w: XpbdWorld, body: XpbdBody, dt: f32, shutter_frac: f32,
+) -> (XpbdStats, Vec<V3>) {
+    let close: Vec<V3> = []
+    if !(dt > 0.0) || !std.f32.is_finite(dt) {
+        w.capture_body_positions(body, mut close)
+        return (w.collect_stats(0, 0, 0, 0), close)
+    }
+    let substeps = std.num.max<u32>(w.cfg.substeps, 1)
+    let capture_sub: u32 = if !std.f32.is_finite(shutter_frac) || !(shutter_frac > 0.0) {
+        w.capture_body_positions(body, mut close)
+        0
+    } else if shutter_frac >= 1.0 {
+        substeps
+    } else {
+        let raw = shutter_frac.to_f64() * substeps.to_f64() + 0.5
+        if raw >= substeps.to_f64() { substeps } else { std.num.max<u32>(1, raw.to_u32()) }
+    }
+    let target: Option<XpbdBody> = if capture_sub > 0 { .Some(body) } else { .None }
+    let stats = w.step_with_capture(dt, target, capture_sub, mut close)
+    (stats, close)
+}
+
+priv fn XpbdWorld.capture_body_positions(w: XpbdWorld, body: XpbdBody, mut out: Vec<V3>) {
+    out.clear()
+    if body.id.to_u64() >= w.bodies.len() { return }
+    for i in 0..w.particles.len() {
+        let p = w.particles[i]
+        if p.body == body.id { out.push(p.pos) }
+    }
+}
+
+priv fn XpbdWorld.step_with_capture(
+    mut w: XpbdWorld, dt: f32, capture_body: Option<XpbdBody>, capture_sub: u32, mut close: Vec<V3>,
+) -> XpbdStats {
+    if !(dt > 0.0) || !std.f32.is_finite(dt) {
+        return w.collect_stats(0, 0, 0, 0)
+    }
+    let substeps = std.num.max<u32>(w.cfg.substeps, 1)
+    let iters = std.num.max<u32>(w.cfg.solver_iters, 1)
+    let h = dt / substeps.to_f32()
+    let h2 = h * h
+    let inv_h = 1.0 / h
+    let damp = clamp_f32(1.0 - w.cfg.damping * h, 0.0, 1.0)
+    let g_step = w.cfg.gravity.mul(h)
+    let max_spd = w.cfg.max_speed
+    let (solid_hits, self_hits) = (0u32, 0u32)
+    if w.lra_dirty { rebuild_xpbd_lra(mut w) }
+    let np = w.particles.len()
+    let zero = v3(0.0, 0.0, 0.0)
+    // Per-step predicted positions, Kahan residual, and solid-support normals (no codec state).
+    let sc = std.mem.replace(mut w.scratch, XpbdScratch {})
+    let pred = std.mem.replace(mut sc.pred, [])
+    let comp = std.mem.replace(mut sc.comp, [])
+    let supported = std.mem.replace(mut sc.supported, [])
+    let v_pre = std.mem.replace(mut sc.v_pre, [])
+    let pin_start = std.mem.replace(mut sc.pin_start, [])
+    snapshot_xpbd_pin_starts(mut w, mut pin_start, dt)
+    let has_solids = !w.colliders.is_empty()
+    let cols_moved = if has_solids { colstep_xpbd_begin(w.prev_colliders, w.colliders, mut w.target_colliders) } else { false }
+    if has_solids { fill_scratch_vec(mut v_pre, np, zero) } else { v_pre.clear() }
+    fill_scratch_vec(mut pred, np, zero)
+    fill_scratch_vec(mut comp, np, zero)
+    let can_rest = !cols_moved && w.can_damp_resting_cloth()
+    if can_rest {
+        if sc.step_start.len() == np {
+            for i in 0..np { sc.step_start[i] = w.particles[i].pos }
+        } else {
+            sc.step_start.clear()
+            for i in 0..np { sc.step_start.push(w.particles[i].pos) }
+        }
+        fill_scratch_vec(mut sc.body_touched, w.bodies.len(), false)
+    } else {
+        sc.step_start.clear()
+        sc.body_touched.clear()
+    }
+    let track_support = w.cfg.self_collision || can_rest
+    if track_support {
+        fill_scratch_vec(mut supported, np, zero)
+    } else {
+        supported.clear()
+    }
+
+    for sub in 0..substeps {
+        if cols_moved && substeps > 1 { colstep_xpbd_apply(w.prev_colliders, w.target_colliders, mut w.colliders, sub, substeps) }
+        apply_xpbd_aero_with(mut w, h, mut sc)
+        w.damp_cloth_deformation(h, CLOTH_DEFORM_DAMP_RATE)
+        for i in 0..np {
+            let p = w.particles[i]
+            w.particles[i].prev = p.pos
+            if p.inv_mass > 0.0 {
+                // Damp prior velocity before adding gravity so damping never attenuates g.
+                let v = vector_clamp_len(p.vel.mul(damp).add(g_step), max_spd)
+                let dx = v.mul(h).sub(comp[i])
+                let next = p.pos.add(dx)
+                comp[i] = next.sub(p.pos).sub(dx)
+                pred[i] = next
+                if has_solids { v_pre[i] = v }
+                w.particles[i].vel = v
+                w.particles[i].pos = next
+            }
+        }
+        apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
+        for s in mut w.rod_segs {
+            s.prev_twist = s.twist
+            if s.inv_inertia > 0.0 {
+                s.twist = s.twist + s.twist_vel * damp * h
+            }
+        }
+
+        reset_xpbd_lambdas(mut w)
+        for it in 0..iters {
+            solve_xpbd_bend(mut w, h, h2, it == 0)
+            solve_xpbd_distance(mut w, h, h2)
+            solve_xpbd_lra(mut w)
+            solve_xpbd_tets(mut w, h2)
+            solve_xpbd_rods(mut w, h2)
+            apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
+        }
+
+        // Split-impulse: recover elastic/constraint velocity BEFORE contact position
+        // projection so overlap push-out (dx_contact / h) never injects outward bounce.
+        for i in 0..np {
+            let p = w.particles[i]
+            let v_star = if p.inv_mass > 0.0 {
+                let corr = p.pos.sub(pred[i])
+                if corr.x != 0.0 || corr.y != 0.0 || corr.z != 0.0 { comp[i] = v3(0.0, 0.0, 0.0) }
+                p.vel.add(corr.mul(inv_h))
+            } else { p.pos.sub(p.prev).mul(inv_h) }
+            if !vector_finite(v_star) || !vector_finite(p.pos) {
+                w.particles[i].pos = p.prev
+                w.particles[i].vel = v3(0.0, 0.0, 0.0)
+                comp[i] = v3(0.0, 0.0, 0.0)
+            } else if p.inv_mass > 0.0 {
+                w.particles[i].vel = vector_clamp_len(v_star, max_spd)
+            } else {
+                w.particles[i].vel = v_star
+            }
+            pred[i] = w.particles[i].pos
+        }
+        restore_xpbd_pin_vels(mut w, pin_start.view_of(), dt)
+
+        if track_support {
+            for i in 0..np { supported[i] = v3(0.0, 0.0, 0.0) }
+        }
+        w.contacts.clear()
+        w.scratch.v_pre = move v_pre
+        let sub_solid = solve_xpbd_solids(mut w, h, mut supported, true)
+        solid_hits += sub_solid
+        if can_rest && sub_solid > 0 {
+            for i in 0..np {
+                if supported[i].dot(supported[i]) > 0.25 {
+                    sc.body_touched[w.particles[i].body.to_u64()] = true
+                }
+            }
+        }
+        if w.cfg.self_collision {
+            let sh = solve_xpbd_self(mut w, h, supported.view_of(), mut sc)
+            self_hits += sh
+            if sh > 0 && has_solids {
+                solid_hits += solve_xpbd_solids(mut w, h, mut supported, false)
+            }
+        }
+        v_pre = std.mem.replace(mut w.scratch.v_pre, [])
+        apply_xpbd_pins(mut w, pin_start.view_of(), sub, substeps)
+
+        // Apply explicit restitution (e > 0) using fresh post-barycentric contact normals.
+        for ci in 0..w.contacts.len() {
+            let ct = w.contacts[ci]
+            let idx = ct.vertex.to_u64()
+            let v = w.particles[idx].vel
+            let vn_now = v.dot(ct.normal) - ct.v_solid_n
+            let target_vn = -ct.restitution * ct.vn_pre
+            if target_vn > vn_now {
+                w.particles[idx].vel = v.add(ct.normal.mul(target_vn - vn_now))
+            }
+        }
+        for i in 0..np {
+            let p = w.particles[i]
+            if !vector_finite(p.vel) || !vector_finite(p.pos) {
+                w.particles[i].pos = p.prev
+                w.particles[i].vel = v3(0.0, 0.0, 0.0)
+                comp[i] = v3(0.0, 0.0, 0.0)
+            } else if p.inv_mass > 0.0 {
+                let moved = p.pos.sub(pred[i])
+                if moved.x != 0.0 || moved.y != 0.0 || moved.z != 0.0 { comp[i] = v3(0.0, 0.0, 0.0) }
+                w.particles[i].vel = vector_clamp_len(p.vel, max_spd)
+            }
+        }
+        if !w.tet_plastic.is_empty() { apply_xpbd_tet_plasticity(mut w, h, mut sc) }
+        for s in mut w.rod_segs {
+            let tv = (s.twist - s.prev_twist) * inv_h
+            s.twist_vel = if std.f32.is_finite(tv) { clamp_f32(tv, -200.0, 200.0) } else { 0.0 }
+        }
+        w.time_s += h
+        if sub + 1 == capture_sub {
+            if capture_body is .Some(cb) { w.capture_body_positions(cb, mut close) }
+        }
+    }
+
+    if cols_moved { colstep_xpbd_commit(mut w.prev_colliders, w.colliders) }
+    if can_rest && solid_hits > 0 {
+        w.damp_resting_cloth(dt, mut sc)
+    }
+    sc.pred = move pred
+    sc.comp = move comp
+    sc.supported = move supported
+    sc.v_pre = move v_pre
+    sc.pin_start = move pin_start
+    w.scratch = move sc
+    if w.step_count < std.u32.MAX { w.step_count += 1 }
+    let step_tears = apply_xpbd_tearing(mut w)
+    w.collect_stats(substeps, solid_hits, self_hits, step_tears)
+}
+
+/// Müller et al. 2007 (§3.5) rigid-mode-preserving velocity damping for cloth
+/// bodies: damps only non-rigid deformation velocity `v_i - (v_cm + omega x r_i)`
+/// so 1g free-fall, rigid incline sliding, and rigid rotation are untouched.
+/// Gated on `w.cfg.damping > 0.0`; stateless and allocation-free.
+priv fn XpbdWorld.damp_cloth_deformation(mut w: XpbdWorld, dt: f32, rate: f32) {
+    if !(w.cfg.damping > 0.0) || !(rate > 0.0) || !(dt > 0.0) { return }
+    let k = (1.0 - std.f32.exp(-rate * dt)).to_f64()
+    if !(k > 0.0) || !std.f64.is_finite(k) { return }
+    let np = w.particles.len()
+    let nb = w.bodies.len()
+    let untorn = w.tear_count == 0
+    for bi in 0..nb {
+        let rec = w.bodies[bi]
+        if rec.kind != .Cloth { continue }
+        let bid = bi.to_u32()
+        let lo = if untorn { rec.first_vertex.to_u64() } else { 0u64 }
+        let hi = if untorn { std.num.min<u64>(lo + rec.vertex_count.to_u64(), np) } else { np }
+        let (sm, cx, cy, cz, vx, vy, vz) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        let cnt: u64 = 0
+        for i in lo..hi {
+            let p = w.particles[i]
+            if p.body != bid || !(p.inv_mass > 0.0) { continue }
+            let m = 1.0 / p.inv_mass.to_f64()
+            sm += m
+            cx += m * p.pos.x.to_f64(); cy += m * p.pos.y.to_f64(); cz += m * p.pos.z.to_f64()
+            vx += m * p.vel.x.to_f64(); vy += m * p.vel.y.to_f64(); vz += m * p.vel.z.to_f64()
+            cnt += 1
+        }
+        if cnt < 3 || !(sm > 1.0e-20) { continue }
+        let inv_m = 1.0 / sm
+        cx *= inv_m; cy *= inv_m; cz *= inv_m
+        vx *= inv_m; vy *= inv_m; vz *= inv_m
+
+        let (lx, ly, lz) = (0.0f64, 0.0f64, 0.0f64)
+        let (i00, i01, i02, i11, i12, i22) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        for i in lo..hi {
+            let p = w.particles[i]
+            if p.body != bid || !(p.inv_mass > 0.0) { continue }
+            let m = 1.0 / p.inv_mass.to_f64()
+            let rx = p.pos.x.to_f64() - cx
+            let ry = p.pos.y.to_f64() - cy
+            let rz = p.pos.z.to_f64() - cz
+            let pvx = p.vel.x.to_f64()
+            let pvy = p.vel.y.to_f64()
+            let pvz = p.vel.z.to_f64()
+            lx += m * (ry * pvz - rz * pvy)
+            ly += m * (rz * pvx - rx * pvz)
+            lz += m * (rx * pvy - ry * pvx)
+            i00 += m * (ry * ry + rz * rz)
+            i11 += m * (rx * rx + rz * rz)
+            i22 += m * (rx * rx + ry * ry)
+            i01 -= m * rx * ry
+            i02 -= m * rx * rz
+            i12 -= m * ry * rz
+        }
+        // Tiny Tikhonov regularization keeps flat/collinear sheets invertible.
+        let tr = i00 + i11 + i22
+        let (ox, oy, oz) = if tr > 1.0e-24 {
+            let reg = 1.0e-6 * tr
+            let a00 = i00 + reg; let a11 = i11 + reg; let a22 = i22 + reg
+            let c00 = a11 * a22 - i12 * i12
+            let c01 = i02 * i12 - i01 * a22
+            let c02 = i01 * i12 - i02 * a11
+            let c11 = a00 * a22 - i02 * i02
+            let c12 = i01 * i02 - a00 * i12
+            let c22 = a00 * a11 - i01 * i01
+            let det = a00 * c00 + i01 * c01 + i02 * c02
+            if det > 1.0e-36 && std.f64.is_finite(det) {
+                let id = 1.0 / det
+                ((c00 * lx + c01 * ly + c02 * lz) * id,
+                 (c01 * lx + c11 * ly + c12 * lz) * id,
+                 (c02 * lx + c12 * ly + c22 * lz) * id)
+            } else { (0.0f64, 0.0f64, 0.0f64) }
+        } else { (0.0f64, 0.0f64, 0.0f64) }
+        if !std.f64.is_finite(ox + oy + oz) { continue }
+
+        for i in lo..hi {
+            let p = w.particles[i]
+            if p.body != bid || !(p.inv_mass > 0.0) { continue }
+            let rx = p.pos.x.to_f64() - cx
+            let ry = p.pos.y.to_f64() - cy
+            let rz = p.pos.z.to_f64() - cz
+            let rvx = vx + (oy * rz - oz * ry)
+            let rvy = vy + (oz * rx - ox * rz)
+            let rvz = vz + (ox * ry - oy * rx)
+            let nvx = p.vel.x.to_f64() + k * (rvx - p.vel.x.to_f64())
+            let nvy = p.vel.y.to_f64() + k * (rvy - p.vel.y.to_f64())
+            let nvz = p.vel.z.to_f64() + k * (rvz - p.vel.z.to_f64())
+            let nv = v3(nvx.to_f32(), nvy.to_f32(), nvz.to_f32())
+            if vector_finite(nv) { w.particles[i].vel = nv }
+        }
+    }
+}
+
+/// True when static-contact equilibrium damping is allowed (no wind, no moving
+/// colliders, nonzero damping). Stateless so `SimCache` resume stays bit-exact.
+priv fn XpbdWorld.can_damp_resting_cloth(w: XpbdWorld) -> bool {
+    if !(w.cfg.damping > 0.0) || w.colliders.is_empty() { return false }
+    if w.wind.velocity.dot(w.wind.velocity) > 0.0 || w.wind.gust_strength > 0.0 { return false }
+    for ci in 0..w.colliders.len() {
+        let c = w.colliders[ci]
+        if c.linear_vel.dot(c.linear_vel) > 0.0 || c.angular_vel.dot(c.angular_vel) > 0.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Gently quiet residual sub-millimetre micro-motion on a cloth body that is in
+/// verified static equilibrium against a stationary collider (every vertex moved
+/// `< 2.0 mm/s * dt` over the full step, no pin moved, `rms < 1 mm/s`, `max < 10 mm/s`).
+/// The `10 mm/s` cap allows a handful of zero-drift edge-contact vertices on fine grids
+/// (whose single-substep residual velocity exceeds `3 mm/s` while frame drift is near zero)
+/// without ever sleeping a vertex that actually moves more than `2.0 mm/s * dt`.
+/// Wakes immediately on the next step if any force, wind, pin, or collider moves it.
+priv fn XpbdWorld.damp_resting_cloth(mut w: XpbdWorld, dt: f32, mut sc: XpbdScratch) {
+    let nb = w.bodies.len()
+    let np = w.particles.len()
+    fill_scratch_vec(mut sc.rest_max_v2, nb, 0.0f32)
+    fill_scratch_vec(mut sc.rest_sum_v2, nb, 0.0f64)
+    fill_scratch_vec(mut sc.rest_max_d2, nb, 0.0f32)
+    fill_scratch_vec(mut sc.rest_counts, nb, 0u64)
+    fill_scratch_vec(mut sc.rest_pin_moved, nb, false)
+    for i in 0..np {
+        let p = w.particles[i]
+        let bi = p.body.to_u64()
+        if !sc.body_touched[bi] || w.bodies[bi].kind != .Cloth { continue }
+        let dp = p.pos.sub(sc.step_start[i])
+        let d2 = dp.dot(dp)
+        if !(p.inv_mass > 0.0) {
+            if d2 > 1.0e-16 { sc.rest_pin_moved[bi] = true }
+            continue
+        }
+        let v2 = p.vel.dot(p.vel)
+        if v2 > sc.rest_max_v2[bi] { sc.rest_max_v2[bi] = v2 }
+        if d2 > sc.rest_max_d2[bi] { sc.rest_max_d2[bi] = d2 }
+        sc.rest_sum_v2[bi] += v2.to_f64()
+        sc.rest_counts[bi] += 1
+    }
+    let disp_lim = 0.002 * dt
+    let disp_lim2 = disp_lim * disp_lim
+    fill_scratch_vec(mut sc.rest_quiet, nb, 1.0f32)
+    let any = false
+    for bi in 0..nb {
+        if !sc.body_touched[bi] || sc.rest_pin_moved[bi] || sc.rest_counts[bi] == 0 { continue }
+        let rms2 = sc.rest_sum_v2[bi] / sc.rest_counts[bi].to_f64()
+        if sc.rest_max_v2[bi] < 1.0e-4 && rms2 < 1.0e-6 && sc.rest_max_d2[bi] < disp_lim2 {
+            // Zero deep equilibrium (< 1.5 mm/s frame drift), else strongly damp.
+            sc.rest_quiet[bi] = if sc.rest_max_d2[bi] < disp_lim2 * 0.5625 { 0.0 } else { std.f32.exp(-80.0 * dt) }
+            any = true
+        }
+    }
+    if !any { return }
+    for i in 0..np {
+        let p = w.particles[i]
+        if !(p.inv_mass > 0.0) { continue }
+        let s = sc.rest_quiet[p.body.to_u64()]
+        if s == 0.0 && w.step_count > 0 {
+            w.particles[i].pos = sc.step_start[i]
+            w.particles[i].prev = sc.step_start[i]
+            w.particles[i].vel = v3(0.0, 0.0, 0.0)
+        } else if s < 1.0 {
+            w.particles[i].vel = p.vel.mul(s)
+        }
+    }
+}
+
+priv fn XpbdWorld.collect_stats(
+    w: XpbdWorld, substeps: u32, solid_contacts: u32, self_contacts: u32, step_tears: u32,
+) -> XpbdStats {
+    let max_speed: f32 = 0.0
+    for i in 0..w.particles.len() {
+        let s = w.particles[i].vel.length()
+        if s > max_speed && std.f32.is_finite(s) { max_speed = s }
+    }
+    let max_strain: f32 = 0.0
+    for i in 0..w.dists.len() {
+        let d = w.dists[i]
+        if !d.active || !(d.rest_len > 1.0e-8) { continue }
+        let len = w.particles[d.b.to_u64()].pos.distance(w.particles[d.a.to_u64()].pos)
+        let st = (len - d.rest_len) / d.rest_len
+        if st > max_strain && std.f32.is_finite(st) { max_strain = st }
+    }
+    let inverted: u32 = 0
+    for i in 0..w.tets.len() {
+        let t = w.tets[i]
+        let vol = signed_tet_volume(
+            w.particles[t.i0.to_u64()].pos, w.particles[t.i1.to_u64()].pos,
+            w.particles[t.i2.to_u64()].pos, w.particles[t.i3.to_u64()].pos,
+        )
+        if !(vol > 0.0) { inverted += 1 }
+    }
+    XpbdStats {
+        particle_count: w.particles.len(),
+        triangle_count: w.tris.len(),
+        substeps, solid_contacts, self_contacts,
+        tear_count: w.tear_count, step_tears,
+        inverted_tets: inverted, max_speed, max_strain, time_s: w.time_s,
+    }
+}

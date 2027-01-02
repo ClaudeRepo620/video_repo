@@ -1,0 +1,446 @@
+/// Hermetic unit tests for public glyph-outline accessors, `DisplayLine`, composable `GlyphPose`
+/// effects, `MirrorReflect`, `HalationPass`, `Odometer`, and `FaceTable.type_line` glide handling.
+namespace bloodshot
+
+priv fn near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && (a - b).abs() <= eps
+}
+
+priv fn pose_finite(p: GlyphPose) -> bool {
+    std.f32.is_finite(p.dx) && std.f32.is_finite(p.dy)
+        && std.f32.is_finite(p.sx) && std.f32.is_finite(p.sy)
+        && std.f32.is_finite(p.rot_rad) && std.f32.is_finite(p.skew_x)
+        && std.f32.is_finite(p.pitch_x) && std.f32.is_finite(p.alpha)
+}
+
+priv fn phase_digit_err(phase: f32, want: u64) -> f32 {
+    let m = phase - std.f32.floor(phase / 10.0) * 10.0
+    let d = (m - want.to_f32()).abs()
+    std.f32.min(d, 10.0 - d)
+}
+
+test "bloodshot.display: GlyphPose identity, composition, and tint blending" {
+    let id = GlyphPose.identity()
+    let red = ui.Color { r: 1.0, g: 0.0, b: 0.0, a: 0.5 }
+    let blue = ui.Color { r: 0.0, g: 0.0, b: 1.0, a: 0.5 }
+    let a = GlyphPose { dx: 10.0, dy: -4.0, sx: 2.0, sy: 0.5, rot_rad: 0.1, skew_x: 0.2, pitch_x: 0.3, alpha: 0.8, tint: .Some(red) }
+    let b = GlyphPose { dx: -3.0, dy: 9.0, sx: 0.5, sy: 3.0, rot_rad: -0.05, skew_x: 0.1, pitch_x: -0.1, alpha: 0.5, tint: .Some(blue) }
+    let c = a.then(b)
+    assert near(c.dx, 7.0, 0.0001) && near(c.dy, 5.0, 0.0001)
+    assert near(c.sx, 1.0, 0.0001) && near(c.sy, 1.5, 0.0001)
+    assert near(c.rot_rad, 0.05, 0.0001) && near(c.skew_x, 0.3, 0.0001)
+    assert near(c.pitch_x, 0.2, 0.0001) && near(c.alpha, 0.4, 0.0001)
+    let .Some(t) = c.tint else {
+        assert false
+        return
+    }
+    assert near(t.r, 0.5, 0.0001) && near(t.b, 0.5, 0.0001) && near(t.a, 0.75, 0.0001)
+
+    let left = id.then(a)
+    let right = a.then(id)
+    assert near(left.dx, a.dx, 0.0001) && near(right.sy, a.sy, 0.0001) && near(left.alpha, a.alpha, 0.0001)
+
+    let stacked = compose_glyph_effects([.Pose(a), .Pose(b)], 0, 1, 100.0)
+    assert near(stacked.dx, c.dx, 0.0001) && near(stacked.alpha, c.alpha, 0.0001)
+}
+
+test "bloodshot.display: StaggerOrder ordering and deterministic Random permutation" {
+    let n: u64 = 5
+    for i in 0..n {
+        assert StaggerOrder.LeftToRight.rank(i, n) == i.to_f32()
+        assert StaggerOrder.RightToLeft.rank(i, n) == (n - 1 - i).to_f32()
+    }
+    assert StaggerOrder.CenterOut.rank(2, 5) == 0.0
+    assert StaggerOrder.CenterOut.rank(0, 5) == 4.0 && StaggerOrder.CenterOut.rank(4, 5) == 4.0
+    assert StaggerOrder.CenterOut.rank(1, 5) == 2.0 && StaggerOrder.CenterOut.rank(3, 5) == 2.0
+    assert StaggerOrder.EdgesIn.rank(0, 5) == 0.0 && StaggerOrder.EdgesIn.rank(4, 5) == 0.0
+    assert StaggerOrder.EdgesIn.rank(2, 5) == 4.0
+
+    let seen: [bool; 7] = [false; 7]
+    let r = StaggerOrder.Random { seed: 42u32 }
+    for i in 0u64..7u64 {
+        let rk = r.rank(i, 7)
+        assert rk == StaggerOrder.Random { seed: 42u32 }.rank(i, 7)
+        let k = rk.to_u64()
+        assert k < 7 && !seen[k]
+        seen[k] = true
+    }
+    assert StaggerOrder.LeftToRight.rank(0, 1) == 0.0
+    assert near(StaggerOrder.LeftToRight.delay(3, 5, 0.02), 0.06, 0.0001)
+}
+
+test "bloodshot.display: envelopes, MaskedRise, WordLanding, PushThrough, GlyphScatter, Typewriter, Scramble" {
+    assert type_spring(0.0, 0.36, 0.84) == 0.0
+    assert near(type_spring(3.0, 0.36, 0.84), 1.0, 0.0005)
+    for i in 0..120 {
+        assert type_spring(i.to_f32() / 120.0, 0.36, 1.0) <= 1.0001
+    }
+    assert near(impact_push(0.5 / 6.0, 0.5), 1.0, 0.0005)
+    assert impact_push(0.0, 0.5) == 0.0 && impact_ring(0.0, 0.5) == 0.0
+    assert impact_ring(0.05, 0.5) > 0.5 && impact_ring(4.0, 0.5) == 0.0
+
+    // MaskedRise 0 -> 1 -> exit, zero squash, zero NaNs.
+    let r0 = MaskedRise { since_s: 0.0, lean: 0.15 }
+    assert r0.pose(0, 4, 100.0).alpha == 0.0
+    let r_mid = MaskedRise { since_s: 0.10, lean: 0.15 }
+    let pm = r_mid.pose(0, 4, 100.0)
+    assert pm.sx == 1.0 && pm.sy == 1.0 && pm.dy > 0.0 && pm.skew_x > 0.0 && pose_finite(pm)
+    let r_rest = MaskedRise { since_s: 3.0, lean: 0.15 }
+    let pr = r_rest.pose(3, 4, 100.0)
+    assert near(pr.dy, 0.0, 0.0001) && near(pr.skew_x, 0.0, 0.0001) && near(pr.alpha, 1.0, 0.0001)
+    assert r_rest.blur_px(4, 100.0) == 0.0
+    let r_out = MaskedRise { since_s: 3.0, exit_s: .Some(0.6) }
+    assert r_out.pose(0, 4, 100.0).dy < -50.0 && r_out.pose(0, 4, 100.0).alpha == 0.0
+
+    // WordLanding settles to identity and fires kick/flare.
+    let wl = WordLanding { since_s: 2.5, from_scale: 1.5, from_dx_pt: 400.0, from_track_em: 0.2, from_rot_rad: 0.2 }
+    let wp = wl.pose(2, 5, 100.0)
+    assert near(wp.dx, 0.0, 0.05) && near(wp.zoom, 1.0, 0.001) && near(wp.alpha, 1.0, 0.001)
+    assert WordLanding { since_s: 0.46 }.kick(5) > 0.5
+    assert WordLanding { since_s: 0.48 }.flare(5) > 0.5
+
+    // PushThrough grows and fades cleanly.
+    let pt0 = PushThrough { progress: 0.0 }.pose(0, 4, 100.0)
+    let pt1 = PushThrough { progress: 1.0, target_scale: 4.0 }.pose(3, 4, 100.0)
+    assert near(pt0.zoom, 1.0, 0.0001) && near(pt1.zoom, 4.0, 0.001) && near(pt1.alpha, 0.0, 0.0001)
+
+    // GlyphScatter determinism and exact rest at 0.
+    let sc0 = GlyphScatter { amount: 0.0, seed: 99u32 }.pose(2, 6)
+    assert sc0.dx == 0.0 && sc0.dy == 0.0 && sc0.rot_rad == 0.0 && sc0.alpha == 1.0
+    let sca = GlyphScatter { amount: 0.65, seed: 99u32 }.pose(2, 6)
+    let scb = GlyphScatter { amount: 0.65, seed: 99u32 }.pose(2, 6)
+    assert sca.dx == scb.dx && sca.dy == scb.dy && sca.rot_rad == scb.rot_rad && pose_finite(sca)
+
+    // NaN resilience.
+    assert pose_finite(MaskedRise { since_s: std.f32.NAN }.pose(0, 3, std.f32.NAN))
+    assert pose_finite(GlyphScatter { amount: std.f32.NAN }.pose(1, 3))
+    assert pose_finite(PushThrough { progress: std.f32.INFINITY }.pose(1, 3, 80.0))
+
+    // Typewriter & Scramble.
+    let tw = Typewriter { since_s: 0.10, step_s: 0.04 }
+    assert tw.revealed(6) == 3 && tw.pose(0, 6).alpha > 0.9 && tw.pose(5, 6).alpha == 0.0
+    let s_done = Scramble { progress: 1.0, step: 4, seed: 3u32 }.resolve("HI OK", "ABCDEF")
+    assert s_done == "HI OK"
+    let s_mid1 = Scramble { progress: 0.5, step: 7, seed: 3u32 }.resolve("HELLO", "XYZ01")
+    let s_mid2 = Scramble { progress: 0.5, step: 7, seed: 3u32 }.resolve("HELLO", "XYZ01")
+    assert s_mid1 == s_mid2 && s_mid1.len() == 5
+}
+
+test "bloodshot.display: Odometer exact 9->0 carry, bounded reel speed, lock-in, and countdown" {
+    // True 9 -> 0 carry on 2 and 3 carry wheels.
+    let carry = Odometer { start_val: 90, end_val: 100, start_s: 0.0, end_s: 2.0, digits: 3u8, carry_wheels: 3u8, detent_amp: 0.0 }
+    let p_95 = carry.phases(0.5, .Some(0.5)) // val = 95.0 -> hundreds still 0, tens still 9
+    assert phase_digit_err(p_95[0], 0) < 0.001 && phase_digit_err(p_95[1], 9) < 0.001 && phase_digit_err(p_95[2], 5) < 0.001
+    let p_99 = carry.phases(0.5, .Some(0.9)) // val = 99.0 -> hundreds still rock-still at 0
+    assert phase_digit_err(p_99[0], 0) < 0.001 && phase_digit_err(p_99[1], 9) < 0.001 && phase_digit_err(p_99[2], 9) < 0.001
+    // At carry_progress = 0.95 (rounded slightly by soft last 8%), val is strictly between 99 and 100:
+    // hundreds and tens turn together, eased over the ones wheel's last digit.
+    let p_mid = carry.phases(0.5, .Some(0.95))
+    let frac = p_mid[2] - std.f32.floor(p_mid[2])
+    let turned = p_mid[0] - std.f32.floor(p_mid[0])
+    assert frac > 0.4 && frac < 1.0
+    assert near(turned, carry_ease(frac.to_f64()).to_f32(), 0.001) && turned > 0.0 && turned < 1.0
+    assert near(p_mid[1] - std.f32.floor(p_mid[1]), turned, 0.001)
+    // The carry never runs backwards or stalls past its tooth.
+    let last_carry: f64 = 0.0
+    for k in 1..=64 {
+        let c = carry_ease(k.to_f64() / 64.0)
+        assert c > last_carry && c <= 1.0
+        last_carry = c
+    }
+
+    // Bounded reel speed on huge 8-digit jump (<= max_digits_per_frame on every lower wheel).
+    let odo = Odometer {
+        start_val: 41_476_000, end_val: 76_475_483
+        start_s: 1.0, end_s: 5.5, digits: 8u8, carry_wheels: 2u8
+        max_digits_per_frame: 0.36, fps: 60u16, detent_amp: 0.042
+    }
+    let dt: f32 = 1.0 / 60.0
+    let prev = odo.phases(1.0)
+    for f in 1..300 {
+        let cur = odo.phases(1.0 + f.to_f32() * dt)
+        for col in 0u64..8u64 {
+            assert std.f32.is_finite(cur[col])
+            if col >= 2 {
+                let dpf = (cur[col] - prev[col]).abs()
+                assert dpf <= odo.max_digits_per_frame + 0.001
+            }
+        }
+        prev = cur
+    }
+
+    // Lock times strictly increase left-to-right and finish at end_s.
+    for col in 1u64..8u64 { assert odo.lock_time(col) > odo.lock_time(col - 1) }
+    assert near(odo.lock_time(7), 5.5, 0.0001)
+
+    // Exact lock-in once settled (and at t >= end_s when detent_amp == 0).
+    let want: [u64; 8] = [7, 6, 4, 7, 5, 4, 8, 3]
+    let locked = odo.phases(odo.settled_s() + 0.01)
+    let crisp = Odometer { detent_amp: 0.0, ..odo }.phases(5.5)
+    for col in 0u64..8u64 {
+        assert phase_digit_err(locked[col], want[col]) < 0.0005
+        assert phase_digit_err(crisp[col], want[col]) < 0.0005
+    }
+    // At exact t == end_s, the final wheel is right on its target digit (detent starts at 0).
+    assert phase_digit_err(odo.phases(5.5)[7], 3) < 0.0005
+
+    // Short roll clamps extra turns down so speed still obeys max_digits_per_frame.
+    let short_odo = Odometer {
+        start_val: 1000, end_val: 1005, start_s: 0.0, end_s: 1.0
+        digits: 4u8, carry_wheels: 1u8, max_digits_per_frame: 0.30, detent_amp: 0.0
+    }
+    let sp = short_odo.phases(0.0)
+    for f in 1..=60 {
+        let sc = short_odo.phases(f.to_f32() * dt)
+        for col in 1u64..4u64 { assert (sc[col] - sp[col]).abs() <= 0.301 }
+        sp = sc
+    }
+}
+
+test "bloodshot.display: public TextInkTri, DisplayLine squeeze/hang-1, stationary odometer commas, and passes" {
+    provide { TextHost } {
+        assert register_font_file("assets/fonts/anton.ttf", 211u8)
+        let m = SfText {}
+        let lay = m.animator_layout("A B", TypeStyle { size_pt: 60.0, face: 211u8 })?
+        assert lay.cluster_triangles(0).len > 0
+        assert lay.cluster_triangles(1).len == 0
+        assert lay.cluster_triangles(2).len > 0
+        assert lay.cluster_triangles(99).len == 0
+        let .Some(ba) = lay.cluster_ink_bounds(0) else {
+        assert false
+        return
+    }
+        assert ba.il < ba.ir && ba.it < 0.0 && ba.it < ba.ib
+        assert lay.cluster_ink_bounds(1) is .None
+        let .Some(ball) = lay.ink_bounds() else {
+        assert false
+        return
+    }
+        assert ball.ir > ba.ir
+
+        // Squeeze scales width proportionally.
+        let full = DisplayLine.shape("150", DisplayFace { slot: 211u8, size_pt: 120.0, squeeze: 1.0 })?
+        let sq = DisplayLine.shape("150", DisplayFace { slot: 211u8, size_pt: 120.0, squeeze: 0.7 })?
+        assert near(sq.width_pt, full.width_pt * 0.7, 0.01)
+        assert sq.cap_pt > 40.0
+
+        // Hanging leading '1' pulls the left edge outward and narrows optical width.
+        let hung = DisplayLine.shape("150", DisplayFace { slot: 211u8, size_pt: 120.0, squeeze: 0.7, hang_leading: true })?
+        assert hung.hang_left_pt > 0.0
+        assert near(hung.width_pt, sq.width_pt - hung.hang_left_pt, 0.01)
+        assert hung.ink.il < sq.ink.il
+
+        // Odometer stationary commas stay bit-identical between rest and mid-roll.
+        let digits = TabularDigits.shape(DisplayFace { slot: 211u8, size_pt: 96.0, squeeze: 0.8 })?
+        let odo = Odometer { start_val: 10_000, end_val: 99_999, start_s: 0.0, end_s: 2.0, digits: 5u8, commas: true }
+        let slab = ui.engine.Frame.new<PreviewMsg>(16, 1920.0, 1080.0)
+        let st_a = Stage.new(CompiledTimeline.empty(0))
+        let st_b = Stage.new(CompiledTimeline.empty(0))
+        let spot = DisplaySpot { x: 960.0, y: 540.0 }
+        odo.draw(mut st_a, slab.v, digits, OdometerOptions { at: spot, t_s: 0.0 })
+        odo.draw(mut st_b, slab.v, digits, OdometerOptions { at: spot, t_s: 0.9 })
+        assert st_a.dropped == 0 && st_b.dropped == 0
+        let la = st_a.layers[st_a.layers.len() - 1]
+        let lb = st_b.layers[st_b.layers.len() - 1]
+        assert la.tri_hi - la.tri_lo > 0 && la.tri_hi - la.tri_lo == lb.tri_hi - lb.tri_lo
+        for k in 0..(la.tri_hi - la.tri_lo) {
+            let ta = std.simd.f32x2.to_array(st_a.tris[la.tri_lo + k].a)
+            let tb = std.simd.f32x2.to_array(st_b.tris[lb.tri_lo + k].a)
+            assert ta[0] == tb[0] && ta[1] == tb[1]
+        }
+
+        // MirrorReflect and draw_halated emit expected layers cleanly.
+        let st_p = Stage.new(CompiledTimeline.empty(0))
+        MirrorReflect { gap_pt: 4.0, opacity: 0.5 }.draw(mut st_p, slab.v, sq, spot)
+        draw_halated(mut st_p, slab.v, HalationPass {}, 1.0) { mut s => sq.draw(mut s, spot) }
+        assert st_p.dropped == 0 && st_p.layers.len() == 4 // deep + contact reflection, glow, ink
+        assert st_p.layers[2].effects.packed().len == 32 // tight + wide glow
+        assert st_p.layers[3].effects.packed().len == 0  // crisp ink on top
+
+        // Remaining helpers: MaskedRise.draw/lands_s, HalationPass.adjust, PushThrough.blur_px,
+        // Typewriter.draw_cursor, Scramble.draw, DisplayLine.baseline_for_center/cluster_ink,
+        // and Odometer decimals + prefix/suffix + countdown.
+        assert near(sq.baseline_for_center(500.0), 500.0 + sq.cap_pt * 0.5, 0.0001)
+        assert sq.cluster_ink(0) is .Some(_) && sq.cluster_ink(99) is .None
+        assert PushThrough { progress: 0.0 }.blur_px() == 0.0
+        assert PushThrough { progress: 1.0, max_blur_px: 20.0 }.blur_px() == 20.0
+        let mr = MaskedRise { since_s: 0.15, gap_s: 0.03, response_s: 0.36 }
+        assert near(mr.lands_s(3), 0.24, 0.0001)
+        let st_m = Stage.new(CompiledTimeline.empty(0))
+        mr.draw(mut st_m, slab.v, sq, spot)
+        st_m.layer_begin(slab.v, bloodshot.gpu.LayerTransform {})
+        Typewriter { since_s: 0.08, step_s: 0.04 }.draw_cursor(mut st_m, sq, spot, 3.0)
+        Scramble { progress: 0.5, step: 2u64 }.draw(mut st_m, sq, full, spot)
+        st_m.layer_end(slab.v)
+        HalationPass {}.adjust(mut st_m, slab.v, ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+        assert st_m.dropped == 0 && st_m.layers.len() == 3
+
+        let pre = DisplayLine.shape("$", DisplayFace { slot: 211u8, size_pt: 96.0, squeeze: 0.8 })?
+        let pre_w = pre.width_pt
+        let affixed = TabularDigits { prefix: .Some(move pre), affix_gap_pt: 8.0, ..digits }
+        let dec_odo = Odometer { start_val: 5000, end_val: 1234, start_s: 0.0, end_s: 2.0, digits: 4u8, decimals: 2u8, detent_amp: 0.0 }
+        assert near(dec_odo.width_pt(affixed, 1.0), 4.0 * affixed.cell_pt + affixed.dot_pt + pre_w + 8.0, 0.01)
+        let down = dec_odo.phases(2.0)
+        assert phase_digit_err(down[0], 1) < 0.001 && phase_digit_err(down[1], 2) < 0.001
+        assert phase_digit_err(down[2], 3) < 0.001 && phase_digit_err(down[3], 4) < 0.001
+
+        // FaceTable.type_line honors loose == 0.0 (zero glide slots consumed).
+        let .Some(ft) = FaceTable.measure(211u8) else {
+        assert false
+        return
+    }
+        let st_g = Stage.new(CompiledTimeline.empty(0))
+        let slab_g = ui.engine.Frame.new<PreviewMsg>(64, 960.0, 540.0)
+        let root = slab_g.v.open_stack("r", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let style = TypeStyle.new(20.0, 211u8, ui.Color.srgb(255u8, 255u8, 255u8, 1.0)).tracking(0.1)
+        ft.type_line(mut slab_g.v, mut st_g, "s", "STATIC LABEL", StyledTextSpec { x: 10.0, y: 10.0, style })
+        assert st_g.glides.len() == 0 && st_g.dropped == 0
+        ft.type_line(mut slab_g.v, mut st_g, "m", "MOVE", StyledTextSpec { x: 10.0, y: 40.0, style, loose: 1.0 })
+        assert st_g.glides.len() == 4
+        slab_g.v.end(move root)
+    }
+}
+
+priv fn assert_mask_box(p: [f32], off: u64, cx: f32, cy: f32, hw: f32, hh: f32, feather: f32) {
+    assert p.len >= off + 16
+    assert p[off] == 11.0 && p[off + 1] == 1.0
+    assert near(p[off + 2], cx, 0.001)
+    assert near(p[off + 3], cy, 0.001)
+    assert near(p[off + 4], hw, 0.001)
+    assert near(p[off + 5], hh, 0.001)
+    assert near(p[off + 9], feather, 0.001)
+}
+
+test "bloodshot.display: MaskedRise, Odometer, and MirrorReflect scale LayerEffect.mask to backing pixels" {
+    provide { TextHost } {
+        assert register_font_file("assets/fonts/anton.ttf", 211u8)
+        let line = DisplayLine.shape("RISE", DisplayFace { slot: 211u8, size_pt: 80.0 })?
+        let digits = TabularDigits.shape(DisplayFace { slot: 211u8, size_pt: 80.0 })?
+        let spec_2x = CanvasSpec.hd1080p60()
+        let spec_1x = CanvasSpec { scale: BackingScale.OneX, ..spec_2x }
+        let spec_4x = spec_2x.with_size_px(EvenPx(3840u32), EvenPx(2160u32))
+        let specs = [spec_1x, spec_2x, spec_4x]
+
+        let rise = MaskedRise { since_s: 0.15, gap_s: 0.03, response_s: 0.36 }
+        let spot = DisplaySpot { x: 480.0, y: 270.0, align: 0.5 }
+        let em = line.face.size_pt
+        let r_pad = (RISE_FEATHER_EM + RISE_CLEAR_EM) * em
+        let r_top = spot.y - std.num.max<f32>(line.cap_pt, 0.0 - line.ink.it) - r_pad
+        let r_low = spot.y + std.num.max<f32>(line.ink.ib, 0.0) + r_pad
+        let r_cx = line.left_x(spot) + line.width_pt * 0.5
+        let r_cy = (r_top + r_low) * 0.5
+        let r_hw = std.num.max<f32>(line.width_pt * 0.5 + em * 0.75, 64.0)
+        let r_hh = (r_low - r_top) * 0.5
+        let r_f = RISE_FEATHER_EM * em
+        assert r_hh > 1.0 && r_f > 1.0
+
+        let odo = Odometer { start_val: 100, end_val: 999, start_s: 0.0, end_s: 2.0, digits: 3u8 }
+        let o_spot = DisplaySpot { x: 420.0, y: 310.0, align: 0.5 }
+        let o_w = odo.width_pt(digits, 1.0)
+        let o_cap = digits.line.cap_pt
+        let o_top = o_spot.y - o_cap * (1.0 + odo.pad_cap)
+        let o_bot = o_spot.y + o_cap * odo.pad_cap
+        let o_cx = o_spot.x
+        let o_cy = (o_top + o_bot) * 0.5
+        let o_hw = o_w * 0.5 + std.num.max<f32>(o_cap * 0.18, 16.0)
+        let o_hh = (o_bot - o_top) * 0.5
+        let o_f = o_cap * odo.feather_cap
+        assert o_hh > 1.0 && o_f > 1.5
+
+        let refl = MirrorReflect { gap_pt: 6.0, opacity: 0.5, depth_cap: 0.80, feather_cap: 0.40 }
+        let refl_rip = MirrorReflect { ripple_x_px: 3.5, ripple_y_px: -2.0, ripple_time_s: 1.0, ..refl }
+        let m_horizon = spot.y + refl.gap_pt
+        // Four half-fades fill the depth exactly: the deep band is centred half-way down it.
+        let m_f = 0.20 * line.cap_pt
+        let m_cy = m_horizon + 0.40 * line.cap_pt
+        assert m_f > 1.0
+
+        // Moderate-speed single-wheel Odometer so DirectionalBlur.length_px stays below 160 px at 4x.
+        let odo_slow = Odometer { start_val: 0, end_val: 3, start_s: 0.0, end_s: 2.0, digits: 1u8, detent_amp: 0.0 }
+        let dt: f32 = 1.0 / 240.0
+        let slow_vel = (odo_slow.phases(0.9 + dt)[0] - odo_slow.phases(0.9 - dt)[0]).abs() / (2.0 * dt)
+        let slow_len_1x = wheel_blur_px(odo_slow, slow_vel, odo_slow.step_cap * o_cap)
+        assert slow_len_1x > 0.6 && slow_len_1x * 4.0 < 160.0
+
+        let rise_blur_1x = rise.blur_px(line.len(), em)
+        assert rise_blur_1x > 0.0 && 0.10 * em * 2.0 < 22.0
+        let rise_sigma_1x = rise_blur_1x * 0.5
+
+        for spec in specs {
+            let k = spec.scale.factor().to_f32()
+            let hf = spec.height_px.to_f32()
+            let slab = ui.engine.Frame.new<PreviewMsg>(16, spec.logical_w(), spec.logical_h())
+
+            // MaskedRise.draw (active mask, 1080p-normalized blur_px without 4x double-scaling, and unmasked rest).
+            let st_r = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            rise.draw(mut st_r, slab.v, line, spot)
+            assert st_r.dropped == 0 && st_r.layers.len() == 1
+            assert_mask_box(st_r.layers[0].effects.packed(), 0, r_cx * k, r_cy * k, r_hw * k, r_hh * k, r_f * k)
+            let want_em_1080 = em * (1080.0 / spec.logical_h())
+            let want_blur = rise.blur_px(line.len(), want_em_1080)
+            assert st_r.layers[0].xform.blur_px == want_blur
+            if k == 1.0 { assert st_r.layers[0].xform.blur_px == rise_blur_1x }
+            assert near(st_r.layers[0].xform.gpu_params(k, hf)[8], rise_sigma_1x * k, 0.001)
+
+            let st_rest = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            MaskedRise { since_s: 3.0 }.draw(mut st_rest, slab.v, line, spot)
+            assert st_rest.layers.len() == 1 && st_rest.layers[0].effects.packed().len == 0
+
+            // Odometer.draw (still aperture at t=0 and spinning wheel aperture after DirectionalBlur at t=0.9).
+            let st_o = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            odo.draw(mut st_o, slab.v, digits, OdometerOptions { at: o_spot, t_s: 0.0 })
+            assert st_o.dropped == 0 && st_o.layers.len() >= 1
+            assert_mask_box(st_o.layers[0].effects.packed(), 0, o_cx * k, o_cy * k, o_hw * k, o_hh * k, o_f * k)
+
+            let st_spin = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            odo.draw(mut st_spin, slab.v, digits, OdometerOptions { at: o_spot, t_s: 0.9 })
+            assert st_spin.dropped == 0 && st_spin.layers.len() >= 1
+            let saw_spin_mask = false
+            for li in 0..st_spin.layers.len() {
+                let pk = st_spin.layers[li].effects.packed()
+                if pk.len >= 32 && pk[0] == 12.0 {
+                    // Same centre as the resting window; the faster the wheel, the softer its rim.
+                    let at = pk.len - 16
+                    assert near(pk[at + 2], o_cx * k, 0.01) && near(pk[at + 3], o_cy * k, 0.01)
+                    assert pk[at + 5] <= o_hh * k + 0.01 && pk[at + 9] >= o_f * k - 0.01
+                    assert pk[at + 5] + pk[at + 9] < (o_hh + o_f + 0.12 * o_cap) * k
+                    saw_spin_mask = true
+                }
+            }
+            assert saw_spin_mask
+
+            // Odometer.draw scales DirectionalBlur.length_px by k (1x/2x/4x) without clamping.
+            let st_slow = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            odo_slow.draw(mut st_slow, slab.v, digits, OdometerOptions { at: o_spot, t_s: 0.9 })
+            assert st_slow.dropped == 0 && st_slow.layers.len() == 1
+            let spk = st_slow.layers[0].effects.packed()
+            assert spk.len >= 32 && spk[0] == 12.0
+            assert near(spk[1], slow_len_1x * 0.70710678 * k, 0.001) && spk[17] == spk[1]
+
+            // MirrorReflect.draw (centered on output pixel width, both bands scaled by k).
+            let st_m = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            refl.draw(mut st_m, slab.v, line, spot)
+            assert st_m.dropped == 0 && st_m.layers.len() == 2
+            let want_cx = spec.width_px.to_f32() * 0.5
+            assert_mask_box(st_m.layers[0].effects.packed(), 0, want_cx, m_cy * k, 16384.0, m_f * k, m_f * k)
+            // The contact band is at full strength on the horizon and fades from there: no edge, no seam.
+            let ck = st_m.layers[1].effects.packed()
+            assert near(ck[3] + ck[5] - ck[9], m_horizon * k, 0.01)
+            assert ck[3] - ck[5] + ck[9] < spot.y * k - line.cap_pt * k
+
+            // MirrorReflect.draw_layer scales internal ripple wavelengths by k; caller ripple_*_px stays in px.
+            let st_mr = Stage.for_spec(CompiledTimeline.empty(0), spec)
+            let big_cap: f32 = 120.0
+            refl_rip.draw_layer(mut st_mr, slab.v, (m_horizon, big_cap)) { mut _s => () }
+            assert st_mr.dropped == 0 && st_mr.layers.len() == 2
+            let mpk = st_mr.layers[0].effects.packed()
+            assert mpk.len == 32 && mpk[0] == 7.0
+            assert near(mpk[1], 1400.0 * k, 0.001)
+            assert near(mpk[2], big_cap * 0.18 * k, 0.001)
+            assert mpk[7] == 3.5 && mpk[8] == -2.0
+            assert_mask_box(mpk, 16, want_cx, (m_horizon + 0.40 * big_cap) * k, 16384.0, 0.20 * big_cap * k, 0.20 * big_cap * k)
+            // Ripple grows with depth: the contact line barely moves.
+            assert near(st_mr.layers[1].effects.packed()[7], 3.5 * MIRROR_CONTACT[2], 0.001)
+        }
+    }
+}

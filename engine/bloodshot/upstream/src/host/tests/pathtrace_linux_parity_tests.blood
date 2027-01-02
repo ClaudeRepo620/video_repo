@@ -1,0 +1,649 @@
+/// Regression tests for Linux path-tracer parity (#170-#174):
+/// spatial denoising under DOF and shutter motion, ProbeGrid3D fallback outside
+/// grid bounds, directional sun weighting beside a large dim distant panel,
+/// Mist3D fogging and Air3D shaft occlusion, and analytic Fog across glass and mirrors.
+namespace bloodshot
+
+priv fn parity_mean_rgb(px: [f32]) -> V3 {
+    let n = px.len() / 4
+    let r = 0.0f64
+    let g = 0.0f64
+    let b = 0.0f64
+    for i in 0..n {
+        r += px[i * 4].to_f64()
+        g += px[i * 4 + 1].to_f64()
+        b += px[i * 4 + 2].to_f64()
+    }
+    let inv = 1.0 / n.to_f64()
+    v3((r * inv).to_f32(), (g * inv).to_f32(), (b * inv).to_f32())
+}
+
+priv fn parity_rel_std_r(px: [f32]) -> f64 {
+    let n = px.len() / 4
+    let sum = 0.0f64
+    for i in 0..n { sum += px[i * 4].to_f64() }
+    let mean = sum / n.to_f64()
+    let var = 0.0f64
+    for i in 0..n {
+        let d = px[i * 4].to_f64() - mean
+        var += d * d
+    }
+    std.f64.sqrt(var / n.to_f64()) / (if mean > 1.0e-12 { mean } else { 1.0e-12 })
+}
+
+priv fn parity_rmse_roi(a: [f32], b: [f32], w: u64, pad: u64) -> f64 {
+    let h = (a.len() / 4) / w
+    let mse = 0.0f64
+    let cnt = 0u64
+    for y in pad..(h - pad) {
+        for x in pad..(w - pad) {
+            let o = (y * w + x) * 4
+            let d0 = a[o].to_f64() - b[o].to_f64()
+            let d1 = a[o + 1].to_f64() - b[o + 1].to_f64()
+            let d2 = a[o + 2].to_f64() - b[o + 2].to_f64()
+            mse += d0 * d0 + d1 * d1 + d2 * d2
+            cnt += 1
+        }
+    }
+    std.f64.sqrt(mse / (3.0 * cnt.to_f64()))
+}
+
+priv fn render_denoise_probe(kind: u32, passes: u32, seed: u64) -> Vec<f32>
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    // kind: 0 = DOF sphere, 1 = camera Z shutter motion, 2 = object Z shutter motion, 3 = DOF tilted floor.
+    let is_dof = kind == 0u32 || kind == 3u32
+    let eye = if kind == 3u32 { v3(0.0, 1.5, 4.0) } else { v3(0.0, 0.0, 4.0) }
+    let cam = Camera3D {
+        eye, target: v3(0.0, 0.0, 0.0)
+        focus_distance: if is_dof { 1.5f32 } else { 4.0f32 }
+        fov_y_deg: 20.0, lens_radius: if is_dof { 0.08f32 } else { 0.0f32 }
+    }
+    let tr = Trace3D {
+        sample_key: .Some(seed), spp: 64u32, bounces: 2u32
+        denoise_passes: passes, firefly_limit: 0.0
+    }
+    if kind == 1u32 {
+        s.begin_shutter(cam, Camera3D { eye: v3(0.0, 0.0, 3.5), ..cam }, tr)
+    } else {
+        s.begin(cam, tr)
+    }
+    let matte = Material3D { albedo: v3(0.6, 0.6, 0.6), roughness: 0.9, base_ior: 1.0 }
+    if kind == 0u32 {
+        let ball = g.add(Mesh3D.sphere(1.0, 3))
+        s.instance(ball, Transform3D {}, matte)
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 6.0)).yaw(std.f32.PI).scaled(3.5, 3.5, 1.0),
+            Material3D { emission: v3(4.0, 4.0, 4.0) })
+    } else if kind == 3u32 {
+        s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0), matte)
+        s.instance(panel, Transform3D.at(v3(0.0, 4.0, 0.0)).pitch(std.f32.PI * 0.5).scaled(3.5, 3.5, 1.0),
+            Material3D { emission: v3(4.0, 4.0, 4.0) })
+    } else if kind == 2u32 {
+        s.moving_instance(panel, Transform3D {}.scaled(10.0, 10.0, 1.0),
+            Transform3D.at(v3(0.0, 0.0, 0.5)).scaled(10.0, 10.0, 1.0), matte)
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 6.0)).yaw(std.f32.PI).scaled(3.5, 3.5, 1.0),
+            Material3D { emission: v3(4.0, 4.0, 4.0) })
+    } else {
+        s.instance(panel, Transform3D {}.scaled(10.0, 10.0, 1.0), matte)
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 6.0)).yaw(std.f32.PI).scaled(3.5, 3.5, 1.0),
+            Material3D { emission: v3(4.0, 4.0, 4.0) })
+    }
+    trace_size(g, s, 48u32, 48u32)?
+}
+
+test "bloodshot.gpu: denoise_passes reduces noise under depth of field and shutter motion" {
+    provide { Host, std.sys.SystemStdio } {
+        let min_ratio = [8.0f64, 10.0f64, 10.0f64, 3.5f64]
+        for kind in 0..4u32 {
+            let r1 = render_denoise_probe(kind, 0u32, 7u64)?
+            let r2 = render_denoise_probe(kind, 0u32, 19u64)?
+            let d1 = render_denoise_probe(kind, 3u32, 7u64)?
+            let d2 = render_denoise_probe(kind, 3u32, 19u64)?
+            let nr = parity_rmse_roi(r1.view_of(), r2.view_of(), 48u64, 8u64)
+            let nd = parity_rmse_roi(d1.view_of(), d2.view_of(), 48u64, 8u64)
+            let ratio = nr / nd
+            std.sys.Stdio.eprintln("denoise kind=$kind raw=$nr den=$nd ratio=$ratio")
+            assert ratio > min_ratio[kind.to_u64()]
+        }
+    }
+}
+
+priv fn render_probe_floor(x: f32, iters: u32) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let grid = ProbeGrid3D {
+        origin: v3(-2.0, 0.2, -2.0), spacing: 1.0
+        width: 5u32, height: 3u32, depth: 5u32, iterations: iters
+    }
+    s.begin(Camera3D { eye: v3(x, 3.0, 2.0), target: v3(x, 0.0, 0.0), focus_distance: 3.6, fov_y_deg: 2.0 },
+        Trace3D {
+            sample_key: .Some(13u64), spp: 32u32, bounces: 2u32
+            probes: grid, firefly_limit: 0.0, environment: v3(0.6, 0.7, 0.9)
+        })
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(60.0, 60.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0, base_ior: 1.0 })
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of())
+}
+
+test "bloodshot.gpu: surfaces outside ProbeGrid3D fall back to path-traced sky light" {
+    provide { Host, std.sys.SystemStdio } {
+        let ref_out = render_probe_floor(8.0, 0u32)?
+        let inside = render_probe_floor(0.0, 2u32)?
+        let mid = render_probe_floor(3.0, 2u32)?
+        let outside = render_probe_floor(8.0, 2u32)?
+        std.sys.Stdio.eprintln("probe floor: ref=${ref_out.z} in=${inside.z} mid=${mid.z} out=${outside.z}")
+        assert ref_out.z > 0.5
+        assert inside.z > ref_out.z * 0.75
+        assert mid.z > ref_out.z * 0.75
+        assert std.f32.abs(outside.z - ref_out.z) < ref_out.z * 0.12
+    }
+}
+
+priv fn render_sun_with_far_panel(with_panel: bool) -> (f32, f64) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 3.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 5.0, fov_y_deg: 2.0 },
+        Trace3D { sample_key: .Some(29u64), spp: 16u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0),
+        Material3D { albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0 })
+    s.directional(panel, v3(0.0, -1.0, 0.0), 0.267, v3(2.0, 2.0, 2.0))
+    if with_panel {
+        // 20x20 m panel at 100 m off-axis (does not occlude the overhead sun),
+        // contributing ~1% of the sun's irradiance.
+        s.studio_light(panel, v3(60.0, 80.0, 0.0), v3(16.0, -12.0, 0.0), v3(0.0, 0.0, 20.0), v3(0.625, 0.625, 0.625))
+    }
+    let px = trace_size(g, s, 16u32, 16u32)?
+    (parity_mean_rgb(px.view_of()).x, parity_rel_std_r(px.view_of()))
+}
+
+test "bloodshot.gpu: large dim distant fill panel does not starve sunlit floor at 16 spp" {
+    provide { Host, std.sys.SystemStdio } {
+        let (base_mean, base_cv) = render_sun_with_far_panel(false)?
+        let (fill_mean, fill_cv) = render_sun_with_far_panel(true)?
+        std.sys.Stdio.eprintln("sun+panel: base=($base_mean, cv=$base_cv) fill=($fill_mean, cv=$fill_cv)")
+        assert base_mean > 0.2
+        assert std.f32.abs(fill_mean - base_mean * 1.01) < base_mean * 0.05
+        assert fill_cv < 0.06
+    }
+}
+
+priv fn render_mist_in_fog(dist: f32, with_wall: bool) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let fog = Fog { density: 0.15, color: v3(0.2, 0.5, 0.8) }
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -dist), focus_distance: dist, fov_y_deg: 0.5 },
+        Trace3D { sample_key: .Some(43u64), spp: 8u32, bounces: 1u32, firefly_limit: 0.0, fog })
+    let puff = Mist3D { extinction: v3(30.0, 30.0, 30.0), source: v3(0.9, 0.1, 0.1) }
+    s.mist(panel, Transform3D.at(v3(0.0, 0.0, -dist)).scaled(2.0, 2.0, 0.5), puff)
+    if with_wall {
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -30.0)).scaled(40.0, 40.0, 1.0),
+            Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0 })
+    }
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of())
+}
+
+priv fn render_shaft_with_mist(mist_z: f32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let air = Air3D {
+        bounds: .Some(AirBox3D { center: v3(0.0, 0.0, -6.0), half_size: v3(2.0, 2.0, 1.0), feather: 0.0 })
+        sigma_s: 0.3, sigma_a: 0.0, g: 0.0, distance: 20.0, steps: 16u32
+    }
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -6.0), focus_distance: 6.0, fov_y_deg: 1.0 },
+        Trace3D { sample_key: .Some(51u64), spp: 4u32, bounces: 1u32, firefly_limit: 0.0, air })
+    if mist_z < 0.0 {
+        let dark_puff = Mist3D { extinction: v3(30.0, 30.0, 30.0), source: v3(0.0, 0.0, 0.0) }
+        s.mist(panel, Transform3D.at(v3(0.0, 0.0, mist_z)).scaled(2.0, 2.0, 0.5), dark_puff)
+    }
+    s.point_light(panel, PointLight3D {
+        position: v3(2.0, 0.0, -6.0), softening2: 0.25
+        intensity: v3(40.0, 40.0, 40.0), scatter: 1.0
+    })
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of()).x
+}
+
+test "bloodshot.gpu: Mist3D receives analytic Fog attenuation and in-scatter" {
+    provide { Host, std.sys.SystemStdio } {
+        let near = render_mist_in_fog(2.0, true)?
+        let far_wall = render_mist_in_fog(20.0, true)?
+        let far_sky = render_mist_in_fog(20.0, false)?
+        std.sys.Stdio.eprintln("mist fog: near=(${near.x},${near.z}) far_wall=(${far_wall.x},${far_wall.z}) far_sky=(${far_sky.x},${far_sky.z})")
+        // At 2 m fog opacity is ~0.26 (mostly red mist); at 20 m it is ~0.95 (mostly blue fog).
+        assert near.x > 0.6 && near.z < 0.4
+        assert far_wall.x < 0.30 && far_wall.z > 0.70
+        assert far_sky.x < 0.30 && far_sky.z > 0.70
+    }
+}
+
+test "bloodshot.gpu: opaque Mist3D occludes Air3D light shafts behind it" {
+    provide { Host, std.sys.SystemStdio } {
+        let open_shaft = render_shaft_with_mist(0.0)?
+        let blocked_shaft = render_shaft_with_mist(-2.0)?
+        let behind_shaft = render_shaft_with_mist(-10.0)?
+        std.sys.Stdio.eprintln("mist shaft: open=$open_shaft blocked=$blocked_shaft mist_behind=$behind_shaft")
+        assert open_shaft > 0.1
+        assert blocked_shaft < open_shaft * 0.01
+        assert std.f32.abs(behind_shaft - open_shaft) < open_shaft * 0.02
+    }
+}
+
+priv fn render_fog_through(kind: u32, fog: Fog) -> V3 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 0.1), 0.0))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -20.0), focus_distance: 20.0, fov_y_deg: 0.5 },
+        Trace3D { sample_key: .Some(67u64), spp: 32u32, bounces: 6u32, firefly_limit: 0.0, fog: fog.clone() })
+    let dark = Material3D { albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, base_ior: 1.0 }
+    if kind == 4u32 {
+        // Mirror at z = -2 reflecting back to a dark wall at z = +16 (2 + 18 = 20 m total).
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 0.01 })
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 16.0)).yaw(std.f32.PI).scaled(40.0, 40.0, 1.0), dark)
+    } else {
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -20.0)).scaled(40.0, 40.0, 1.0), dark)
+        if kind == 1u32 {
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(4.0, 4.0, 1.0),
+                Material3D { ior: 1.001, roughness: 0.0, thin_thickness: 0.004 })
+        } else if kind == 2u32 {
+            s.instance(slab, Transform3D.at(v3(0.0, 0.0, -2.0)),
+                Material3D { ior: 1.001, roughness: 0.0 })
+        } else if kind == 3u32 {
+            s.optical_shell(slab, Transform3D.at(v3(0.0, 0.0, -2.0)),
+                Material3D { ior: 1.001, roughness: 0.0 }, 0.1)
+        }
+    }
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of())
+}
+
+test "bloodshot.gpu: analytic Fog continues through thin, solid, and optical_shell glass and mirrors" {
+    provide { Host, std.sys.SystemStdio } {
+        let col = v3(0.4, 0.5, 0.7)
+        let fog = Fog { density: 0.2, color: col }
+        let direct = render_fog_through(0u32, fog)?
+        let thin = render_fog_through(1u32, fog)?
+        let solid = render_fog_through(2u32, fog)?
+        let shell = render_fog_through(3u32, fog)?
+        let mirror = render_fog_through(4u32, fog)?
+        std.sys.Stdio.eprintln("fog: direct=${direct.z} thin=${thin.z} solid=${solid.z} shell=${shell.z} mirror=${mirror.z}")
+        assert direct.z > 0.65
+        assert std.f32.abs(thin.z - direct.z) < 0.03
+        assert std.f32.abs(solid.z - direct.z) < 0.03
+        assert std.f32.abs(shell.z - direct.z) < 0.03
+        assert std.f32.abs(mirror.z - direct.z) < 0.05
+
+        // start_m and max_opacity stay cumulative across the glass boundary.
+        let capped = Fog { density: 0.2, start_m: 5.0, max_opacity: 0.5, color: col }
+        let cap_direct = render_fog_through(0u32, capped)?
+        let cap_thin = render_fog_through(1u32, capped)?
+        assert std.f32.abs(cap_direct.z - col.z * 0.5) < 0.01
+        assert std.f32.abs(cap_thin.z - cap_direct.z) < 0.02
+    }
+}
+
+priv fn render_dispersive_caustic(filtered: bool) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(12.0, 0.2, 12.0), 0.0))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.5, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.06, fov_y_deg: 10.0 },
+        Trace3D {
+            sample_key: .Some(83u64), spp: 64u32, bounces: 6u32
+            denoise_passes: if filtered { 1u32 } else { 0u32 }
+            firefly_limit: if filtered { 1000.0f32 } else { 0.0f32 }
+        })
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    // Dispersive slab blocks clear-shadow NEE rays, so the caustic path owns the light.
+    s.instance(slab, Transform3D.at(v3(0.0, 1.2, 0.0)),
+        Material3D { ior: 1.5, dispersion: 0.004, transmission: 1.0, roughness: 0.0 })
+    s.studio_light(panel, v3(0.0, 2.0, 0.0), v3(10.0, 0.0, 0.0), v3(0.0, 0.0, 10.0), v3(2.0, 2.0, 2.0))
+    let px = trace_size(g, s, 8u32, 8u32)?
+    let m = parity_mean_rgb(px.view_of())
+    (m.x + m.y + m.z) / 3.0
+}
+
+test "bloodshot.gpu: dispersive caustics survive filtered clear-shadow mode" {
+    provide { Host, std.sys.SystemStdio } {
+        let raw = render_dispersive_caustic(false)?
+        let filtered = render_dispersive_caustic(true)?
+        std.sys.Stdio.eprintln("dispersive caustic: raw=$raw filtered=$filtered")
+        assert raw > 0.5
+        assert std.f32.abs(filtered - raw) < raw * 0.20
+    }
+}
+
+priv fn render_false_boundary_mis(with_nested: bool) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let outer = g.add(Mesh3D.slab(v3(12.0, 4.0, 10.0), 0.0))
+    let inner = g.add(Mesh3D.slab(v3(10.0, 4.5, 7.0), 0.0))
+    let s = Scene3D {}
+    // Eye ray enters outer (z=4), then inner (z=2), and hits the matte floor inside both.
+    // Upward rays exit outer's top face (y=3.0) as a false boundary 0.05 m below the light.
+    s.begin(Camera3D { eye: v3(0.0, 0.5, 5.0), target: v3(0.0, 0.0, 0.0), focus_distance: 5.02, fov_y_deg: 5.0 },
+        Trace3D { sample_key: .Some(97u64), spp: 64u32, bounces: 6u32, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(10.0, 10.0, 1.0),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    if with_nested {
+        let clear = Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.001, transmission: 1.0
+            roughness: 0.0, transparent_shadows: true
+        }
+        s.instance(outer, Transform3D.at(v3(0.0, 1.0, -1.0)), clear)
+        s.instance(inner, Transform3D.at(v3(0.0, 1.75, -1.5)), clear)
+    }
+    s.studio_light(panel, v3(0.0, 3.05, 0.0), v3(2.0, 0.0, 0.0), v3(0.0, 0.0, 2.0), v3(10.0, 10.0, 10.0))
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of()).x
+}
+
+test "bloodshot.gpu: false-boundary exit keeps accumulated MIS distance" {
+    provide { Host, std.sys.SystemStdio } {
+        let bare = render_false_boundary_mis(false)?
+        let nested = render_false_boundary_mis(true)?
+        std.sys.Stdio.eprintln("false-boundary mis: bare=$bare nested=$nested")
+        assert bare > 0.5
+        assert std.f32.abs(nested - bare) < bare * 0.15
+    }
+}
+
+priv fn render_star_thin_wall_mis(glass_y: f32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ball = g.add(Mesh3D.sphere(1.0, 3))
+    let s = Scene3D {}
+    s.begin(Camera3D { eye: v3(0.0, 0.1, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 5.0 },
+        Trace3D { sample_key: .Some(113u64), spp: 128u32, bounces: 4u32, firefly_limit: 0.0 })
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(10.0, 10.0, 1.0),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    // Near-index-matched thin wall above the camera advances r.o and last_dist without
+    // changing the star's solid angle from the floor shading point.
+    s.instance(panel, Transform3D.at(v3(0.0, glass_y, 0.0)).pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0),
+        Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.001, thin_thickness: 0.001
+            transmission: 1.0, roughness: 0.0, transparent_shadows: true
+        })
+    s.star(ball, v3(0.0, 4.0, 0.0), Stellar3D { radius: 1.5, radiance: v3(10.0, 10.0, 10.0) })
+    let px = trace_size(g, s, 8u32, 8u32)?
+    parity_mean_rgb(px.view_of()).x
+}
+
+test "bloodshot.gpu: star MIS solid angle uses shading origin across thin-wall glass" {
+    provide { Host, std.sys.SystemStdio } {
+        let near = render_star_thin_wall_mis(0.2)?
+        let far = render_star_thin_wall_mis(2.48)?
+        std.sys.Stdio.eprintln("star mis: near=$near far=$far")
+        let tol = if near * 0.15 > 0.02 { near * 0.15 } else { 0.02f32 }
+        assert near > 0.01
+        assert std.f32.abs(far - near) < tol
+    }
+}
+
+priv fn trace_denoise_env_sample(passes: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 20.0 },
+        Trace3D {
+            sample_key: .Some(131u64), spp: 4u32, bounces: 2u32
+            denoise_passes: passes, firefly_limit: 0.0
+        },
+    )
+    s.instance(panel, Transform3D {}.scaled(10.0, 10.0, 1.0),
+        Material3D { albedo: v3(0.6, 0.6, 0.6), roughness: 0.9, base_ior: 1.0 })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 6.0)).yaw(std.f32.PI).scaled(3.5, 3.5, 1.0),
+        Material3D { emission: v3(4.0, 4.0, 4.0) })
+    trace_size(g, s, 8u32, 8u32)?
+}
+
+priv fn run_denoise_env_child(role: str, out_path: str)
+    needs { Host, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if role == "oidn" {
+        for passes in [2u32, 0u32] {
+            let rejected = try {
+                let _ = trace_denoise_env_sample(passes)?
+                false
+            } catch {
+                Error { detail, .. } => {
+                    std.sys.Stdio.eprintln("denoise=oidn passes=$passes err=$detail")
+                    detail.contains("BLOODSHOT_DENOISE=oidn") && detail.contains("not supported")
+                }
+            }
+            if !rejected {
+                fail err(ErrorKind.Host, "expected BLOODSHOT_DENOISE=oidn rejection at denoise_passes=$passes")
+            }
+        }
+        return
+    }
+    let px = trace_denoise_env_sample(2u32)?
+    let raw: Vec<u8> = Vec.with_capacity(px.len() * 4u64)
+    for i in 0..px.len() {
+        let bits = std.f32.to_bits(px[i])
+        for s in 0..4u32 { raw.push(((bits >> (s * 8u32)) & 0xffu32).to_u8()) }
+    }
+    std.sys.Fs.write(out_path, raw)?
+}
+
+priv fn spawn_denoise_env_child(role: str, mode: Option<str>, out_path: str)
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_DENOISE_TEST_ROLE", role.clone()),
+        ("BLOODSHOT_DENOISE_TEST_OUT", out_path.clone()),
+    ]
+    if mode is .Some(v) { pairs.push(("BLOODSHOT_DENOISE", v.clone())) }
+    let out = reexec_self_with_env(
+        ["BLOODSHOT_DENOISE", "BLOODSHOT_OIDN_LIB", "BLOODSHOT_DENOISE_TEST_ROLE", "BLOODSHOT_DENOISE_TEST_OUT"],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let m = "denoise env child '$role' failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln(m)
+        fail err(ErrorKind.Host, m)
+    }
+}
+
+test "bloodshot.gpu: BLOODSHOT_DENOISE=oidn is rejected off macOS while unset, auto, and atrous match" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let role = std.sys.Env.var("BLOODSHOT_DENOISE_TEST_ROLE") ?? ""
+        if role.len() > 0 {
+            let out_path = std.sys.Env.var("BLOODSHOT_DENOISE_TEST_OUT") ?? ""
+            run_denoise_env_child(role, out_path)?
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("denoise-env")
+        let dir = "target/denoise_env_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false } }
+
+        spawn_denoise_env_child("oidn", .Some("oidn"), "")?
+        spawn_denoise_env_child("unset", .None, "$dir/unset.bin")?
+        spawn_denoise_env_child("empty", .Some(""), "$dir/empty.bin")?
+        spawn_denoise_env_child("auto", .Some("auto"), "$dir/auto.bin")?
+        spawn_denoise_env_child("atrous", .Some("atrous"), "$dir/atrous.bin")?
+
+        let b_unset = std.sys.Fs.read("$dir/unset.bin")?
+        assert b_unset.len() == 8u64 * 8u64 * 4u64 * 4u64
+        for tag in ["empty", "auto", "atrous"] {
+            let b_cur = std.sys.Fs.read("$dir/$tag.bin")?
+            assert std.bytes.eq(b_unset.view_of(), b_cur.view_of())
+        }
+    }
+}
+
+priv fn render_clear_shadow_with_decoy(kind: u32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(12.0, 0.2, 12.0), 0.0))
+    let s = Scene3D {}
+    // Filtered multi-bounce mode enables clear_shadow when glass is present and
+    // no refractive draw is dispersive; a point light cannot be hit by BSDF rays,
+    // so floor radiance directly reports whether clear_shadow stayed active.
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.5, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.06, fov_y_deg: 10.0 },
+        Trace3D {
+            sample_key: .Some(149u64), spp: 8u32, bounces: 4u32
+            denoise_passes: 1u32, firefly_limit: 1000.0
+        },
+    )
+    s.instance(panel, Transform3D {}.pitch(-std.f32.PI * 0.5).scaled(20.0, 20.0, 1.0),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), roughness: 1.0, base_ior: 1.0 })
+    s.instance(slab, Transform3D.at(v3(0.0, 1.2, 0.0)),
+        Material3D { albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0 })
+    s.point_light(panel, PointLight3D {
+        position: v3(0.0, 2.0, 0.0), softening2: 0.01
+        intensity: v3(20.0, 20.0, 20.0)
+    })
+    // Unrelated decoy far below the floor so it never intercepts camera or shadow rays.
+    // kind: 0 = none, 1 = opaque mesh (ior 0), 2 = opaque mesh (ior 1),
+    //       3 = opaque sphere cloud (ior 0), 4 = opaque sphere cloud (ior 1),
+    //       5 = refractive mesh (ior 1.5), 6 = refractive sphere cloud (ior 1.5).
+    if kind >= 1u32 {
+        let ior = if kind == 1u32 || kind == 3u32 {
+            0.0f32
+        } else if kind == 2u32 || kind == 4u32 {
+            1.0f32
+        } else {
+            1.5f32
+        }
+        let mat = if ior > 1.0 {
+            Material3D { albedo: v3(1.0, 1.0, 1.0), ior, dispersion: 0.02, transmission: 1.0, roughness: 0.0 }
+        } else {
+            Material3D { albedo: v3(0.5, 0.5, 0.5), ior, dispersion: 0.02, roughness: 0.8 }
+        }
+        if kind == 1u32 || kind == 2u32 || kind == 5u32 {
+            s.instance(slab, Transform3D.at(v3(0.0, -50.0, 0.0)), mat)
+        } else {
+            let cloud = SphereCloud3D {}
+            cloud.push(v3(0.0, -50.0, 0.0), 0.25)
+            s.sphere_cloud(cloud, Transform3D {}, mat)
+        }
+    }
+    let px = trace_size(g, s, 8u32, 8u32)?
+    let m = parity_mean_rgb(px.view_of())
+    (m.x + m.y + m.z) / 3.0
+}
+
+test "bloodshot.gpu: non-refractive dispersion does not disable clear_shadow for unrelated glass" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        if ensure_cpu_trace_child("dispersion gate")? { return }
+    }
+    provide { Host, std.sys.SystemStdio } {
+        let base = render_clear_shadow_with_decoy(0u32)?
+        let mesh_ior0 = render_clear_shadow_with_decoy(1u32)?
+        let mesh_ior1 = render_clear_shadow_with_decoy(2u32)?
+        let cloud_ior0 = render_clear_shadow_with_decoy(3u32)?
+        let cloud_ior1 = render_clear_shadow_with_decoy(4u32)?
+        let mesh_refr = render_clear_shadow_with_decoy(5u32)?
+        let cloud_refr = render_clear_shadow_with_decoy(6u32)?
+        std.sys.Stdio.eprintln(
+            "dispersion gate: base=$base mesh0=$mesh_ior0 mesh1=$mesh_ior1 cloud0=$cloud_ior0 cloud1=$cloud_ior1 mesh_refr=$mesh_refr cloud_refr=$cloud_refr",
+        )
+        assert base > 0.5
+        assert std.f32.abs(mesh_ior0 - base) < base * 0.02
+        assert std.f32.abs(mesh_ior1 - base) < base * 0.02
+        assert std.f32.abs(cloud_ior0 - base) < base * 0.02
+        assert std.f32.abs(cloud_ior1 - base) < base * 0.02
+        assert mesh_refr < base * 0.01
+        assert cloud_refr < base * 0.01
+    }
+}
+
+test "bloodshot.gpu: mixed dispersive and non-dispersive glass disables clear_shadow on active backend" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let base = render_clear_shadow_with_decoy(0u32)?
+        let mesh_ior0 = render_clear_shadow_with_decoy(1u32)?
+        let mesh_ior1 = render_clear_shadow_with_decoy(2u32)?
+        let mesh_refr = render_clear_shadow_with_decoy(5u32)?
+        std.sys.Stdio.eprintln(
+            "dispersion mesh gate: base=$base mesh0=$mesh_ior0 mesh1=$mesh_ior1 mesh_refr=$mesh_refr",
+        )
+        assert base > 0.5
+        assert std.f32.abs(mesh_ior0 - base) < base * 0.02
+        assert std.f32.abs(mesh_ior1 - base) < base * 0.02
+        assert mesh_refr < base * 0.01
+    }
+}
+
+priv fn wide_region_scene(spp: u32, bounces: u32) -> (Geometry3D, Scene3D) {
+    let g = Geometry3D {}
+    let sphere = g.add(Mesh3D.sphere(0.55, 2))
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.8, 3.8), target: v3(0.0, 0.0, 0.0), focus_distance: 3.9, fov_y_deg: 45.0 },
+        Trace3D {
+            sample_key: .Some(29u64), spp, bounces, denoise_passes: 0u32
+            firefly_limit: 0.0, environment: v3(0.08, 0.09, 0.12)
+        },
+    )
+    let floor = Transform3D.at(v3(0.0, -0.6, 0.0)).pitch(-std.f32.PI * 0.5).scaled(10.0, 10.0, 1.0)
+    s.instance(panel, floor, Material3D { albedo: v3(0.55, 0.52, 0.48), roughness: 0.8 })
+    s.instance(sphere, Transform3D.at(v3(-0.6, -0.05, 0.0)), Material3D { albedo: v3(0.8, 0.35, 0.25), roughness: 0.35 })
+    s.instance(sphere, Transform3D.at(v3(0.6, -0.05, -0.2)), Material3D { albedo: v3(0.85, 0.78, 0.62), roughness: 0.2, metallic: 0.9 })
+    s.softbox(panel, v3(0.5, 2.4, 1.0), v3(0.8, 0.0, 0.0), v3(0.0, 0.0, 0.8), v3(18.0, 17.0, 15.0))
+    (move g, move s)
+}
+
+priv fn assert_region_matches_full(full: [f32], sub: [f32], w: u32, h: u32, rx: u32, ry: u32, rw: u32, rh: u32) {
+    let wu = w.to_u64()
+    for y in 0..h.to_u64() {
+        let in_y = y >= ry.to_u64() && y < (ry + rh).to_u64()
+        for x in 0..wu {
+            let o = (y * wu + x) * 4u64
+            if in_y && x >= rx.to_u64() && x < (rx + rw).to_u64() {
+                for c in 0..4u64 {
+                    assert std.f32.to_bits(full[o + c]) == std.f32.to_bits(sub[o + c])
+                }
+            } else {
+                assert sub[o] == 0.0 && sub[o + 1] == 0.0 && sub[o + 2] == 0.0 && sub[o + 3] == 0.0
+            }
+        }
+    }
+}
+
+test "bloodshot.gpu: wide 1-row and 2-row CPU trace regions match full-frame row dispatch bit-for-bit" {
+    if std.os.target_os() == 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+        if ensure_cpu_trace_child("wide narrow region")? { return }
+    }
+    provide { Host } {
+        defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        let w = 257u32
+        let h = 36u32
+        // Cover both the 1-bounce direct kernel and the multi-bounce full kernel.
+        for bounces in [1u32, 3u32] {
+            let (g, s) = wide_region_scene(4u32, bounces)
+            Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+            let full = trace_size(g, s, w, h)?
+            for (rx, ry, rw, rh) in [(0u32, 18u32, 257u32, 1u32), (0u32, 17u32, 257u32, 2u32), (17u32, 12u32, 100u32, 1u32), (3u32, 20u32, 64u32, 1u32)] {
+                Host.pathtrace_region(rx, ry, rw, rh)
+                let sub = trace_size(g, s, w, h)?
+                assert_region_matches_full(full.view_of(), sub.view_of(), w, h, rx, ry, rw, rh)
+            }
+            Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+            let after = trace_size(g, s, w, h)?
+            assert_region_matches_full(full.view_of(), after.view_of(), w, h, 0u32, 0u32, w, h)
+        }
+
+        // 1280x1 strip against a 1280x32 row-dispatched frame.
+        let (gw, sw) = wide_region_scene(2u32, 2u32)
+        let full_w = trace_size(gw, sw, 1280u32, 32u32)?
+        Host.pathtrace_region(0u32, 16u32, 1280u32, 1u32)
+        let strip = trace_size(gw, sw, 1280u32, 32u32)?
+        assert_region_matches_full(full_w.view_of(), strip.view_of(), 1280u32, 32u32, 0u32, 16u32, 1280u32, 1u32)
+    }
+}

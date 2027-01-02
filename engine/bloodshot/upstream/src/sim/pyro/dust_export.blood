@@ -1,0 +1,311 @@
+/// World-locked tight-box export and optional energy-matched 3D wavelet-turbulence
+/// upsampling for `DustSim` (`dust.blood`).
+namespace bloodshot
+
+priv fn DustSim.active_box(s: DustSim, thresh: f32, pad: u64) -> Option<(u64, u64, u64, u64, u64, u64)> {
+    let min_x = s.nx
+    let min_y = s.ny
+    let min_z = s.nz
+    let max_x: u64 = 0u64
+    let max_y: u64 = 0u64
+    let max_z: u64 = 0u64
+    let found = false
+    for z in 0u64..s.nz {
+        for y in 0u64..s.ny {
+            for x in 0u64..s.nx {
+                if s.density[dustsim_cidx(s, x, y, z)] > thresh {
+                    if x < min_x { min_x = x }
+                    if y < min_y { min_y = y }
+                    if z < min_z { min_z = z }
+                    if x >= max_x { max_x = x + 1u64 }
+                    if y >= max_y { max_y = y + 1u64 }
+                    if z >= max_z { max_z = z + 1u64 }
+                    found = true
+                }
+            }
+        }
+    }
+    if !found { return .None }
+    let x0 = if min_x > pad { min_x - pad } else { 0u64 }
+    let y0 = if min_y > pad { min_y - pad } else { 0u64 }
+    let z0 = if min_z > pad { min_z - pad } else { 0u64 }
+    let x1 = std.num.min<u64>(max_x + pad, s.nx)
+    let y1 = std.num.min<u64>(max_y + pad, s.ny)
+    let z1 = std.num.min<u64>(max_z + pad, s.nz)
+    .Some((x0, x1, y0, y1, z0, z1))
+}
+
+priv fn DustSim.wavelet_offset(noise: Noise, rx: f32, ry: f32, rz: f32, inv_h: f32, octaves: u32) -> (V3, f32) {
+    let freq = 0.5f32 * inv_h
+    let amp = 1.0f32
+    let dx = 0.0f32
+    let dy = 0.0f32
+    let dz = 0.0f32
+    let wisp = 0.0f32
+    let norm = 0.0f32
+    for o in 0u32..octaves {
+        let px = rx * freq + o.to_f32() * 13.7f32
+        let py = ry * freq + o.to_f32() * 29.3f32
+        let pz = rz * freq + o.to_f32() * 43.1f32
+        let c = noise.curl3(px, py, pz)
+        dx += c.x * amp
+        dy += c.y * amp
+        dz += c.z * amp
+        wisp += noise.perlin3(px + 7.1f32, py - 3.9f32, pz + 11.3f32).value * amp
+        norm += amp
+        freq *= 2.0f32
+        amp *= DUST_KOLMOGOROV_GAIN
+    }
+    let inv_n = if norm > 1.0e-6f32 { 1.0f32 / norm } else { 1.0f32 }
+    (v3(dx * inv_n, dy * inv_n, dz * inv_n), wisp * inv_n)
+}
+
+/// Exports the tight active density sub-box snapped strictly to integer multiples
+/// of the fixed world-space voxel grid, with optional energy-matched 3D wavelet
+/// turbulence upsampling. Returns `.None` when no cell exceeds `options.threshold`.
+pub fn DustSim.export(
+    s: DustSim, options: DustExportOptions = DustExportOptions {},
+) -> Option<DustGrid> fails { Error } {
+    let up = std.num.clamp<u32>(options.upres, 1u32, DUST_MAX_UPRES)
+    let thresh = std.f32.max(dustsim_nonneg(options.threshold, 1.0e-3f32), 0.0f32)
+    let scale = dustsim_nonneg(options.density_scale, 1.0f32)
+    let turb = if std.f32.is_finite(options.turbulence) {
+        std.f32.clamp(options.turbulence, 0.0f32, 2.5f32)
+    } else { 0.0f32 }
+    let oct = std.num.clamp<u32>(options.octaves, 1u32, DUST_MAX_OCTAVES)
+    if scale <= 0.0f32 { return .None }
+    let pad = std.num.min<u32>(options.pad_cells, 16u32).to_u64()
+    let .Some((x0, x1, y0, y1, z0, z1)) = s.active_box(thresh, pad) else { return .None }
+
+    let uk = up.to_u64()
+    let fnx = (x1 - x0) * uk
+    let fny = (y1 - y0) * uk
+    let fnz = (z1 - z0) * uk
+    let cap = VOL3D_MAX_DIM.to_u64()
+    if fnx > cap || fny > cap || fnz > cap {
+        fail err(ErrorKind.BudgetExceeded, "DustSim.export axis ($fnx x $fny x $fnz) exceeds $VOL3D_MAX_DIM")
+    }
+    let total = fnx * fny * fnz
+    if total > MAP_MAX_TEXELS {
+        fail err(ErrorKind.BudgetExceeded, "DustSim.export requires $total voxels (max $MAP_MAX_TEXELS)")
+    }
+
+    let h = s.cell_m.to_f64()
+    let fine_h = h / uk.to_f64()
+    let lo = v3(
+        ((s.origin_ix + x0.to_i64()).to_f64() * h).to_f32(),
+        ((s.origin_iy + y0.to_i64()).to_f64() * h).to_f32(),
+        ((s.origin_iz + z0.to_i64()).to_f64() * h).to_f32(),
+    )
+    let hi = v3(
+        ((s.origin_ix + x1.to_i64()).to_f64() * h).to_f32(),
+        ((s.origin_iy + y1.to_i64()).to_f64() * h).to_f32(),
+        ((s.origin_iz + z1.to_i64()).to_f64() * h).to_f32(),
+    )
+    let out = Vec.filled<f32>(total, 0.0f32)
+    if up == 1u32 && turb <= 0.0f32 {
+        for z in 0u64..fnz {
+            for y in 0u64..fny {
+                for x in 0u64..fnx {
+                    let d = s.density[dustsim_cidx(s, x0 + x, y0 + y, z0 + z)] * scale
+                    out[(z * fny + y) * fnx + x] = std.f32.clamp(d, 0.0f32, 1.0f32)
+                }
+            }
+        }
+        return .Some(DustGrid {
+            nx: fnx.to_u32(), ny: fny.to_u32(), nz: fnz.to_u32(),
+            lo, hi, cell_m: s.cell_m, density: move out,
+        })
+    }
+
+    let energy = if turb > 0.0f32 { dustsim_missing_band_energy(s) } else { [] }
+    let noise = Noise { seed: options.seed ^ 0x517c_c1b7u32 }
+    let inv_h = 1.0f32 / s.cell_m
+    let inv_k = 1.0f32 / up.to_f32()
+    let oy_w = s.origin_iy.to_f64() * h
+    let solid_len = s.solid.len()
+    for fz in 0u64..fnz {
+        let cz = z0 + fz / uk
+        let gz = z0.to_f32() + (fz.to_f32() + 0.5f32) * inv_k - 0.5f32
+        for fy in 0u64..fny {
+            let wy = (oy_w + (y0.to_f64() + (fy.to_f64() + 0.5) / uk.to_f64()) * h).to_f32()
+            let below = match s.floor_y { .Some(fl) => wy < fl, .None => false }
+            if below { continue }
+            let cy = y0 + fy / uk
+            let gy = y0.to_f32() + (fy.to_f32() + 0.5f32) * inv_k - 0.5f32
+            for fx in 0u64..fnx {
+                let cidx = dustsim_cidx(s, x0 + fx / uk, cy, cz)
+                if cidx < solid_len && s.solid[cidx] != 0u8 { continue }
+                let gx = x0.to_f32() + (fx.to_f32() + 0.5f32) * inv_k - 0.5f32
+                let d = s.sample_export_voxel(gx, gy, gz, turb, oct, inv_h, noise, energy.view_of())
+                out[(fz * fny + fy) * fnx + fx] = std.f32.clamp(d * scale, 0.0f32, 1.0f32)
+            }
+        }
+    }
+    .Some(DustGrid {
+        nx: fnx.to_u32(), ny: fny.to_u32(), nz: fnz.to_u32(),
+        lo, hi, cell_m: fine_h.to_f32(), density: move out,
+    })
+}
+
+priv fn DustSim.sample_export_voxel(
+    s: DustSim, gx: f32, gy: f32, gz: f32,
+    turb: f32, oct: u32, inv_h: f32, noise: Noise, energy: [f32],
+) -> f32 {
+    if turb <= 0.0f32 {
+        return dustsim_sample_grid(s.density.view_of(), s.nx, s.ny, s.nz, gx, gy, gz)
+    }
+    let e = dustsim_sample_grid(energy, s.nx, s.ny, s.nz, gx, gy, gz)
+    if e <= 1.0e-5f32 {
+        return dustsim_sample_grid(s.density.view_of(), s.nx, s.ny, s.nz, gx, gy, gz)
+    }
+    let rx = dustsim_sample_grid(s.rest_x.view_of(), s.nx, s.ny, s.nz, gx, gy, gz)
+    let ry = dustsim_sample_grid(s.rest_y.view_of(), s.nx, s.ny, s.nz, gx, gy, gz)
+    let rz = dustsim_sample_grid(s.rest_z.view_of(), s.nx, s.ny, s.nz, gx, gy, gz)
+    let (off, wisp) = DustSim.wavelet_offset(noise, rx, ry, rz, inv_h, oct)
+    let disp = dustsim_clamp_vec(off.mul(turb * e * 0.85f32), 1.25f32)
+    let d = dustsim_sample_grid(s.density.view_of(), s.nx, s.ny, s.nz, gx + disp.x, gy + disp.y, gz + disp.z)
+    if d <= 0.0f32 { return 0.0f32 }
+    // Subtle wispy rim erosion: strongest on thin edges, vanishes in empty air and dense cores.
+    let rim = d / (d + 0.35f32) * (1.0f32 / (1.0f32 + d * 1.8f32))
+    let eroded = d + wisp * turb * e * 0.45f32 * rim
+    if eroded > 0.0f32 && std.f32.is_finite(eroded) { eroded } else { 0.0f32 }
+}
+
+priv fn DustSim.mean_y(s: DustSim) -> f64 {
+    let h = s.cell_m.to_f64()
+    let oy = s.origin_iy.to_f64() * h
+    let total = 0.0f64
+    let sy = 0.0f64
+    for z in 0u64..s.nz {
+        for y in 0u64..s.ny {
+            let wy = oy + (y.to_f64() + 0.5) * h
+            for x in 0u64..s.nx {
+                let d = s.density[dustsim_cidx(s, x, y, z)].to_f64()
+                total += d
+                sy += d * wy
+            }
+        }
+    }
+    if total > 0.0 { sy / total } else { 0.0 }
+}
+
+priv fn DustSim.assert_export_dry_solids(s: DustSim, g: DustGrid, up: u32) {
+    let h = s.cell_m.to_f64()
+    let x0 = (std.f64.round(g.lo.x.to_f64() / h).to_i64() - s.origin_ix).to_u64()
+    let y0 = (std.f64.round(g.lo.y.to_f64() / h).to_i64() - s.origin_iy).to_u64()
+    let z0 = (std.f64.round(g.lo.z.to_f64() / h).to_i64() - s.origin_iz).to_u64()
+    let uk = up.to_u64()
+    let (fnx, fny, fnz) = (g.nx.to_u64(), g.ny.to_u64(), g.nz.to_u64())
+    let (checked_static, checked_dyn) = (0u64, 0u64)
+    let outside_sum = 0.0f64
+    for fz in 0u64..fnz {
+        for fy in 0u64..fny {
+            for fx in 0u64..fnx {
+                let cidx = dustsim_cidx(s, x0 + fx / uk, y0 + fy / uk, z0 + fz / uk)
+                let val = g.density[(fz * fny + fy) * fnx + fx]
+                if s.solid[cidx] != 0u8 {
+                    assert val == 0.0f32
+                    if cidx < s.static_solid.len() && s.static_solid[cidx] != 0u8 {
+                        checked_static += 1u64
+                    } else {
+                        checked_dyn += 1u64
+                    }
+                } else {
+                    outside_sum += val.to_f64()
+                }
+            }
+        }
+    }
+    assert checked_static > 0u64
+    assert checked_dyn > 0u64
+    assert outside_sum > 0.1
+}
+
+test "bloodshot.dust: upres and turbulent export skips static SDF and obstacle solids" {
+    let sim = DustSim.new(DustConfig {
+        bounds: Bounds.new(v3(-0.5, 0.0, -0.5), v3(0.5, 0.8, 0.5)),
+        cell_m: 0.1, settle_m_s2: 0.0, drift_mps: 0.0, drag_per_s: 0.0,
+        vorticity: 0.0, pressure_iters: 12u32, floor_y: .Some(0.0),
+    })?
+    sim.set_solid_sdf(DustSdfSphere { center: v3(-0.2, 0.4, 0.0), radius: 0.15 })
+    let dt = 1.0f32 / 60.0f32
+    let ob = [DustObstacle.Box {
+        center: v3(0.2, 0.4, 0.0), half: v3(0.12, 0.12, 0.12), velocity: v3(-1.5, 0.5, 0.0),
+    }]
+    sim.inject_swept(DustSweep {
+        p0: v3(-0.25, 0.4, 0.0), p1: v3(0.25, 0.4, 0.0),
+        v0: v3(3.0, 2.0, 0.0), v1: v3(-2.0, 3.0, 1.0),
+        r0: 0.28, r1: 0.28, mass_rate: 12.0, dt,
+    })
+    sim.step(dt, ob)
+    sim.step(dt, ob)
+
+    let .Some(up_plain) = sim.export(DustExportOptions { pad_cells: 2u32, upres: 2u32, turbulence: 0.0 })? else {
+        fail err(ErrorKind.Verify, "expected non-empty upres export")
+    }
+    sim.assert_export_dry_solids(up_plain, 2u32)
+
+    let .Some(up_turb) = sim.export(DustExportOptions {
+        pad_cells: 2u32, upres: 2u32, turbulence: 2.0, octaves: 3u32, seed: 7u32,
+    })? else {
+        fail err(ErrorKind.Verify, "expected non-empty turbulent upres export")
+    }
+    sim.assert_export_dry_solids(up_turb, 2u32)
+
+    let .Some(base_turb) = sim.export(DustExportOptions {
+        pad_cells: 2u32, upres: 1u32, turbulence: 2.0, octaves: 3u32, seed: 7u32,
+    })? else {
+        fail err(ErrorKind.Verify, "expected non-empty turbulent export")
+    }
+    sim.assert_export_dry_solids(base_turb, 1u32)
+}
+
+test "bloodshot.dust: Stokes settling sub-cycles at high CFL and conserves mass" {
+    // Exact binary-fraction cell_m (1/8 m) and drift_mps (1 m/s) give 1 substep per call.
+    for (cfl, dt) in [(1.5f32, 0.1875f32), (4.0f32, 0.5f32), (1.5f32, 0.0625f32)] {
+        let sim = DustSim.new(DustConfig {
+            bounds: Bounds.new(v3(0.0, 0.0, 0.0), v3(0.5, 2.5, 0.5)),
+            cell_m: 0.125, settle_m_s2: 0.0, drift_mps: 1.0, drag_per_s: 0.0,
+            decay_per_s: 0.0, vorticity: 0.0, cfl, pressure_iters: 4u32,
+            advect_reflect: false, open_bounds: false, floor_y: .Some(0.0),
+        })?
+        sim.density[dustsim_cidx(sim, 2u64, 15u64, 2u64)] = 1.0f32
+        let m0 = sim.total_mass()
+        let y0 = sim.mean_y()
+        sim.step(dt, [])
+        let m1 = sim.total_mass()
+        let drop = y0 - sim.mean_y()
+        assert std.f64.abs(m1 - m0) <= 1.0e-6 * m0
+        assert std.f64.abs(drop - dt.to_f64()) <= 1.0e-5
+    }
+
+    // Stops cleanly on a solid obstacle and on the floor, including capped huge Courant.
+    let sim = DustSim.new(DustConfig {
+        bounds: Bounds.new(v3(0.0, 0.0, 0.0), v3(0.5, 2.0, 0.5)),
+        cell_m: 0.125, settle_m_s2: 0.0, drift_mps: 1.0, drag_per_s: 0.0,
+        decay_per_s: 0.0, vorticity: 0.0, cfl: 4.0, max_substeps: 1u32,
+        pressure_iters: 4u32, advect_reflect: false, open_bounds: false, floor_y: .Some(0.0),
+    })?
+    let slab = [DustObstacle.Box {
+        center: v3(0.0625, 0.8125, 0.0625), half: v3(0.06, 0.06, 0.06), velocity: v3(0.0, 0.0, 0.0),
+    }]
+    sim.density[dustsim_cidx(sim, 0u64, 10u64, 0u64)] = 1.0f32
+    sim.density[dustsim_cidx(sim, 3u64, 3u64, 3u64)] = 1.0f32
+    let m0 = sim.total_mass()
+    sim.step(1.0f32, slab)
+    assert sim.solid[dustsim_cidx(sim, 0u64, 6u64, 0u64)] != 0u8
+    assert std.f64.abs(sim.total_mass() - m0) <= 1.0e-6 * m0
+    for y in 0u64..7u64 {
+        assert sim.density[dustsim_cidx(sim, 0u64, y, 0u64)] == 0.0f32
+    }
+    assert sim.density[dustsim_cidx(sim, 0u64, 7u64, 0u64)] > 0.99f32
+    assert sim.density[dustsim_cidx(sim, 3u64, 0u64, 3u64)] > 0.99f32
+
+    // Extreme dt exercises the pass-count cap without overflowing or losing mass.
+    sim.step(1.0e6f32, slab)
+    assert std.f64.abs(sim.total_mass() - m0) <= 1.0e-6 * m0
+    assert sim.density[dustsim_cidx(sim, 0u64, 6u64, 0u64)] == 0.0f32
+    assert sim.density[dustsim_cidx(sim, 0u64, 7u64, 0u64)] > 0.9999f32
+    assert sim.density[dustsim_cidx(sim, 3u64, 0u64, 3u64)] > 0.9999f32
+}

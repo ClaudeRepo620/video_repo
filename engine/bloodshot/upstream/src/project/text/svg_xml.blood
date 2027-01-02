@@ -1,0 +1,175 @@
+/// Strict local SVG XML reader adapter for `project svg`.
+///
+/// Delegates UTF-8/BOM decoding, strict XML parsing, deterministic trig, and
+/// numeric/path tokenization to the shared parser in `src/geometry/svg/`,
+/// keeping `project svg`'s strict defaults and `ProjError` fields/messages.
+namespace bloodshot
+
+priv const PROJ_SVG_MAX_BYTES: u64 = 131072
+priv const PROJ_SVG_MAX_NODES: u64 = 128
+priv const PROJ_SVG_MAX_DEPTH: u64 = 16
+priv const PROJ_SVG_MAX_COORD: f64 = 65536.0
+
+pub struct ProjSvgAttr { pub key: str, pub value: str }
+pub struct ProjSvgNode { pub depth: u64, pub tag: str, pub attrs: Vec<ProjSvgAttr> }
+
+@derive(Copy)
+pub struct ProjSvgC { pub re: f64, pub im: f64 }
+@derive(Copy)
+pub struct ProjSvgA { pub kind: u8, pub v: f64, pub c: ProjSvgC }
+pub struct ProjSvgRow { pub op: str, pub pts: Vec<ProjSvgC> }
+pub struct ProjSvgPaint { pub has_fill: bool, pub fill: str, pub has_stroke: bool, pub stroke: str, pub stroke_width: f64 }
+@derive(Copy)
+pub struct ProjSvgXf { pub a: ProjSvgA, pub b: ProjSvgC }
+pub struct ProjSvgState { pub parent: str, pub a: ProjSvgA, pub b: ProjSvgC, pub style: Vec<ProjSvgAttr>, pub opacity: f64 }
+
+priv fn proj_svg_check(ok: bool, message: str) fails { ProjError } {
+    proj_require(ok, "input", message)?
+}
+
+priv fn proj_svg_kv_get(attrs: [ProjSvgAttr], key: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if attrs[i].key == key { return .Some(attrs[i].value.clone()) }
+    }
+    .None
+}
+
+priv fn proj_svg_c(re: f64, im: f64) -> ProjSvgC { ProjSvgC { re, im } }
+priv fn proj_svg_cadd(a: ProjSvgC, b: ProjSvgC) -> ProjSvgC { ProjSvgC { re: a.re + b.re, im: a.im + b.im } }
+priv fn proj_svg_csub(a: ProjSvgC, b: ProjSvgC) -> ProjSvgC { ProjSvgC { re: a.re - b.re, im: a.im - b.im } }
+priv fn proj_svg_cmul(a: ProjSvgC, b: ProjSvgC) -> ProjSvgC {
+    ProjSvgC { re: a.re * b.re - a.im * b.im, im: a.re * b.im + a.im * b.re }
+}
+priv fn proj_svg_cmulf(a: ProjSvgC, f: f64) -> ProjSvgC { ProjSvgC { re: a.re * f, im: a.im * f } }
+priv fn proj_svg_cdivf(a: ProjSvgC, f: f64) -> ProjSvgC { ProjSvgC { re: a.re / f, im: a.im / f } }
+
+priv fn proj_svg_aint(n: i64) -> ProjSvgA { ProjSvgA { kind: 0u8, v: n.to_f64(), c: proj_svg_c(0.0, 0.0) } }
+priv fn proj_svg_anum(x: f64) -> ProjSvgA { ProjSvgA { kind: 1u8, v: x, c: proj_svg_c(0.0, 0.0) } }
+priv fn proj_svg_ac(c: ProjSvgC) -> ProjSvgA { ProjSvgA { kind: 2u8, v: 0.0, c } }
+
+priv fn proj_svg_a_mul(a: ProjSvgA, b: ProjSvgA) -> ProjSvgA {
+    if a.kind == 2u8 && b.kind == 2u8 { return proj_svg_ac(proj_svg_cmul(a.c, b.c)) }
+    if a.kind == 2u8 { return proj_svg_ac(proj_svg_cmulf(a.c, b.v)) }
+    if b.kind == 2u8 { return proj_svg_ac(proj_svg_cmulf(b.c, a.v)) }
+    if a.kind == 0u8 && b.kind == 0u8 { return proj_svg_aint((a.v * b.v).to_i64()) }
+    proj_svg_anum(a.v * b.v)
+}
+
+priv fn proj_svg_a_mul_c(a: ProjSvgA, c: ProjSvgC) -> ProjSvgC {
+    if a.kind == 2u8 { proj_svg_cmul(a.c, c) } else { proj_svg_cmulf(c, a.v) }
+}
+
+priv fn proj_svg_one_minus(u: ProjSvgA) -> ProjSvgA {
+    if u.kind == 0u8 { return proj_svg_aint(1 - u.v.to_i64()) }
+    if u.kind == 1u8 { return proj_svg_anum(1.0 - u.v) }
+    proj_svg_ac(proj_svg_c(1.0 - u.c.re, 0.0 - u.c.im))
+}
+
+priv fn proj_svg_a_abs_f(a: ProjSvgA) -> f64 {
+    if a.kind == 2u8 { hypot_svg(a.c.re, a.c.im) } else { std.f64.abs(a.v) }
+}
+
+priv fn proj_svg_a_abs_json(a: ProjSvgA) -> PJson {
+    if a.kind == 0u8 { PJson.Int(std.f64.abs(a.v).to_i64()) } else { PJson.Float(proj_svg_a_abs_f(a)) }
+}
+
+priv fn proj_svg_a_phase(a: ProjSvgA) -> f64 {
+    if a.kind == 2u8 { atan2_svg(a.c.im, a.c.re) } else { atan2_svg(0.0, a.v) }
+}
+
+priv fn proj_svg_number(s: str) -> f64 fails { ProjError } {
+    try { parse_svg_number(s, PROJ_SVG_MAX_COORD, true)? } catch {
+        Error { detail, .. } => fail proj_problem("invalid", "input", detail)
+    }
+}
+
+priv fn proj_svg_tok_f(v: PJson) -> f64 { pjson_as_f64(v) ?? 0.0 }
+
+/// Tokenize SVG numeric and path-command items using `project svg`'s strict bounds.
+priv fn proj_svg_tokens(text: str, path: bool) -> Vec<PJson> fails { ProjError } {
+    let limit: u64 = if path { 7u64 * PROJ_SVG_PER_PATH } else { 4u64 }
+    let toks = try {
+        tokenize_svg(text, SvgTokenPolicy {
+            is_path: path,
+            allow_arcs: false,
+            max_tokens: limit,
+            max_coord: PROJ_SVG_MAX_COORD,
+            strict_project: true,
+        })?
+    } catch {
+        Error { detail, .. } => fail proj_problem("invalid", "input", detail)
+    }
+    let out: Vec<PJson> = Vec.with_capacity(toks.len())
+    for t in toks {
+        match t {
+            .Cmd { ch } => out.push(PJson.Str(format_svg_cmd_byte(ch)))
+            .Num { value } => out.push(PJson.Float(value))
+        }
+    }
+    out
+}
+
+priv fn proj_svg_complex_args(v: [PJson]) -> ProjSvgC {
+    if v.len() == 0 { return proj_svg_c(0.0, 0.0) }
+    if v.len() == 1 { return proj_svg_c(proj_svg_tok_f(v[0]), 0.0) }
+    proj_svg_c(proj_svg_tok_f(v[0]), proj_svg_tok_f(v[1]))
+}
+
+priv fn proj_svg_complex_slice(v: [PJson], start: u64) -> ProjSvgC {
+    if start >= v.len() { return proj_svg_c(0.0, 0.0) }
+    if start + 1 >= v.len() { return proj_svg_c(proj_svg_tok_f(v[start]), 0.0) }
+    proj_svg_c(proj_svg_tok_f(v[start]), proj_svg_tok_f(v[start + 1]))
+}
+
+/// Read and validate a local SVG file, returning nodes in document order.
+priv fn proj_svg_read(path: str) -> Vec<ProjSvgNode> needs { std.sys.Fs } fails { ProjError } {
+    let is_file = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    proj_svg_check(is_file, "expected a local SVG file")?
+    let fd = try { std.sys.Fs.open(path, .Read)? } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot read SVG file")
+    }
+    defer std.sys.close_quiet(move fd)
+    let data = std.bytes.Bytes.with_capacity(PROJ_SVG_MAX_BYTES + 1)
+    try {
+        let size = std.sys.Fs.stat_fd(fd)?.len
+        proj_svg_check(size > 0 && size <= PROJ_SVG_MAX_BYTES, "expected 1..${PROJ_SVG_MAX_BYTES} bytes")?
+        let n = std.sys.Fs.read_at(fd, 0, size + 1, mut data)?
+        proj_svg_check(n == size, "SVG file changed while reading")?
+    } catch {
+        std.sys.IoError { .. } => fail proj_failed("cannot read SVG file")
+        _ => ?
+    }
+    let policy = SvgXmlPolicy {
+        max_bytes: PROJ_SVG_MAX_BYTES,
+        max_nodes: PROJ_SVG_MAX_NODES,
+        max_depth: PROJ_SVG_MAX_DEPTH,
+        strict_project: true,
+    }
+    let raw_nodes = try { parse_svg_xml_bytes(data.view_of(), policy)? } catch {
+        Error { detail, .. } => fail proj_problem("invalid", "input", detail)
+    }
+    let nodes: Vec<ProjSvgNode> = Vec.with_capacity(raw_nodes.len())
+    for rn in mut raw_nodes {
+        if find_svg_attr(rn.attrs.view_of(), "style") is .Some(style) {
+            try { apply_svg_inline_style(mut rn.attrs, style, true)? } catch {
+                Error { detail, .. } => fail proj_problem("invalid", "input", detail)
+            }
+        }
+        let attrs: Vec<ProjSvgAttr> = Vec.with_capacity(rn.attrs.len())
+        for j in 0..rn.attrs.len() {
+            let key = rn.attrs[j].key
+            let value = strip_svg_space(rn.attrs[j].value)
+            let length = key == "width" || key == "height" || key == "stroke-width"
+                || key == "x" || key == "y" || key == "cx" || key == "cy" || key == "r" || key == "rx" || key == "ry"
+            if length && value.ends_with("px") { value = value[0..value.len() - 2].clone() }
+            attrs.push(ProjSvgAttr { key: key.clone(), value })
+        }
+        nodes.push(ProjSvgNode { depth: rn.depth, tag: rn.tag.clone(), attrs: move attrs })
+    }
+    nodes
+}

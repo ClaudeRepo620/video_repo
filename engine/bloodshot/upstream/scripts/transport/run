@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Standalone wrapper for the Blood Linux Scene3D transport bench (`tools/transport`).
+# Rebuilds `target/bloodshot-transport` only when missing or older than `tools/transport/*.{blood,c}`.
+# Needs no `pkg/` or film build (requires clang, libpng, and WGPU_HOME at runtime).
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+BIN_SUFFIX=""
+
+# shellcheck source=scripts/resolve-blood.sh
+source "$ROOT/scripts/resolve-blood.sh"
+# shellcheck source=scripts/lib/build.sh
+source "$ROOT/scripts/lib/build.sh"
+
+BIN="$ROOT/target/bloodshot-transport"
+if bs_launcher_stale "$BIN" "$ROOT"/tools/transport/*.blood "$ROOT"/tools/transport/*.c; then
+  bs_build_launcher transport bloodshot-transport "$ROOT/tools/transport" transport.main
+fi
+
+export BLOODSHOT_ROOT="$ROOT"
+exec "$BIN" "$@"

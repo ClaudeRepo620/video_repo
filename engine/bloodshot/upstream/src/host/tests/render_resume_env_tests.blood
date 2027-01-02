@@ -1,0 +1,565 @@
+/// Hermetic tests ensuring `--resume` records and validates pixel-affecting renderer
+/// environment overrides (`BLOODSHOT_*`) for both `--stills` and `--render`.
+namespace bloodshot
+
+priv layer FakeResumeEnv(entries: str): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        let prefix = "$name="
+        let found: Option<str> = .None
+        for line in entries.split("\n") {
+            if line.starts_with(prefix) {
+                found = .Some(line[prefix.len()..line.len()].clone())
+            }
+        }
+        found
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+@derive(Copy)
+priv struct EnvResumePose {
+    priv min_allowed_frame: u64
+}
+
+impl Painter for EnvResumePose {
+    fn draw(r: EnvResumePose, s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        // Fails immediately if an already-staged frame is re-drawn or a mismatch draws.
+        assert s.frame >= r.min_allowed_frame
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2673b8u32, 1.0)) })
+        let root = v.open_stack("env-resume", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+    }
+}
+
+priv fn construct_resume_scene(min_allowed_frame: u64) -> Scene<EnvResumePose> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(32u32)
+        height_px: EvenPx(32u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(4, spec.fps)
+    Scene<EnvResumePose> {
+        title: "EnvResume"
+        spec
+        duration_ns: dur
+        rig: EnvResumePose { min_allowed_frame }
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+priv fn accept_no_controls(mut _p: FilmParams) -> Result<u64, Error> { .Ok(0) }
+priv fn scene_allow_all(_unused: u64) -> Result<Scene<EnvResumePose>, Error> { .Ok(construct_resume_scene(0)) }
+priv fn scene_allow_from_one(_unused: u64) -> Result<Scene<EnvResumePose>, Error> { .Ok(construct_resume_scene(1)) }
+priv fn scene_allow_from_two(_unused: u64) -> Result<Scene<EnvResumePose>, Error> { .Ok(construct_resume_scene(2)) }
+priv fn scene_forbid_draw(_unused: u64) -> Result<Scene<EnvResumePose>, Error> { .Ok(construct_resume_scene(999)) }
+
+priv fn invoke_with_env(
+    args: Vec<str>,
+    entries: str,
+    build: fn(u64) -> Result<Scene<EnvResumePose>, Error>,
+) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = provide { FakeResumeEnv(entries) } {
+        run_parametric_cli(args, accept_no_controls, build)
+    }
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, out, err_txt)
+}
+
+priv fn legacy_v2_stamp_json(kind: str, end_frame: u64) -> str {
+    let s = "{\"version\":2,\"kind\":\"$kind\",\"width\":32,\"height\":32,\"fps\":10,"
+    s.push("\"start_frame\":0,\"end_frame\":$end_frame,\"scale\":1,\"deep\":false,")
+    s.push("\"trace_detail\":1,\"temporal_merge\":0,\"temporal_loop\":false,")
+    s.push("\"transparent\":false,\"straight\":false,\"shutter_deg\":0,")
+    s.push("\"shutter_mode\":\"fixed:1\",\"shutter_kernel\":\"hann\",\"dither\":true,")
+    s.push("\"negative\":false,\"views\":\"\",\"params\":{}}")
+    s
+}
+
+priv fn assert_stills_env_rejected(
+    dir: str,
+    initial_env: str,
+    changed_env: str,
+    expected_var: str,
+) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { std.sys.IoError } {
+    let (rc0, _, err0) = invoke_with_env(
+        ["--stills", dir.clone(), "--at", "f0", "--resume", "--json"],
+        initial_env,
+        scene_allow_all,
+    )
+    assert rc0 == 0u8 && err0.is_empty()
+    let f0_before = std.sys.Fs.read("$dir/f0.png")?
+    let stamp_before = std.sys.Fs.read("$dir/.resume.json")?
+
+    let (rc1, _, err1) = invoke_with_env(
+        ["--stills", dir.clone(), "--at", "f0,f1", "--resume", "--json"],
+        changed_env,
+        scene_forbid_draw,
+    )
+    assert rc1 == 1u8
+    assert err1.contains("settings do not match") && err1.contains("env") && err1.contains(expected_var)
+    assert std.sys.Fs.read("$dir/f0.png")? == f0_before
+    assert std.sys.Fs.read("$dir/.resume.json")? == stamp_before
+    assert !std.sys.Fs.exists("$dir/f1.png")?
+}
+
+priv fn seed_render_stage(
+    root: str,
+    name: str,
+    initial_env: str,
+    staged_png: Vec<u8>,
+) -> (str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { std.sys.IoError, std.Malformed } {
+    let seed_dir = "$root/seed-$name"
+    let (rc, _, err_txt) = invoke_with_env(
+        ["--stills", seed_dir.clone(), "--at", "f0", "--resume"],
+        initial_env,
+        scene_allow_all,
+    )
+    assert rc == 0u8 && err_txt.is_empty()
+    let stills_meta = std.sys.Fs.read_text("$seed_dir/.resume.json")?
+    let render_meta = stills_meta.replace("\"kind\":\"stills\"", "\"kind\":\"render\"").replace("\"end_frame\":0", "\"end_frame\":4")
+    let out_mp4 = "$root/$name.mp4"
+    let stage_dir = resume_stage_dir(out_mp4)
+    std.sys.Fs.make_dir_all(stage_dir)?
+    std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+    std.sys.Fs.write(resume_frame_path(stage_dir, 0), staged_png)?
+    std.sys.Fs.write(resume_frame_path(stage_dir, 1), staged_png)?
+    (out_mp4, stage_dir)
+}
+
+test "bloodshot.capture: --stills --resume rejects changed renderer env overrides and ignores non-pixel vars" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-stills-env")
+        let root = "target/resume-stills-env-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        assert_stills_env_rejected("$root/spp-change", "BLOODSHOT_SPP=2", "BLOODSHOT_SPP=32", "BLOODSHOT_SPP")?
+        assert_stills_env_rejected("$root/spp-unset", "", "BLOODSHOT_SPP=32", "BLOODSHOT_SPP")?
+        assert_stills_env_rejected("$root/bounces", "BLOODSHOT_BOUNCES=1", "BLOODSHOT_BOUNCES=5", "BLOODSHOT_BOUNCES")?
+        assert_stills_env_rejected("$root/adaptive", "BLOODSHOT_ADAPTIVE_ERROR=0", "BLOODSHOT_ADAPTIVE_ERROR=0.05", "BLOODSHOT_ADAPTIVE_ERROR")?
+        assert_stills_env_rejected("$root/adaptive-zero", "", "BLOODSHOT_ADAPTIVE_ERROR=0", "BLOODSHOT_ADAPTIVE_ERROR")?
+        assert_stills_env_rejected("$root/denoise", "", "BLOODSHOT_DENOISE=oidn", "BLOODSHOT_DENOISE")?
+
+        // Matching override, empty-string == unset, and non-pixel operational vars all resume cleanly.
+        let ok_dir = "$root/spp-change"
+        let f0_before = std.sys.Fs.read("$ok_dir/f0.png")?
+        let (rc_ok, out_ok, _) = invoke_with_env(
+            ["--stills", ok_dir.clone(), "--at", "f0,f1", "--resume"],
+            "BLOODSHOT_SPP=2\nBLOODSHOT_BOUNCES=\nBLOODSHOT_DENOISE=\nBLOODSHOT_GPU_INFO=1\nBLOODSHOT_OIDN_LIB=/other/libOpenImageDenoise.dylib\nBLOODSHOT_NO_CACHE=1\nBLOODSHOT_SYNC_STRIPS=1\nBLOODSHOT_NO_QUARTET=1\nBLOODSHOT_AOV_DIR=/other/aov",
+            scene_allow_from_one,
+        )
+        assert rc_ok == 0u8 && out_ok.contains("skipped") && std.sys.Fs.exists("$ok_dir/f1.png")?
+        assert std.sys.Fs.read("$ok_dir/f0.png")? == f0_before
+
+        // Unset matches explicit empty string for BLOODSHOT_SPP as well.
+        let empty_dir = "$root/spp-unset"
+        let (rc_empty, out_empty, _) = invoke_with_env(
+            ["--stills", empty_dir.clone(), "--at", "f0,f1", "--resume"],
+            "BLOODSHOT_SPP=\nBLOODSHOT_ADAPTIVE_ERROR=\nBLOODSHOT_FILTER_GLOSSY=",
+            scene_allow_from_one,
+        )
+        assert rc_empty == 0u8 && out_empty.contains("skipped") && std.sys.Fs.exists("$empty_dir/f1.png")?
+    }
+}
+
+test "bloodshot.capture: --render --resume rejects changed renderer env overrides and legacy v2 stamps" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-render-env")
+        let root = "target/resume-render-env-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let staged_png = bloodshot.measure.encode_png_rgba(32u32, 32u32, Vec.filled(32 * 32 * 4, 180u8).view_of())
+        let cases: Vec<(str, str, str, str)> = [
+            ("spp-change", "BLOODSHOT_SPP=2", "BLOODSHOT_SPP=32", "BLOODSHOT_SPP"),
+            ("spp-unset", "", "BLOODSHOT_SPP=32", "BLOODSHOT_SPP"),
+            ("bounces", "BLOODSHOT_BOUNCES=1", "BLOODSHOT_BOUNCES=5", "BLOODSHOT_BOUNCES"),
+            ("adaptive", "BLOODSHOT_ADAPTIVE_ERROR=0", "BLOODSHOT_ADAPTIVE_ERROR=0.05", "BLOODSHOT_ADAPTIVE_ERROR"),
+            ("denoise", "", "BLOODSHOT_DENOISE=oidn", "BLOODSHOT_DENOISE"),
+        ]
+        for (name, initial_env, changed_env, expected_var) in cases {
+            let (out_mp4, stage_dir) = seed_render_stage(root, name, initial_env, staged_png)?
+            let f0_path = resume_frame_path(stage_dir, 0)
+            let f1_path = resume_frame_path(stage_dir, 1)
+            let (rc_bad, _, err_bad) = invoke_with_env(
+                ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+                changed_env,
+                scene_forbid_draw,
+            )
+            assert rc_bad == 1u8
+            assert err_bad.contains("settings do not match") && err_bad.contains("env") && err_bad.contains(expected_var)
+            assert std.sys.Fs.read(f0_path)? == staged_png
+            assert std.sys.Fs.read(f1_path)? == staged_png
+            assert !std.sys.Fs.exists(out_mp4)?
+        }
+
+        // Matching BLOODSHOT_SPP=2 with empty sibling and changed non-pixel vars resumes cleanly.
+        let ok_mp4 = "$root/spp-change.mp4"
+        let ok_stage = resume_stage_dir(ok_mp4)
+        let (rc_ok, out_ok, _) = invoke_with_env(
+            ["--render", ok_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            "BLOODSHOT_SPP=2\nBLOODSHOT_BOUNCES=\nBLOODSHOT_GPU_INFO=1\nBLOODSHOT_OIDN_LIB=/other",
+            scene_allow_from_two,
+        )
+        assert rc_ok == 0u8 && out_ok.contains("resumed 2/4")
+        assert std.sys.Fs.exists(ok_mp4)?
+        assert !std.sys.Fs.exists(ok_stage)?
+
+        // Legacy v2 stamps missing `env` are rejected for both --render and --stills.
+        let leg_mp4 = "$root/legacy-v2.mp4"
+        let leg_stage = resume_stage_dir(leg_mp4)
+        std.sys.Fs.make_dir_all(leg_stage)?
+        std.sys.Fs.write("$leg_stage/meta.json", std.bytes.of_str(legacy_v2_stamp_json("render", 4)))?
+        std.sys.Fs.write(resume_frame_path(leg_stage, 0), staged_png)?
+        let (rc_lr, _, err_lr) = invoke_with_env(
+            ["--render", leg_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            "",
+            scene_forbid_draw,
+        )
+        assert rc_lr == 1u8 && err_lr.contains("settings do not match") && err_lr.contains("env")
+        assert std.sys.Fs.read(resume_frame_path(leg_stage, 0))? == staged_png
+
+        let leg_stills = "$root/legacy-v2-stills"
+        std.sys.Fs.make_dir_all(leg_stills)?
+        std.sys.Fs.write("$leg_stills/.resume.json", std.bytes.of_str(legacy_v2_stamp_json("stills", 0)))?
+        std.sys.Fs.write("$leg_stills/f0.png", staged_png)?
+        let (rc_ls, _, err_ls) = invoke_with_env(
+            ["--stills", leg_stills.clone(), "--at", "f0,f1", "--resume"],
+            "",
+            scene_forbid_draw,
+        )
+        assert rc_ls == 1u8 && err_ls.contains("settings do not match") && err_ls.contains("env")
+        assert std.sys.Fs.read("$leg_stills/f0.png")? == staged_png
+
+        // Even a v3 stamp with `env` omitted is rejected (never treated as empty/matching).
+        let v3_no_env = legacy_v2_stamp_json("stills", 0).replace("\"version\":2", "\"version\":3")
+        let v3_dir = "$root/v3-no-env"
+        std.sys.Fs.make_dir_all(v3_dir)?
+        std.sys.Fs.write("$v3_dir/.resume.json", std.bytes.of_str(v3_no_env))?
+        let (rc_v3, _, err_v3) = invoke_with_env(
+            ["--stills", v3_dir.clone(), "--at", "f0", "--resume"],
+            "",
+            scene_forbid_draw,
+        )
+        assert rc_v3 == 1u8 && err_v3.contains("settings do not match") && err_v3.contains("env")
+
+        // Direct run_scene_cli callers also record `env` and reject legacy v2 stamps.
+        let direct_scene = construct_resume_scene(999)
+        let .Ok(direct_cli) = parse_request(["--stills", leg_stills.clone(), "--at", "f0", "--resume"]) else {
+            assert false
+            return
+        }
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_direct = run_scene_cli(direct_scene, move direct_cli)
+        let err_direct = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc_direct == 1u8 && err_direct.contains("settings do not match") && err_direct.contains("env")
+
+        // FilmParams.apply_cli_overrides -> finish -> run_scene_cli carries renderer env too.
+        let fp_dir = "$root/film-params-direct"
+        let opts_a = provide { FakeResumeEnv("BLOODSHOT_SPP=2") } {
+            let p = FilmParams.parse(["--stills", fp_dir.clone(), "--at", "f0", "--resume"])?
+            p.apply_cli_overrides()?
+            p.finish()?
+        }
+        let .Some(cli_a) = opts_a else { assert false; return }
+        assert run_scene_cli(construct_resume_scene(0), move cli_a) == 0u8
+        let opts_b = provide { FakeResumeEnv("BLOODSHOT_SPP=32") } {
+            let p = FilmParams.parse(["--stills", fp_dir.clone(), "--at", "f0,f1", "--resume"])?
+            p.apply_cli_overrides()?
+            p.finish()?
+        }
+        let .Some(cli_b) = opts_b else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_fp = run_scene_cli(construct_resume_scene(999), move cli_b)
+        let err_fp = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc_fp == 1u8 && err_fp.contains("settings do not match") && err_fp.contains("BLOODSHOT_SPP")
+        assert !std.sys.Fs.exists("$fp_dir/f1.png")?
+    }
+}
+
+priv fn extract_getenv_bloodshot_keys(source: str) -> Vec<str> {
+    let needle = "getenv(\"BLOODSHOT_"
+    let keys: Vec<str> = []
+    let pos = 0u64
+    while pos < source.len() {
+        let rest = source[pos..source.len()]
+        let .Some(rel) = (try { .Some(rest.find(needle)?) } catch { NotFound { .. } => .None }) else { break }
+        let start = pos + rel + "getenv(\"".len()
+        let tail = source[start..source.len()]
+        let .Some(end_rel) = (try { .Some(tail.find("\"")?) } catch { NotFound { .. } => .None }) else { break }
+        push_unique_str(mut keys, source[start..(start + end_rel)].clone())
+        pos = start + end_rel + 1
+    }
+    keys
+}
+
+test "bloodshot.capture: resume env override list is sorted, covers GPU headers, and formats canonically" {
+    let names = resume_env_override_names()
+    assert !names.is_empty()
+    for i in 1..names.len() {
+        assert names[i - 1] < names[i]
+    }
+
+    // Every BLOODSHOT_* getenv key in src/gpu/pathtrace_overrides.h and src/gpu/light_tree.h is covered.
+    provide { std.sys.SystemFs } {
+        let headers: Vec<str> = ["src/gpu/pathtrace_overrides.h", "src/gpu/light_tree.h"]
+        for path in headers {
+            let text = std.sys.Fs.read_text(path)?
+            let found = extract_getenv_bloodshot_keys(text)
+            assert !found.is_empty()
+            for key in found {
+                let covered = false
+                for n in names {
+                    if n == key { covered = true }
+                }
+                assert covered
+            }
+        }
+    }
+
+    // Canonical order, empty == unset, verbatim "0" and whitespace, and exclusion of non-pixel/stamped vars.
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_SPP", "32"),
+        ("BLOODSHOT_BOUNCES", ""),
+        ("BLOODSHOT_ADAPTIVE_ERROR", "0"),
+        ("BLOODSHOT_GPU_INFO", "1"),
+        ("BLOODSHOT_OIDN_LIB", "/custom/libOpenImageDenoise.dylib"),
+        ("BLOODSHOT_PARAMS", "{\"a\":1}"),
+        ("BLOODSHOT_TRACE_DETAIL", "2"),
+        ("BLOODSHOT_TEMPORAL_MERGE", "1"),
+        ("BLOODSHOT_FILTER_GLOSSY", " 1 "),
+    ]
+    let encoded = format_resume_env_json(pairs.view_of())
+    assert encoded == "{\"BLOODSHOT_ADAPTIVE_ERROR\":\"0\",\"BLOODSHOT_FILTER_GLOSSY\":\" 1 \",\"BLOODSHOT_SPP\":\"32\"}"
+
+    // BLOODSHOT_SPP=0 is distinct from unset (pathtrace_overrides.h rejects 0 rather than ignoring it).
+    let zero_spp: Vec<(str, str)> = [("BLOODSHOT_SPP", "0")]
+    assert format_resume_env_json(zero_spp.view_of()) == "{\"BLOODSHOT_SPP\":\"0\"}"
+    let empty_only: Vec<(str, str)> = [("BLOODSHOT_SPP", ""), ("BLOODSHOT_DENOISE", "")]
+    assert format_resume_env_json(empty_only.view_of()) == "{}"
+
+    // Diff formatter names only changed keys and flags missing legacy fields.
+    assert describe_json_object_mismatch("env", "{\"BLOODSHOT_SPP\":\"2\"}", "{\"BLOODSHOT_SPP\":\"32\"}")
+        == "env [BLOODSHOT_SPP: \"2\" != \"32\"]"
+    assert describe_json_object_mismatch("env", "{}", "{\"BLOODSHOT_SPP\":\"32\"}")
+        == "env [BLOODSHOT_SPP: <unset> != \"32\"]"
+    assert describe_json_object_mismatch("env", "", "{}") == "env missing != {}"
+}
+
+priv fn load_geometry_png(path: str) -> Geometry3D needs { Host } fails { Error } {
+    let dec = decode_image_rgba(path)?
+    let g = Geometry3D {}
+    let _ = g.image(dec.width, dec.height, dec.rgba.view_of())?
+    g
+}
+
+priv fn run_geometry_resume_cli(
+    args: Vec<str>,
+    move geometry: Geometry3D,
+    min_allowed_frame: u64,
+) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { Error } {
+    let .Ok(opts) = parse_request(args) else {
+        fail err(ErrorKind.Cli, "failed to parse test CLI args")
+    }
+    let scene = Scene<EnvResumePose> {
+        geometry: move geometry
+        ..construct_resume_scene(min_allowed_frame)
+    }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = run_scene_cli(scene, move opts)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, out, err_text)
+}
+
+test "bloodshot.capture: resume stamps Geometry3D maps from decode_image_rgba and fails closed on change" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-geom-maps")
+        let root = "target/resume-geom-maps-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. A 2D scene with no Geometry3D maps keeps the exact v4 stamp (byte-identical).
+        let plain_dir = "$root/plain-2d"
+        let (rc_plain, _, err_plain) = run_geometry_resume_cli(
+            ["--stills", plain_dir.clone(), "--at", "f0", "--resume"], Geometry3D {}, 0,
+        )?
+        assert rc_plain == 0u8 && err_plain.is_empty()
+        let plain_spec = construct_resume_scene(0).spec
+        let plain_blur = BlurConfig { mode: ShutterMode.Fixed { samples: 1u8 } }
+        let expected_plain = std.json.encode(resume_stamp_for_stills(plain_spec, plain_spec, plain_blur, StillsResumeFlags {}, .None))
+        let plain_stamp = std.sys.Fs.read_text("$plain_dir/.resume.json")?
+        assert plain_stamp == expected_plain && plain_stamp.contains("\"assets\":{}")
+
+        // 2. Load a 3D texture via decode_image_rgba -> Geometry3D.image and run --stills --resume.
+        let tex_path = "$root/albedo.png"
+        let red_png = solid_rgba_png(8u32, 8u32, 220u8, 40u8, 40u8)
+        let blue_png = solid_rgba_png(8u32, 8u32, 40u8, 40u8, 220u8)
+        std.sys.Fs.write(tex_path, red_png)?
+
+        let stills_dir = "$root/stills"
+        let (rc0, _, err0) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0", "--resume"], load_geometry_png(tex_path)?, 0,
+        )?
+        assert rc0 == 0u8 && err0.is_empty()
+        let f0_before = std.sys.Fs.read("$stills_dir/f0.png")?
+        let stamp_before = std.sys.Fs.read("$stills_dir/.resume.json")?
+        let stills_meta = std.sys.Fs.read_text("$stills_dir/.resume.json")?
+
+        // Unchanged file reuses cached f0 on --stills --resume and renders f1.
+        let (rc_same, out_same, err_same) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1", "--resume"], load_geometry_png(tex_path)?, 1,
+        )?
+        assert rc_same == 0u8 && err_same.is_empty() && out_same.contains("skipped")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.exists("$stills_dir/f1.png")?
+
+        // Stage two cached frames for --render --resume under the matching stamp.
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let render_meta = stills_meta
+            .replace("\"kind\":\"stills\"", "\"kind\":\"render\"")
+            .replace("\"end_frame\":0", "\"end_frame\":4")
+        let staged_png = solid_rgba_png(32u32, 32u32, 180u8, 180u8, 180u8)
+        std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 0), staged_png)?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 1), staged_png)?
+
+        // 3. Replace albedo.png at the same path with same dimensions and different pixels:
+        //    both --stills --resume and --render --resume must fail closed before drawing.
+        std.sys.Fs.write(tex_path, blue_png)?
+        let (rc_sb, _, err_sb) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"], load_geometry_png(tex_path)?, 999,
+        )?
+        assert rc_sb == 1u8 && err_sb.contains("settings do not match") && err_sb.contains("assets") && err_sb.contains("geometry:maps")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.read("$stills_dir/.resume.json")? == stamp_before
+        assert !std.sys.Fs.exists("$stills_dir/f2.png")?
+
+        let (rc_rb, _, err_rb) = run_geometry_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            load_geometry_png(tex_path)?,
+            999,
+        )?
+        assert rc_rb == 1u8 && err_rb.contains("settings do not match") && err_rb.contains("assets") && err_rb.contains("geometry:maps")
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 0))? == staged_png
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 1))? == staged_png
+        assert !std.sys.Fs.exists(out_mp4)?
+        assert stills_meta.contains("geometry:maps")
+
+        // 4. Restoring the original PNG bytes reuses cached frames cleanly on both paths.
+        std.sys.Fs.write(tex_path, red_png)?
+        let (rc_sok, out_sok, err_sok) = run_geometry_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"], load_geometry_png(tex_path)?, 2,
+        )?
+        assert rc_sok == 0u8 && err_sok.is_empty() && out_sok.contains("skipped")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.exists("$stills_dir/f2.png")?
+
+        let (rc_rok, out_rok, _) = run_geometry_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            load_geometry_png(tex_path)?,
+            2,
+        )?
+        assert rc_rok == 0u8 && out_rok.contains("resumed 2/4")
+        assert std.sys.Fs.exists(out_mp4)? && !std.sys.Fs.exists(stage_dir)?
+    }
+}
+
+test "bloodshot.capture: resume geometry map digest covers flags, dims, HDR, and multi-chunk tails" {
+    provide { std.sys.SystemFs, Host } {
+        let no_imgs: Vec<ImageSpec> = []
+        let no_fonts: Vec<FontSpec> = []
+        let empty = Geometry3D {}
+        assert collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of(), empty)? == "{}"
+
+        // Same 32 raw bytes uploaded as RGBA8 2x4, RGBA8 4x2, and RG16 slope 2x4 must all differ.
+        let bytes32: Vec<u8> = Vec.with_capacity(32)
+        for i in 0u64..32 { bytes32.push((i * 7u64).to_u8()) }
+        let g_2x4 = Geometry3D {}
+        let _ = g_2x4.image(2u32, 4u32, bytes32.view_of())?
+        let g_4x2 = Geometry3D {}
+        let _ = g_4x2.image(4u32, 2u32, bytes32.view_of())?
+        let g_slope = Geometry3D {}
+        let _ = g_slope.slope_image16(2u32, 4u32, bytes32.view_of())?
+        let d_2x4 = hash_resume_geometry_maps(g_2x4.maps.view_of(), g_2x4.map_count)
+        let d_4x2 = hash_resume_geometry_maps(g_4x2.maps.view_of(), g_4x2.map_count)
+        let d_slope = hash_resume_geometry_maps(g_slope.maps.view_of(), g_slope.map_count)
+        assert d_2x4 != d_4x2 && d_2x4 != d_slope && d_4x2 != d_slope
+        assert d_2x4 != hash_resume_geometry_maps(g_2x4.maps.view_of(), g_2x4.map_count + 1u32)
+
+        // RGBA16F HDR and Radiance RGBE (Environment3D) maps change the digest when texels change.
+        let hdr_a: [u8; 8] = [0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8]
+        let hdr_b: [u8; 8] = [0u8, 0x40u8, 0u8, 0x3cu8, 0u8, 0x3cu8, 0u8, 0x3cu8]
+        let g_ha = Geometry3D {}
+        let _ = g_ha.hdr_image16(1u32, 1u32, hdr_a)?
+        let g_hb = Geometry3D {}
+        let _ = g_hb.hdr_image16(1u32, 1u32, hdr_b)?
+        assert hash_resume_geometry_maps(g_ha.maps.view_of(), g_ha.map_count)
+            != hash_resume_geometry_maps(g_hb.maps.view_of(), g_hb.map_count)
+
+        let rgbe = std.bytes.Bytes.new()
+        rgbe.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 1\n")
+        rgbe.push_bytes([10u8, 20u8, 30u8, 128u8])
+        let g_env_a = Geometry3D {}
+        let _ = g_env_a.hdr(rgbe.view_of())?
+        rgbe.set(rgbe.len() - 1, 129u8)
+        let g_env_b = Geometry3D {}
+        let _ = g_env_b.hdr(rgbe.view_of())?
+        assert hash_resume_geometry_maps(g_env_a.maps.view_of(), g_env_a.map_count)
+            != hash_resume_geometry_maps(g_env_b.maps.view_of(), g_env_b.map_count)
+
+        // Multi-chunk (> 64 KiB, non-multiple-of-8 tail word count): 161x161 = 25,921 texels.
+        let n_px = 161u64 * 161u64
+        let big: Vec<u8> = Vec.with_capacity(n_px * 4)
+        for i in 0..(n_px * 4) { big.push((i & 255u64).to_u8()) }
+        let g_big_a = Geometry3D {}
+        let _ = g_big_a.image(161u32, 161u32, big.view_of())?
+        big[big.len() - 1] = big[big.len() - 1] ^ 1u8
+        let g_big_b = Geometry3D {}
+        let _ = g_big_b.image(161u32, 161u32, big.view_of())?
+        let d_big_a = hash_resume_geometry_maps(g_big_a.maps.view_of(), g_big_a.map_count)
+        let d_big_b = hash_resume_geometry_maps(g_big_b.maps.view_of(), g_big_b.map_count)
+        assert d_big_a != d_big_b
+
+        // Canonical JSON includes "geometry:maps" with the exact 64-hex digest.
+        let json = collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of(), g_big_a)?
+        assert json == "{\"geometry:maps\":\"$d_big_a\"}"
+    }
+}

@@ -1,0 +1,241 @@
+/// The composited frame as light: how the theme ground, `InkWater` / `OpticalBeam` backdrops,
+/// oriented quad fills, `Surface` bodies, upper-layer occlusion and `CinemaGrade` ambient key
+/// light add up behind a text run, for WCAG contrast.
+namespace bloodshot
+
+/// Records an `InkWater` (KIND 6) packed shader rect as an under-pass backdrop for contrast checks,
+/// reading the pack-layout offsets owned by `src/shading/stamps/ink_water.blood`.
+pub fn AuditView.record_packed_shader(mut av: AuditView, local_rect: ui.Rect, seg: u32, seg_op: f32) {
+    if av.pack_scratch.len() < bloodshot.gpu.INK_HEAD_LEN { return }
+    if (av.pack_scratch[bloodshot.gpu.INK_SLOT_KIND] - bloodshot.gpu.SHADER_KIND_INK).abs() > 0.01 { return }
+    let emerge = ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_EMERGE])
+    let alpha = ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_ALPHA] * seg_op)
+    if alpha <= 0.004 { return }
+    let wine = std.num.min<f32>(std.num.max<f32>(av.pack_scratch[bloodshot.gpu.INK_SLOT_WINE], 0.0), 4.0)
+    let bg_def = color.from_srgb_u8(10u8)
+    let has_bg = av.pack_scratch.len() >= bloodshot.gpu.INK_FULL_LEN &&
+        (av.pack_scratch[bloodshot.gpu.INK_SLOT_FLAGS].to_u32() & bloodshot.gpu.INK_FLAG_HAS_BG) != 0u32
+    let bgr = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_R]) } else { bg_def }
+    let bgg = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_G]) } else { bg_def }
+    let bgb = if has_bg { ui.clamp01(av.pack_scratch[bloodshot.gpu.INK_SLOT_BG_B]) } else { bg_def }
+    let wr = color.from_srgb_u8(28u8)
+    let wg = color.from_srgb_u8(7u8)
+    let wb = color.from_srgb_u8(11u8)
+    let k = ui.clamp01(0.35 * emerge * wine)
+    av.backdrops.push(AuditBackdrop {
+        local_rect
+        r: bgr + (wr - bgr) * k
+        g: bgg + (wg - bgg) * k
+        b: bgb + (wb - bgb) * k
+        alpha
+        under: true
+        additive: false
+        seg
+    })
+}
+
+/// Premultiplied linear (`r`, `g`, `b`, `a`) laid over `c`.
+@inline @budget(max_heap_allocs: 0)
+priv fn lay_over(c: (f32, f32, f32), r: f32, g: f32, b: f32, a: f32) -> (f32, f32, f32) {
+    let inv = 1.0 - a
+    (ui.clamp01(r + c.0 * inv), ui.clamp01(g + c.1 * inv), ui.clamp01(b + c.2 * inv))
+}
+
+/// Applies `CinemaGrade`'s radial ambient key light (`src/mac/cinema_mac.m:208-212`) at `(cx, cy)`.
+pub fn AuditView.apply_cinema_ambient(av: AuditView, cx: f32, cy: f32, overlay: bool, c: (f32, f32, f32)) -> (f32, f32, f32) {
+    let g = av.cinema
+    if g.ambient_strength <= 0.0 { return c }
+    if g.ambient_rgb.r <= 0.0 && g.ambient_rgb.g <= 0.0 && g.ambient_rgb.b <= 0.0 { return c }
+    let vw = std.num.max<f32>(av.vw, 1.0)
+    let vh = std.num.max<f32>(av.vh, 1.0)
+    let asp = vw / vh
+    let raw_u = cx / vw
+    let raw_v = cy / vh
+    let (su, sv) = if !overlay && av.lens.is_active() {
+        av.lens.project(raw_u, raw_v, asp)
+    } else {
+        (raw_u, raw_v)
+    }
+    let a = bloodshot.gpu.ambient_at(g, su.to_f64(), sv.to_f64(), asp.to_f64())
+    (
+        ui.clamp01(c.0 + a.r.to_f32() * (1.0 - ui.clamp01(c.0))), ui.clamp01(c.1 + a.g.to_f32() * (1.0 - ui.clamp01(c.1))),
+        ui.clamp01(c.2 + a.b.to_f32() * (1.0 - ui.clamp01(c.2))),
+    )
+}
+
+@derive(Copy)
+priv struct LayProbe { seg: u32, behind: bool, lx: f32, ly: f32 }
+
+/// Lays segment `p.seg`'s surfaces that cover local (`p.lx`, `p.ly`) over `c` when `p.behind`, or
+/// returns `.None` when an opaque surface above the run hides it.
+@budget(max_heap_allocs: 0)
+priv fn AuditView.lay_surfaces(av: AuditView, p: LayProbe, c: (f32, f32, f32)) -> Option<(f32, f32, f32)> {
+    let out = c
+    for i in 0..av.surfaces.len() {
+        let s = av.surfaces[i]
+        if s.seg != p.seg || !s.local_rect.contains(p.lx, p.ly) { continue }
+        let body = s.surface.body_at((p.ly - s.local_rect.y) / std.num.max<f32>(s.local_rect.h, 1.0))
+        let a = ui.clamp01(body.3 * s.alpha)
+        if p.behind {
+            out = lay_over(out, body.0 * a, body.1 * a, body.2 * a, a)
+        } else if a >= AUDIT_OCCLUDE_ALPHA {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn AuditView.lay_backdrops(av: AuditView, p: LayProbe, under: bool, c: (f32, f32, f32)) -> (f32, f32, f32) {
+    if !p.behind { return c }
+    let out = c
+    for i in 0..av.backdrops.len() {
+        let b = av.backdrops[i]
+        if b.seg != p.seg || b.under != under || !b.local_rect.contains(p.lx, p.ly) { continue }
+        if b.additive {
+            out = (ui.clamp01(out.0 + b.r * b.alpha), ui.clamp01(out.1 + b.g * b.alpha), ui.clamp01(out.2 + b.b * b.alpha))
+        } else {
+            out = lay_over(out, b.r * b.alpha, b.g * b.alpha, b.b * b.alpha, b.alpha)
+        }
+    }
+    out
+}
+
+/// Barycentric sample of a premultiplied linear `TriInst` at segment-local `(lx, ly)`.
+/// On a shared triangle-fan diagonal (`TRI_SHARP_CA`), yields to the next triangle so
+/// semi-transparent polygon fills neither crack nor double-blend at their exact centre.
+@budget(max_heap_allocs: 0)
+priv fn sample_tri_premul(t: ui.engine.TriInst, clip: ui.Rect, lx: f32, ly: f32) -> Option<(f32, f32, f32, f32)> {
+    if !av_is_zero_clip(clip) && !clip.contains(lx, ly) { return .None }
+    let a = std.simd.f32x2.to_array(t.a)
+    let b = std.simd.f32x2.to_array(t.b)
+    let c = std.simd.f32x2.to_array(t.c)
+    let denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
+    if denom.abs() <= 1.0e-6 { return .None }
+    let w0 = ((b[1] - c[1]) * (lx - c[0]) + (c[0] - b[0]) * (ly - c[1])) / denom
+    let w1 = ((c[1] - a[1]) * (lx - c[0]) + (a[0] - c[0]) * (ly - c[1])) / denom
+    let w2 = 1.0 - w0 - w1
+    if w0 < -1.0e-6 || w1 < -1.0e-6 || w2 < -1.0e-6 { return .None }
+    let flags = std.simd.u32x4.to_array(t.meta)[1]
+    if (flags & ui.engine.TRI_SHARP_CA) != 0u32 && w1 <= 1.0e-6 { return .None }
+    let k0 = ui.clamp01(w0)
+    let k1 = ui.clamp01(w1)
+    let k2 = ui.clamp01(w2)
+    let ia = std.simd.f16x4.to_array(t.ink_a)
+    let ib = std.simd.f16x4.to_array(t.ink_b)
+    let ic = std.simd.f16x4.to_array(t.ink_c)
+    let fa = ui.clamp01(ia[3].to_f32() * k0 + ib[3].to_f32() * k1 + ic[3].to_f32() * k2)
+    if fa <= 0.004 { return .None }
+    .Some((
+        ia[0].to_f32() * k0 + ib[0].to_f32() * k1 + ic[0].to_f32() * k2,
+        ia[1].to_f32() * k0 + ib[1].to_f32() * k1 + ic[1].to_f32() * k2,
+        ia[2].to_f32() * k0 + ib[2].to_f32() * k1 + ic[2].to_f32() * k2,
+        fa,
+    ))
+}
+
+/// The linear RGB behind a text run of segment `seg` at (`cx`, `cy`): theme base tone, `InkWater`
+/// / `OpticalBeam` backdrops, oriented quad fills (including gradients), filled triangles
+/// (`Stage.fill_polygon` / `Stage.tri`), `Surface` bodies, upper-layer image occlusion, and
+/// `CinemaGrade` ambient light. `.None` when covered opaquely.
+pub fn sample_bg_linear(
+    fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cx: f32, cy: f32, seg: u32,
+) -> Option<(f32, f32, f32)> {
+    sample_bg_linear_skip(fb, av, theme, cx, cy, seg, 0, 0)
+}
+
+/// Like `sample_bg_linear`, skipping triangle indices `[skip_lo, skip_hi)` in `av.tri_local`
+/// (or `fb.tris` when unlayered) so outline-triangle text does not sample its own glyph ink.
+priv fn sample_bg_linear_skip(
+    fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cx: f32, cy: f32, seg: u32,
+    skip_lo: u64, skip_hi: u64,
+) -> Option<(f32, f32, f32)> {
+    let base = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Base).rgb, 1.0)
+    let c = (base.r, base.g, base.b)
+    let nq = fb.quads.len()
+    let nt = if av.layered { av.tri_local.len() } else { fb.tris.len() }
+    let nim = fb.images.len()
+    let flat_clips = fb.clips.view_of()
+    let qi: u64 = 0
+    let ti: u64 = 0
+    let imi: u64 = 0
+    for s in 0..av.segs {
+        let s32 = s.to_u32()
+        let behind = s32 <= seg
+        let (lx, ly) = if av.layered && s > 0 { unmap_layer_point(av.segment_transform(s32), cx, cy) } else { (cx, cy) }
+        c = av.lay_backdrops(LayProbe { seg: s32, behind, lx, ly }, true, c)
+        if s > 0 {
+            let .Some(under) = av.lay_surfaces(LayProbe { seg: s32, behind, lx, ly }, c) else { return .None }
+            c = under
+        }
+        while qi < nq && av.seg_of_quad(qi) == s32 {
+            let q = fb.quads[qi]
+            let qr = if av.layered && qi < av.quad_local.len() { av.quad_local[qi] } else { av_rect4(q.rect) }
+            let qc = if av.layered && qi < av.quad_local_clip.len() {
+                av.quad_local_clip[qi]
+            } else {
+                let qa = clip_array_or_empty(resolve_quad_clip(q, flat_clips))
+                ui.Rect.new(qa[0], qa[1], qa[2], qa[3])
+            }
+            qi += 1
+            if q.kind == ui.engine.QUAD_VIBRANCY || q.kind == ui.engine.QUAD_GLOW { continue }
+            if !av_is_zero_clip(qc) && !qc.contains(lx, ly) { continue }
+            if !qr.contains(lx, ly) { continue }
+            let f0 = std.simd.f16x4.to_array(q.fill)
+            let (pr, pg, pb, fa) = if q.kind == ui.engine.QUAD_GRADIENT {
+                let f1 = std.simd.f16x4.to_array(q.second_ink)
+                let u = ui.clamp01((ly - qr.y) / std.num.max<f32>(qr.h, 1.0))
+                (
+                    f0[0].to_f32() + (f1[0].to_f32() - f0[0].to_f32()) * u,
+                    f0[1].to_f32() + (f1[1].to_f32() - f0[1].to_f32()) * u,
+                    f0[2].to_f32() + (f1[2].to_f32() - f0[2].to_f32()) * u,
+                    ui.clamp01(f0[3].to_f32() + (f1[3].to_f32() - f0[3].to_f32()) * u),
+                )
+            } else {
+                (f0[0].to_f32(), f0[1].to_f32(), f0[2].to_f32(), ui.clamp01(f0[3].to_f32()))
+            }
+            if fa <= 0.004 { continue }
+            if behind {
+                c = lay_over(c, pr, pg, pb, fa)
+            } else if fa >= AUDIT_OCCLUDE_ALPHA {
+                return .None
+            }
+        }
+        while ti < nt && (!av.layered || (ti < av.tri_seg.len() && av.tri_seg[ti] == s32)) {
+            let t = if av.layered { av.tri_local[ti] } else { fb.tris[ti] }
+            let tc = if av.layered && ti < av.tri_local_clip.len() {
+                av.tri_local_clip[ti]
+            } else {
+                resolve_tri_clip(flat_clips, t)
+            }
+            let cur_ti = ti
+            ti += 1
+            if cur_ti >= skip_lo && cur_ti < skip_hi { continue }
+            if sample_tri_premul(t, tc, lx, ly) is .Some(tp) {
+                if behind {
+                    c = lay_over(c, tp.0, tp.1, tp.2, tp.3)
+                } else if tp.3 >= AUDIT_OCCLUDE_ALPHA {
+                    return .None
+                }
+            }
+        }
+        while imi < nim && (!av.layered || (imi < av.image_seg.len() && av.image_seg[imi] == s32)) {
+            let im = fb.images[imi]
+            let ir = if av.layered && imi < av.image_local.len() { av.image_local[imi] } else { av_rect4(im.rect) }
+            imi += 1
+            if !behind && ir.contains(lx, ly) {
+                let ta = std.simd.f16x4.to_array(im.tint)[3].to_f32()
+                if ta >= AUDIT_OCCLUDE_ALPHA { return .None }
+            }
+            if !av.layered && imi >= nim { break }
+        }
+        if s == 0 {
+            c = av.lay_backdrops(LayProbe { seg: 0u32, behind: seg > 0u32, lx, ly }, false, c)
+            let .Some(stamped) = av.lay_surfaces(LayProbe { seg: 0u32, behind: seg > 0u32, lx, ly }, c) else { return .None }
+            c = stamped
+        } else {
+            c = av.lay_backdrops(LayProbe { seg: s32, behind: s32 < seg, lx, ly }, false, c)
+        }
+    }
+    .Some(av.apply_cinema_ambient(cx, cy, false, c))
+}

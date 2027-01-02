@@ -1,0 +1,142 @@
+/// Metal tests for tag-18 `LayerEffect.surface_grid` destination-vertex `CameraPose` projection
+/// (`words[12..15]`) and fail-closed validation on invalid camera transform words.
+namespace bloodshot.gpu
+
+priv fn render_surface_frame(
+    mut sh: ui.Window, shader_h: u64, effects: [f32], w: u32, h: u32,
+) -> buf<u8> needs { bloodshot.Host, ui.WindowHost } fails { bloodshot.Error } {
+    let blank: [f32; 16] = [0.0; 16]
+    let grade = CinemaGrade.none().gpu_params(h.to_f32())
+    let no_fb: [f32; 0] = []
+    let no_outer: [f32; 0] = []
+    let no_tris: [ui.engine.TriInst; 0] = []
+    let empty_bytes: [u8; 0] = []
+    let rects: Vec<f32> = Vec.filled(32, 0.0)
+    rects[0] = SHADER_KIND_CUSTOM
+    rects[3] = w.to_f32()
+    rects[4] = h.to_f32()
+    rects[6] = 1.0
+    rects[7] = shader_h.to_f32()
+    rects[16] = SHADER_KIND_CUSTOM_PAYLOAD
+    if bloodshot.Host.canvas_begin(0u64, 0u32, 0.0, 0u32) == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Canvas, "canvas_begin"))
+    }
+    if bloodshot.Host.canvas_arm_base(sh.host_handle(), w, h, 1.0, no_fb, 0u32, 0u32, 0u32, blank, grade, 0u32) == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Canvas, "canvas_arm_base"))
+    }
+    let _ = sh.flush_offscreen(empty_bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+    let lp = LayerTransform.identity().gpu_params(1.0, h.to_f32())
+    let fb_box: [f32; 4] = [0.0, 0.0, w.to_f32(), h.to_f32()]
+    if bloodshot.Host.canvas_arm_layer(1u32, fb_box, rects.view_of(), 2u32, lp, effects, no_tris, 0u32, no_outer, 1u32) != 1u64 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Canvas, "canvas_arm_layer"))
+    }
+    let _ = sh.flush_offscreen(empty_bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
+    if bloodshot.Host.canvas_finish() == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Canvas, "canvas_finish"))
+    }
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let frame = std.buf.filled<u8>(n, 0u8)
+    let out = std.buf.slice_mut<u8>(mut frame, 0, n)
+    if bloodshot.Host.canvas_read_bgra(mut out, w, h) == 0 {
+        fail bloodshot.err(bloodshot.ErrorKind.Host, bloodshot.host_err_text(bloodshot.HostErrorChannel.Canvas, "canvas_read_bgra"))
+    }
+    frame
+}
+
+priv fn red_channel(img: buf<u8>, w: u64, x: u64, y: u64) -> u8 {
+    std.buf.get<u8>(img, (y * w + x) * 4 + 2)
+}
+
+test "bloodshot.gpu: surface_grid projects destination vertices with words[12..15] and rejects invalid transforms" {
+    if std.os.target_os() != 1u8 { return }
+    provide { bloodshot.Host, ui.WindowHost } {
+        let w: u32 = 32
+        let h: u32 = 32
+        let sh = ui.Window.open(32.0, 32.0, "surface_cam_fx", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        defer sh.close()
+        defer { let _ = bloodshot.Host.canvas_surfaces([]) }
+
+        let fill_msl: str = "kernel void fill_solid_red(device uchar4 *dst [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+        fill_msl.push("uint2 p [[thread_position_in_grid]]) { if (p.x >= u.rw || p.y >= u.rh) return; ")
+        fill_msl.push("uint gx = u.x0 + p.x, gy = u.y0 + p.y; ")
+        fill_msl.push("if (gx < u.w && gy < u.h) dst[gy * u.stride + gx] = uchar4(0, 0, 255, 255); }")
+        let spec = CustomShaderSpec {
+            id: 998u32, name: "surf_cam_red", entry: "fill_solid_red"
+            msl: move fill_msl
+        }
+        let shader_h = bloodshot.Host.shader_compile_msl(spec.source(), spec.entry)
+        assert shader_h != 0
+
+        // Single 2x2 grid covering pixel centers x=[4..11], y=[4..11] (edge coords [4.5..11.5]).
+        let bank: [f32; 10] = [
+            2.0, 2.0, 4.0, 4.0, 11.0, 4.0, 4.0, 11.0, 11.0, 11.0,
+        ]
+        assert bloodshot.Host.canvas_surfaces(bank) == 1u64
+
+        let crop = ui.Rect.new(0.0, 0.0, 8.0, 8.0)
+        let base_fx = LayerEffect.surface_grid(crop, 0.0, 0.0, 0.0)
+        let base_img = render_surface_frame(mut sh, shader_h, base_fx.words, w, h)?
+        assert red_channel(base_img, 32, 8, 8) > 200
+        assert red_channel(base_img, 32, 24, 24) < 10
+
+        // Pure pan (+16, +16) moves [4..11] to [20..27] without mutating the surface bank.
+        let pan_fx = base_fx
+        pan_fx.words[13] = 16.0
+        pan_fx.words[14] = 16.0
+        let pan_img = render_surface_frame(mut sh, shader_h, pan_fx.words, w, h)?
+        assert red_channel(pan_img, 32, 8, 8) < 10
+        assert red_channel(pan_img, 32, 24, 24) > 200
+
+        // Uniform 2x zoom (words[12] = 1.0) + pan (0, 0) maps edge coords [4.5..11.5] to [9.0..23.0].
+        let zoom_fx = base_fx
+        zoom_fx.words[12] = 1.0
+        let zoom_img = render_surface_frame(mut sh, shader_h, zoom_fx.words, w, h)?
+        assert red_channel(zoom_img, 32, 6, 6) < 10
+        assert red_channel(zoom_img, 32, 16, 16) > 200
+        assert red_channel(zoom_img, 32, 21, 21) > 200
+        assert red_channel(zoom_img, 32, 26, 26) < 10
+
+        // End-to-end via CameraPose.apply_layers (pan camera left/up by 12 pt -> shift +12 px).
+        let rest = bloodshot.CameraPose.identity(32.0, 32.0)
+        let pose = bloodshot.CameraPose { x: 4.0, y: 4.0, ..rest }
+        let stack = EffectStack {}
+        assert stack.push(base_fx)
+        let layers: Vec<LayerInst> = [LayerInst { effects: stack, ..LayerInst.zero() }]
+        pose.apply_layers(mut layers, 1.0)
+        let cam_img = render_surface_frame(mut sh, shader_h, layers[0].effects.packed(), w, h)?
+        assert red_channel(cam_img, 32, 8, 8) < 10
+        assert red_channel(cam_img, 32, 20, 20) > 200
+
+        // Fail-closed validation: 1 + words[12] <= 0, non-finite words[12..14], and non-zero words[15].
+        let bad_cases: [[f32; 4]; 6] = [
+            [-1.0, 0.0, 0.0, 0.0],
+            [-2.5, 0.0, 0.0, 0.0],
+            [std.f32.NAN, 0.0, 0.0, 0.0],
+            [0.0, std.f32.INFINITY, 0.0, 0.0],
+            [0.0, 0.0, std.f32.NEG_INFINITY, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ]
+        for bc in bad_cases {
+            let bad = base_fx
+            for k in 0..4u64 { bad.words[12 + k] = bc[k] }
+            let rejected = try {
+                let _ = render_surface_frame(mut sh, shader_h, bad.words, w, h)?
+                false
+            } catch {
+                bloodshot.Error { .. } => true
+            }
+            assert rejected
+        }
+
+        // Out-of-range projected vertex fails closed during encode (and does not overflow bounds).
+        let huge = base_fx
+        huge.words[13] = 2.0e6
+        let huge_rejected = try {
+            let _ = render_surface_frame(mut sh, shader_h, huge.words, w, h)?
+            false
+        } catch {
+            bloodshot.Error { .. } => true
+        }
+        assert huge_rejected
+    }
+}

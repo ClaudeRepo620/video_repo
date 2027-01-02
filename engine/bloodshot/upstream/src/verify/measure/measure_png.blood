@@ -1,0 +1,201 @@
+/// Pure-Blood lossless RGB8/RGBA8 PNG encoder backed by `pkg/image` (`image.png_encode`).
+///
+/// `image.png_encode` writes RGB8 (color type 2) whenever every alpha byte is `255` and rejects
+/// zero-sized dimensions, so `encode_png_forced` stays as the minimal Sub-filtered fallback for
+/// callers that require forced RGBA8 (color type 6) on opaque frames (such as `--resume` staging
+/// and `image flash-limit` layout preservation) or empty `0`-width/`0`-height buffers.
+namespace bloodshot.measure
+
+priv fn encode_png_forced(w: u32, h: u32, pixels: [u8], bpp: u64, color_type: u8) -> Vec<u8> {
+    bloodshot.encode_png_sub_fallback(w, h, pixels, bpp, color_type) ?? []
+}
+
+priv fn fits_pkg_image(w: u32, h: u32, bpp: u64) -> bool {
+    bloodshot.fits_pkg_image_png(w, h, bpp)
+}
+
+/// Encodes tightly packed RGB8 pixels (`w * h * 3` bytes) as a compressed lossless PNG
+/// (`color_type = 2`). Short buffers are zero-padded. Returns an empty buffer if dimensions,
+/// stride, or `IDAT` exceed PNG's 31-bit bounds (callers writing files must reject empty output).
+pub fn encode_png_rgb(w: u32, h: u32, rgb: [u8]) -> Vec<u8> {
+    if !fits_pkg_image(w, h, 3u64) {
+        return encode_png_forced(w, h, rgb, 3u64, 2u8)
+    }
+    let count = w.to_u64() * h.to_u64()
+    let rgba: Vec<u8> = Vec.filled(count * 4u64, 255u8)
+    let n = rgb.len()
+    for i in 0..count {
+        let s = i * 3u64
+        let d = i * 4u64
+        rgba[d] = if s < n { rgb[s] } else { 0u8 }
+        rgba[d + 1u64] = if s + 1u64 < n { rgb[s + 1u64] } else { 0u8 }
+        rgba[d + 2u64] = if s + 2u64 < n { rgb[s + 2u64] } else { 0u8 }
+    }
+    let src = image.Image { w, h, pixels: move rgba }
+    try { image.png.encode(src)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } =>
+            encode_png_forced(w, h, rgb, 3u64, 2u8),
+    }
+}
+
+/// Encodes tightly packed RGBA8 pixels (`w * h * 4` bytes) as a compressed lossless PNG,
+/// always preserving `color_type = 6` even when every alpha byte is `255`. Short buffers are
+/// zero-padded. Returns an empty buffer if dimensions, stride, or `IDAT` exceed PNG's 31-bit
+/// bounds (callers writing files must reject empty output).
+pub fn encode_png_rgba(w: u32, h: u32, rgba: [u8]) -> Vec<u8> {
+    if !fits_pkg_image(w, h, 4u64) {
+        return encode_png_forced(w, h, rgba, 4u64, 6u8)
+    }
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let n = rgba.len()
+    let all_opaque = n >= need
+    if all_opaque {
+        let i: u64 = 3u64
+        while i < need {
+            if rgba[i] != 255u8 { all_opaque = false; break }
+            i += 4u64
+        }
+    }
+    if all_opaque {
+        return encode_png_forced(w, h, rgba, 4u64, 6u8)
+    }
+    let buf: Vec<u8> = Vec.filled(need, 0u8)
+    let copy_len = std.num.min<u64>(n, need)
+    for i in 0..copy_len { buf[i] = rgba[i] }
+    let src = image.Image { w, h, pixels: move buf }
+    try { image.png.encode(src)? } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } =>
+            encode_png_forced(w, h, rgba, 4u64, 6u8),
+    }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+priv fn decode_png_rgba_test(png: [u8], w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let img = image.png_decode(png, image.Caps.default(), .Libpng)?
+    assert img.w == w && img.h == h
+    img.pixels
+}
+
+priv fn check_empty_png_zlib(png: [u8], h: u32) fails { std.compress.deflate.Error } {
+    assert png.len() >= 57u64
+    let idat_len = std.bytes.load_u32_be(png, 33).to_u64()
+    assert 33u64 + 12u64 + idat_len + 12u64 == png.len()
+    let idat_crc = std.bytes.load_u32_be(png, 41u64 + idat_len)
+    assert std.hash.crc32(png[37u64..(41u64 + idat_len)]) == idat_crc
+    let expected = h.to_u64()
+    let raw = std.compress.deflate.inflate_zlib(
+        png[41u64..(41u64 + idat_len)],
+        std.compress.deflate.Options { max_out: expected + 16u64 },
+    )?
+    assert raw.len() == expected
+}
+
+test "measure_png: CRC-32, signature, chunks, and lossless compressed DEFLATE round-trip" {
+    // IEEE CRC-32 of "123456789" is 0xCBF43926.
+    let check_bytes: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert std.hash.crc32_from(0u32, check_bytes) == 0xCBF43926u32
+
+    // 1x1 RGB red pixel.
+    let px: [u8; 3] = [255u8, 0u8, 0u8]
+    let png = encode_png_rgb(1u32, 1u32, px)
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+    assert std.bytes.load_u32_be(png.view_of(), 8) == 13u32
+    assert png[12] == 73u8 && png[13] == 72u8 && png[14] == 68u8 && png[15] == 82u8
+    assert png[25] == 2u8
+    let iend = png.len() - 12
+    assert std.bytes.load_u32_be(png.view_of(), iend) == 0u32
+    assert std.bytes.load_u32_be(png.view_of(), iend + 8) == 0xAE426082u32
+    let dec1 = decode_png_rgba_test(png.view_of(), 1u32, 1u32)?
+    assert dec1[0] == 255u8 && dec1[1] == 0u8 && dec1[2] == 0u8 && dec1[3] == 255u8
+
+    // 200x100 solid RGBA (> 65535 raw bytes) compresses cleanly and round-trips.
+    let big: Vec<u8> = Vec.filled(200 * 100 * 4, 17u8)
+    let png2 = encode_png_rgba(200u32, 100u32, big.view_of())
+    assert png2[25] == 6u8
+    assert png2.len() < 4096
+    assert decode_png_rgba_test(png2.view_of(), 200u32, 100u32)? == big
+
+    // All-opaque RGBA8 keeps color type 6 (required by --resume staging and flash-limit).
+    let opaque: Vec<u8> = Vec.filled(16 * 16 * 4, 255u8)
+    let opaque_png = encode_png_rgba(16u32, 16u32, opaque.view_of())
+    assert opaque_png[25] == 6u8
+    assert decode_png_rgba_test(opaque_png.view_of(), 16u32, 16u32)? == opaque
+
+    // Short pixel buffer zero-fill matches explicit zero-padded buffer byte-for-byte.
+    let short_px: [u8; 5] = [10u8, 20u8, 30u8, 40u8, 50u8]
+    let full_px: Vec<u8> = Vec.filled(400 * 4, 0u8)
+    for k in 0..5 { full_px[k] = short_px[k] }
+    let sp = encode_png_rgba(200u32, 2u32, short_px)
+    assert sp == encode_png_rgba(200u32, 2u32, full_px.view_of())
+    assert decode_png_rgba_test(sp.view_of(), 200u32, 2u32)? == full_px
+
+    // Empty height and zero width emit valid zlib streams.
+    let empty_px: [u8; 0] = []
+    check_empty_png_zlib(encode_png_rgb(4u32, 0u32, empty_px).view_of(), 0u32)?
+    check_empty_png_zlib(encode_png_rgb(0u32, 3u32, empty_px).view_of(), 3u32)?
+
+    // 256 MiB filtered-scanline boundary: 8192x8192 RGBA8 needs +8192 filter bytes and routes
+    // to the shared Sub-filtered fallback, while 8192x8191 RGBA8 and 8192x8192 RGB8 fit pkg/image.
+    assert !fits_pkg_image(0u32, 1u32, 3u64)
+    assert !fits_pkg_image(8192u32, 8192u32, 4u64)
+    assert fits_pkg_image(8192u32, 8191u32, 4u64)
+    assert fits_pkg_image(8192u32, 8192u32, 3u64)
+    // Overflow / out-of-range guards on the shared Sub-filtered fallback fail before allocating.
+    assert (try { bloodshot.encode_png_sub_fallback(1u32, 1u32, empty_px, 0u64, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(0x8000_0000u32, 1u32, empty_px, 4u64, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(2u32, 1u32, empty_px, std.u64.MAX, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(0x7FFF_FFFFu32, 0x7FFF_FFFFu32, empty_px, 4u64, 6u8)? }).is_err()
+    assert encode_png_rgb(0x8000_0000u32, 1u32, empty_px).is_empty()
+    assert encode_png_rgba(0x8000_0000u32, 1u32, empty_px).is_empty()
+}
+
+test "measure_png: pkg/image preserves straight-alpha RGB at alpha == 0 (8-bit and 16-bit)" {
+    let px8: [u8; 8] = [12u8, 134u8, 251u8, 0u8, 200u8, 55u8, 9u8, 255u8]
+    let png8 = encode_png_rgba(2u32, 1u32, px8)
+    let dec8 = decode_png_rgba_test(png8.view_of(), 2u32, 1u32)?
+    assert dec8[0] == 12u8 && dec8[1] == 134u8 && dec8[2] == 251u8 && dec8[3] == 0u8
+    assert dec8[4] == 200u8 && dec8[5] == 55u8 && dec8[6] == 9u8 && dec8[7] == 255u8
+
+    let px16: Vec<u16> = [0x1234u16, 0x89ABu16, 0xFEDCu16, 0u16, 0x0102u16, 0x0304u16, 0x0506u16, 0xFFFFu16]
+    let src16 = image.Image16 { width: 2u32, height: 1u32, color: .Rgba, samples: px16.clone() }
+    let png16 = image.png_encode_16(src16)?
+    let dec16 = image.png_decode_16(png16.view_of(), image.Caps.default())?
+    assert dec16.color == .Rgba && dec16.samples == px16
+}
+
+test "measure_png: 512x512 gradient and patterned RGB/RGBA compress >= 5x and round-trip bit-exact" {
+    let w: u64 = 512
+    let h: u64 = 512
+    let rgb: Vec<u8> = Vec.with_capacity(w * h * 3)
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let checker = if ((x >> 4) ^ (y >> 4)) & 1u64 == 0u64 { 0u64 } else { 24u64 }
+            let r = ((x >> 1) + checker) % 256u64
+            let g = ((y >> 1) + (x >> 3)) % 256u64
+            let b = ((x + y) >> 2) % 256u64
+            let a = if (x + y) % 64u64 == 0u64 { 180u64 } else { 255u64 }
+            rgb.push(r.to_u8())
+            rgb.push(g.to_u8())
+            rgb.push(b.to_u8())
+            rgba.push(r.to_u8())
+            rgba.push(g.to_u8())
+            rgba.push(b.to_u8())
+            rgba.push(a.to_u8())
+        }
+    }
+    let png_rgb = encode_png_rgb(512u32, 512u32, rgb.view_of())
+    let png_rgba = encode_png_rgba(512u32, 512u32, rgba.view_of())
+    assert png_rgb.len() * 5 < rgb.len()
+    assert png_rgba.len() * 5 < rgba.len()
+    assert png_rgba == encode_png_rgba(512u32, 512u32, rgba.view_of())
+    let dec_rgb = decode_png_rgba_test(png_rgb.view_of(), 512u32, 512u32)?
+    for i in 0..(w * h) {
+        assert dec_rgb[i * 4] == rgb[i * 3]
+        assert dec_rgb[i * 4 + 1] == rgb[i * 3 + 1]
+        assert dec_rgb[i * 4 + 2] == rgb[i * 3 + 2]
+        assert dec_rgb[i * 4 + 3] == 255u8
+    }
+    assert decode_png_rgba_test(png_rgba.view_of(), 512u32, 512u32)? == rgba
+}

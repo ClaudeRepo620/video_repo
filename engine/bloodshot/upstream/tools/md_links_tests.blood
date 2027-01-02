@@ -1,0 +1,153 @@
+/// Hermetic unit tests for `tools/md_links.blood`.
+namespace tools.md_links
+
+test "tools.md_links: GitHub slugger preserves double hyphens and duplicate suffixes" {
+    assert slugify("Lesson 2: turn a rim into a volume · Scene3D") == "lesson-2-turn-a-rim-into-a-volume--scene3d"
+    assert slugify("`Scene<T>` & `Mesh3D`") == "scenet--mesh3d"
+    assert slugify("[Guide](docs/guide.md) <code>v1</code>") == "guide-v1"
+    let anchors = collect_anchors("# Setup\n## Setup\n### Setup\n```md\n# Ignored\n```\n<a id=\"custom\"></a>\n")
+    assert anchors.contains("setup") && anchors.contains("setup-1") && anchors.contains("setup-2")
+    assert anchors.contains("custom") && !anchors.contains("ignored")
+}
+
+test "tools.md_links: checks relative files, anchors, ref defs, HTML attrs, and skips fences" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("md-links")
+        let root = "target/md-links-$pid-$nonce"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all("$root/docs")?
+        std.sys.Fs.make_dir_all("$root/pkg")?
+        std.sys.write_text("$root/pkg/skip.md", "[bad](missing.md)\n")?
+        std.sys.write_text("$root/docs/guide.md",
+            "## Lesson 2: turn a rim into a volume · Scene3D\n## Note\n## Note\n")?
+        std.sys.write_text("$root/docs/pic.png", "png")?
+        std.sys.write_text("$root/README.md",
+            "[ok](docs/guide.md#lesson-2-turn-a-rim-into-a-volume--scene3d)\n"
+        )?
+        let body = std.sys.Fs.read_text("$root/README.md")?
+        body.push("[dup](docs/guide.md#note-1)\n")
+        body.push("[ext](https://example.invalid/x)\n")
+        body.push("[ref][g]\n")
+        body.push("<img src=\"docs/pic.png\" /><a href=\"docs/guide.md#note\">n</a>\n")
+        body.push("`[inline](nope.md)`\n")
+        body.push("```md\n[fenced](nope.md)\n<a href=\"nope.md\">x</a>\n```\n")
+        body.push("[g]: docs/guide.md\n")
+        std.sys.write_text("$root/README.md", body)?
+        let (nf, nl, errs) = check_root(root)?
+        assert nf == 2 && nl == 5 && errs.is_empty()
+
+        body.push("[missing](docs/nope.md)\n")
+        body.push("[bad-anchor](docs/guide.md#no-such-heading)\n")
+        body.push("[bad-ref]: docs/also-nope.md\n")
+        std.sys.write_text("$root/README.md", body)?
+        let (_, _, bad) = check_root(root)?
+        assert bad.len() == 3
+        assert bad[0].contains("broken link: docs/nope.md")
+        assert bad[1].contains("broken anchor: docs/guide.md#no-such-heading")
+        assert bad[2].contains("broken link: docs/also-nope.md")
+    }
+}
+
+test "tools.md_links: ignores inline-code HTML anchors and supports Setext headings" {
+    let doc = "`<a id=\"code-only\">`\n"
+    doc.push("`<a id=\"skip\">` <a id=\"real\"></a>\n\n")
+    doc.push("Example\n=======\n\n")
+    doc.push("Sub Heading\n-----------\n\n")
+    doc.push("Example\n---\n\n")
+    doc.push("Multi\nLine\n====\n\n")
+    doc.push("Para\n\n---\n\n")
+    doc.push("Not Heading\n- - -\n\n")
+    doc.push("1. Item\n---\n\n2) Second\n===\n\n- Bullet\n---\n\n> Quote\n---\n\n    Indented\n---\n\n")
+    doc.push("See `\n<a id=\"ml-code\">\n` and <a id=\"ml-real\"></a>\n\n")
+    doc.push("Unclosed ` tick\n\n<a id=\"after-blank\"></a>\n\n")
+    doc.push("```md\nFenced\n======\n```\n")
+    let anchors = collect_anchors(doc)
+    assert !anchors.contains("code-only") && !anchors.contains("skip") && anchors.contains("real")
+    assert anchors.contains("example") && anchors.contains("example-1") && anchors.contains("sub-heading")
+    assert anchors.contains("multi-line")
+    assert !anchors.contains("para") && !anchors.contains("not-heading") && !anchors.contains("fenced")
+    assert !anchors.contains("1-item") && !anchors.contains("2-second") && !anchors.contains("bullet")
+    assert !anchors.contains("quote") && !anchors.contains("indented")
+    assert !anchors.contains("ml-code") && anchors.contains("ml-real") && anchors.contains("after-blank")
+
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("md-links-setext")
+        let root = "target/md-links-setext-$pid-$nonce"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/a.md", "`<a id=\"example\">`\n[link](#example)\n")?
+        std.sys.write_text("$root/b.md", "Example\n=======\n\n[link](#example)\n")?
+        let (nf, nl, errs) = check_root(root)?
+        assert nf == 2 && nl == 2 && errs.len() == 1
+        assert errs[0].contains("a.md:2: broken anchor: #example")
+    }
+}
+
+test "tools.md_links: handles unmatched heading backticks and thematic breaks" {
+    assert slugify("Foo ` [Bar](baz.md) <code>v1</code>") == "foo--bar-v1"
+    assert slugify("`foo") == "foo"
+    assert slugify("Use ` ``a`` [Bar](baz.md)") == "use--a-bar"
+
+    let doc = "# Heading with ` unmatched tick\n"
+    doc.push("<a id=\"after-atx\"></a> and `<a id=\"in-code\"></a>`\n\n")
+    doc.push("Unclosed ` before heading\n")
+    doc.push("## Next <a id=\"in-atx\"></a> `\n\n")
+    doc.push("` ``<a id=\"double-tick\"></a>``\n\n")
+    doc.push("***\nStar Title\n===\n\n")
+    doc.push("___\n---\n\n")
+    doc.push("___\nUnder Title\n---\n\n")
+    doc.push("_ _ _\nSpaced Under\n---\n\n")
+    doc.push("** *\nSpaced Star\n===\n\n")
+    doc.push("Para Before\n***\n---\n\n")
+    doc.push("Unclosed ` before break\n***\n<a id=\"after-break\"></a> `\n\n")
+    doc.push("Setext Wins\n---\n")
+    let anchors = collect_anchors(doc)
+    assert anchors.contains("heading-with--unmatched-tick")
+    assert anchors.contains("after-atx") && !anchors.contains("in-code")
+    assert anchors.contains("in-atx") && !anchors.contains("double-tick")
+    assert anchors.contains("star-title") && !anchors.contains("-star-title")
+    assert !anchors.contains("___")
+    assert anchors.contains("under-title") && !anchors.contains("___-under-title")
+    assert anchors.contains("spaced-under") && !anchors.contains("_-_-_-spaced-under")
+    assert anchors.contains("spaced-star") && !anchors.contains("--spaced-star")
+    assert !anchors.contains("para-before") && !anchors.contains("para-before-")
+    assert anchors.contains("after-break")
+    assert anchors.contains("setext-wins")
+}
+
+test "tools.md_links: skips node_modules directories" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("md-links-nm")
+        let root = "target/md-links-nm-$pid-$nonce"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all("$root/scripts/performance/node_modules/dep")?
+        std.sys.write_text("$root/scripts/performance/node_modules/dep/README.md", "[bad](missing.md)\n")?
+        std.sys.write_text("$root/README.md", "# Root\n[self](#root)\n")?
+        let (nf, nl, errs) = check_root(root)?
+        assert nf == 1 && nl == 1 && errs.is_empty()
+    }
+}
+
+test "tools.md_links: flushes HTML anchors across list items and table rows" {
+    let doc = "- first ` stray\n"
+    doc.push("- <a id=\"list-mid\"></a> second `\n")
+    doc.push("1. one ` stray\n")
+    doc.push("2. <a id=\"ord-mid\"></a> two\n")
+    doc.push("3. three ` stray\n")
+    doc.push("  - <a id=\"nested-mid\"></a> nested `\n")
+    doc.push("- wrap `\n  <a id=\"list-code\"></a>\n  ` done\n")
+    doc.push("| col |\n| --- |\n")
+    doc.push("| first ` |\n")
+    doc.push("| <a id=\"row-mid\"></a> |\n")
+    doc.push("| last ` |\n")
+    doc.push("<a id=\"after-table\"></a> `\n")
+    doc.push("| `<a id=\"row-code\"></a>` |\n")
+    let anchors = collect_anchors(doc)
+    assert anchors.contains("list-mid")
+    assert anchors.contains("ord-mid")
+    assert anchors.contains("nested-mid")
+    assert !anchors.contains("list-code")
+    assert anchors.contains("row-mid")
+    assert anchors.contains("after-table")
+    assert !anchors.contains("row-code")
+}

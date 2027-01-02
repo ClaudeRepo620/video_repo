@@ -1,0 +1,175 @@
+/// Seeded, random-access fields backed by `pkg/noise` (PCG RXS-M-XS counter hash,
+/// matching `src/mac/fx_noise_internal.h`). `Noise { seed: 17 }.perlin3(x, y, z)`
+/// returns the signed value and all its spatial partials in lattice units; unused
+/// axes are zero. Sample coordinates saturate at +/-2^28 before floor or skew;
+/// non-finite components sample 0.
+namespace bloodshot
+
+@derive(Copy)
+pub struct Noise { pub seed: u32 = 0 }
+
+@derive(Copy, Eq)
+pub struct NoisePoint {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub struct NoiseSample {
+    pub value: f32 = 0.0
+    pub gradient: NoisePoint = NoisePoint {}
+}
+
+@inline
+priv fn to_pkg_noise(n: Noise) -> noise.Noise { noise.Noise { seed: n.seed } }
+
+@inline
+priv fn from_pkg_point(p: noise.Point) -> NoisePoint {
+    NoisePoint { x: p.x, y: p.y, z: p.z, w: p.w }
+}
+
+@inline
+priv fn from_pkg_sample(s: noise.Sample) -> NoiseSample {
+    NoiseSample { value: s.value, gradient: from_pkg_point(s.gradient) }
+}
+
+@inline
+pub fn NoisePoint.scaled(a: NoisePoint, k: f32) -> NoisePoint {
+    from_pkg_point(noise.Point { x: a.x, y: a.y, z: a.z, w: a.w }.scaled(k))
+}
+
+@inline
+pub fn NoisePoint.add_scaled(a: NoisePoint, b: NoisePoint, k: f32) -> NoisePoint {
+    from_pkg_point(noise.Point { x: a.x, y: a.y, z: a.z, w: a.w }.add_scaled(noise.Point { x: b.x, y: b.y, z: b.z, w: b.w }, k))
+}
+
+@inline
+pub fn NoisePoint.dot(a: NoisePoint, b: NoisePoint) -> f32 {
+    noise.Point { x: a.x, y: a.y, z: a.z, w: a.w }.dot(noise.Point { x: b.x, y: b.y, z: b.z, w: b.w })
+}
+
+@inline
+pub fn Noise.hash(n: Noise, x: i32, y: i32, z: i32, w: i32) -> u32 {
+    to_pkg_noise(n).hash(x, y, z, w)
+}
+
+@inline
+pub fn Noise.signed(n: Noise, x: i32, y: i32, z: i32, w: i32) -> f32 {
+    to_pkg_noise(n).signed(x, y, z, w)
+}
+
+@inline
+pub fn noise_coord(x: f32) -> f32 { noise.noise_coord(x) }
+
+@inline
+pub fn Noise.value2(n: Noise, px: f32, py: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).value2(px, py)) }
+
+@inline
+pub fn Noise.value3(n: Noise, px: f32, py: f32, pz: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).value3(px, py, pz)) }
+
+@inline
+pub fn Noise.value4(n: Noise, px: f32, py: f32, pz: f32, pw: f32) -> NoiseSample {
+    from_pkg_sample(to_pkg_noise(n).value4(px, py, pz, pw))
+}
+
+@inline
+pub fn Noise.perlin2(n: Noise, px: f32, py: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).perlin2(px, py)) }
+
+@inline
+pub fn Noise.perlin3(n: Noise, px: f32, py: f32, pz: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).perlin3(px, py, pz)) }
+
+@inline
+pub fn Noise.perlin4(n: Noise, px: f32, py: f32, pz: f32, pw: f32) -> NoiseSample {
+    from_pkg_sample(to_pkg_noise(n).perlin4(px, py, pz, pw))
+}
+
+@inline
+pub fn Noise.simplex2(n: Noise, px: f32, py: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).simplex2(px, py)) }
+
+@inline
+pub fn Noise.simplex3(n: Noise, px: f32, py: f32, pz: f32) -> NoiseSample { from_pkg_sample(to_pkg_noise(n).simplex3(px, py, pz)) }
+
+@inline
+pub fn Noise.simplex4(n: Noise, px: f32, py: f32, pz: f32, pw: f32) -> NoiseSample {
+    from_pkg_sample(to_pkg_noise(n).simplex4(px, py, pz, pw))
+}
+
+// ── Shared internal lattice helpers (used by tex2d_* and sim/{particles,pyro}) ──
+
+priv const NOISE_CX: u32 = 0x9e3779b1u32
+priv const NOISE_CY: u32 = 0x85ebca77u32
+priv const NOISE_CZ: u32 = 0xc2b2ae3du32
+priv const NOISE_CW: u32 = 0x27d4eb2fu32
+priv const GRAD2_X: [f32; 8] = [1.0, -1.0, 0.0, 0.0, 0.70710678, -0.70710678, 0.70710678, -0.70710678]
+priv const GRAD2_Y: [f32; 8] = [0.0, 0.0, 1.0, -1.0, 0.70710678, 0.70710678, -0.70710678, -0.70710678]
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_pcg1(seed: u32, base: u32) -> u32 {
+    let s = (seed ^ base) * 747796405u32 + 2891336453u32
+    let m = ((s >> ((s >> 28u32) + 4u32)) ^ s) * 277803737u32
+    (m >> 22u32) ^ m
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_pcg8(h: simd<u32, 8>) -> simd<u32, 8> {
+    let s = h * std.simd.u32x8.splat(747796405u32) + std.simd.u32x8.splat(2891336453u32)
+    let sh = (s >> std.simd.u32x8.splat(28u32)) + std.simd.u32x8.splat(4u32)
+    let m = ((s >> sh) ^ s) * std.simd.u32x8.splat(277803737u32)
+    (m >> std.simd.u32x8.splat(22u32)) ^ m
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_grid8_base(xc: i32, yc: i32, zc: i32, wc: i32) -> simd<u32, 8> {
+    let x0 = xc.to_u32() * NOISE_CX
+    let x1 = (xc + 1i32).to_u32() * NOISE_CX
+    let y0 = yc.to_u32() * NOISE_CY
+    let y1 = (yc + 1i32).to_u32() * NOISE_CY
+    let z0 = zc.to_u32() * NOISE_CZ + wc.to_u32() * NOISE_CW
+    let z1 = (zc + 1i32).to_u32() * NOISE_CZ + wc.to_u32() * NOISE_CW
+    let xy00 = x0 + y0
+    let xy10 = x1 + y0
+    let xy01 = x0 + y1
+    let xy11 = x1 + y1
+    std.simd.u32x8.from_array([
+        xy00 + z0, xy10 + z0, xy01 + z0, xy11 + z0,
+        xy00 + z1, xy10 + z1, xy01 + z1, xy11 + z1,
+    ])
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn noise_grad2(h: u32) -> (f32, f32) {
+    let idx = (h & 7u32).to_u64()
+    (GRAD2_X[idx], GRAD2_Y[idx])
+}
+
+@inline @overflow(wrap) @budget(max_heap_allocs: 0)
+priv fn noise_grad3(h: u32) -> (f32, f32, f32) {
+    let q = h >> 2u32
+    let i = q - 3u32 * ((q.to_u64() * 0xAAAA_AAABu64) >> 33u64).to_u32()
+    let u = std.f32.from_bits(0x3f35_04f3u32 ^ ((h & 1u32) << 31u32))
+    let v = std.f32.from_bits(0x3f35_04f3u32 ^ ((h & 2u32) << 30u32))
+    let x = if i == 2u32 { 0.0f32 } else { u }
+    let y = if i == 0u32 { v } else if i == 1u32 { 0.0f32 } else { u }
+    let z = if i == 0u32 { 0.0f32 } else { v }
+    (x, y, z)
+}
+
+test "counter hash matches unsigned shader vectors including signed extrema" {
+    let n = Noise {}
+    assert n.hash(0, 0, 0, 0) == 0x07bb2fe2
+    assert Noise { seed: 1 }.hash(1, 2, 3, 4) == 0xd4cfa971
+    assert Noise { seed: 0xffffffff }.hash(-1, 54321, -1000, 7) == 0x76b75940
+    assert Noise { seed: 0xcafef00d }.hash(-2147483647 - 1, 2147483647, 0, 0) == 0x96a94a11
+}
+
+test "value visits the signed lattice samples and Perlin crosses zero with its gradient" {
+    let n = Noise { seed: 913 }
+    let a = n.value4(-3.0, 6.0, -1.0, 5.0)
+    assert a.value == n.signed(-3, 6, -1, 5)
+    assert a.gradient == NoisePoint {}
+    let p = n.perlin3(-3.0, 6.0, -1.0)
+    assert p.value == 0.0
+    assert (p.gradient.dot(p.gradient) - 4.0 / 3.0).abs() < 0.00001
+}

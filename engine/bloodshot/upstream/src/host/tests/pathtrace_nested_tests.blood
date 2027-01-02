@@ -1,0 +1,427 @@
+/// Nested dielectric medium stack GPU tests: index-matched zero internal Fresnel,
+/// outer Beer-Lambert absorption resume after exiting an inner cavity, rough nested
+/// glass, dispersion, 5-deep stack overflow, overlapping exit, and replay determinism.
+namespace bloodshot
+
+priv fn nd_all_finite_nonneg(frame: [f32]) -> bool {
+    for i in 0..frame.len() {
+        let v = frame[i]
+        if (std.f32.to_bits(v) & 0x7f80_0000u32) == 0x7f80_0000u32 || v < 0.0 { return false }
+    }
+    true
+}
+
+priv fn nd_bits_equal(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.f32.to_bits(a[i]) != std.f32.to_bits(b[i]) { return false }
+    }
+    true
+}
+
+priv fn nd_mean_rgb(frame: [f32]) -> (f32, f32, f32) {
+    let n = frame.len() / 4
+    let r = 0.0f32
+    let g = 0.0f32
+    let b = 0.0f32
+    for i in 0..n {
+        r += frame[4 * i]
+        g += frame[4 * i + 1]
+        b += frame[4 * i + 2]
+    }
+    let inv = 1.0f32 / n.to_f32()
+    (r * inv, g * inv, b * inv)
+}
+
+priv fn nd_max_abs_diff(a: [f32], b: [f32]) -> f32 {
+    let hi = 0.0f32
+    for i in 0..a.len() {
+        if (i & 3) == 3 { continue }
+        let d = std.f32.abs(a[i] - b[i])
+        if d > hi { hi = d }
+    }
+    hi
+}
+
+priv fn nd_index_match_scene(inner_ior: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(4.0, 4.0, 2.0), 0.0))
+    let sphere = g.add(Mesh3D.sphere(0.45, 3))
+    let s = Scene3D {}
+    // Narrow 16 deg FOV keeps un-deviated slab rays inside |x| < 1.5, missing the x = +-2.5 cards.
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 16.0 }
+    s.begin(cam, Trace3D { sample_key: .Some(101u64), spp: 32u32, bounces: 12u32, firefly_limit: 0.0 })
+    s.instance(slab, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0 })
+    if inner_ior > 0.0 {
+        s.instance(sphere, Transform3D {}, Material3D { ior: inner_ior, transmission: 1.0 })
+    }
+    let side = Material3D { emission: v3(10.0, 10.0, 10.0) }
+    s.instance(panel, Transform3D.at(v3(2.5, 0.0, 0.0)).yaw(-std.f32.PI * 0.5).scaled(8.0, 6.0, 1.0), side)
+    s.instance(panel, Transform3D.at(v3(-2.5, 0.0, 0.0)).yaw(std.f32.PI * 0.5).scaled(8.0, 6.0, 1.0), side)
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+test "bloodshot.gpu: index-matched inner dielectric produces zero internal reflection or refraction" {
+    provide { Host, std.sys.SystemStdio } {
+        let bare = nd_index_match_scene(0.0)?
+        let matched = nd_index_match_scene(1.5)?
+        let water = nd_index_match_scene(1.33)?
+        let air = nd_index_match_scene(1.0001)?
+        assert nd_all_finite_nonneg(matched) && nd_all_finite_nonneg(water) && nd_all_finite_nonneg(air)
+        let d_match = nd_max_abs_diff(bare, matched)
+        let d_water = nd_max_abs_diff(bare, water)
+        let d_air = nd_max_abs_diff(bare, air)
+        let (m_bare, _, _) = nd_mean_rgb(bare)
+        let (m_match, _, _) = nd_mean_rgb(matched)
+        let (m_water, _, _) = nd_mean_rgb(water)
+        let (m_air, _, _) = nd_mean_rgb(air)
+        std.sys.Stdio.eprintln("nested index-match: bare=${m_bare} match=${m_match} (max_diff=${d_match}) water=${m_water} (max_diff=${d_water}) air=${m_air} (max_diff=${d_air})")
+        assert d_match < 0.0001
+        assert d_water > 0.1 && m_water > 0.05
+        assert d_air > 0.5 && m_air > m_water
+    }
+}
+
+priv fn nd_absorb_scene(with_bubble: bool) -> (f32, f32, f32) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(6.0, 6.0, 2.0), 0.0))
+    let bubble = g.add(Mesh3D.sphere(0.15, 3))
+    let s = Scene3D {}
+    // 0.2 deg FOV traces a tight axial pencil (r <= 0.011 << 0.15) through the bubble center.
+    let cam = Camera3D { eye: v3(0.0, 0.0, 6.0), target: v3(0.0, 0.0, 0.0), focus_distance: 6.0, fov_y_deg: 0.2 }
+    s.begin(cam, Trace3D { sample_key: .Some(103u64), spp: 128u32, bounces: 12u32, firefly_limit: 0.0 })
+    s.instance(slab, Transform3D {}, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.0, 2.0, 2.0)
+    })
+    if with_bubble {
+        s.instance(bubble, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0 })
+    }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(10.0, 10.0, 1.0),
+        Material3D { emission: v3(1.0, 1.0, 1.0) })
+    let frame = trace_size(g, s, 16u32, 16u32)?
+    assert nd_all_finite_nonneg(frame)
+    nd_mean_rgb(frame)
+}
+
+test "bloodshot.gpu: outer Beer-Lambert absorption resumes after exiting an inner clear sphere" {
+    provide { Host, std.sys.SystemStdio } {
+        let (sr, sg, sb) = nd_absorb_scene(false)?
+        let (br, bg, bb) = nd_absorb_scene(true)?
+        // Outer Fresnel at normal incidence (ior=1.5): R = 0.04, (1-R)^2 = 0.9216.
+        // Solid d=2.0: exp(-4.0) = 0.018316 -> 0.016880.
+        // Bubble d=2.0-0.3=1.7: exp(-3.4) = 0.033373 -> 0.030757 (vs old scalar bug exp(-1.7) = 0.18268).
+        let fresnel_t = 0.9216f32
+        let exp_solid = 0.0183156f32 * fresnel_t
+        let exp_bubble = 0.0333733f32 * fresnel_t
+        std.sys.Stdio.eprintln("nested absorb: solid=(${sr},${sg},${sb}) T_g=${sg/fresnel_t} bubble=(${br},${bg},${bb}) T_g=${bg/fresnel_t} (expect T_g=0.033373, g=${exp_bubble})")
+        assert std.f32.abs(sg - exp_solid) < 0.002 && std.f32.abs(sb - exp_solid) < 0.002
+        assert std.f32.abs(bg - exp_bubble) < 0.002 && std.f32.abs(bb - exp_bubble) < 0.002
+        assert bg > sg * 1.5 && bg < 0.04
+        assert std.f32.abs(br - 0.9231) < 0.02 && std.f32.abs(sr - 0.9231) < 0.02
+    }
+}
+
+priv fn nd_concentric_scene() -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let s0 = g.add(Mesh3D.sphere(0.90, 2))
+    let s1 = g.add(Mesh3D.sphere(0.72, 2))
+    let s2 = g.add(Mesh3D.sphere(0.54, 2))
+    let s3 = g.add(Mesh3D.sphere(0.36, 2))
+    let s4 = g.add(Mesh3D.sphere(0.18, 2))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 2.8), target: v3(0.0, 0.0, 0.0), focus_distance: 2.8, fov_y_deg: 36.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(107u64), spp: 16u32, bounces: 16u32, firefly_limit: 0.0
+        environment: v3(1.0, 1.0, 1.0)
+    })
+    s.instance(s0, Transform3D {}, Material3D { ior: 1.50, transmission: 1.0, sigma_a: v3(0.0, 0.2, 0.4) })
+    s.instance(s1, Transform3D {}, Material3D { ior: 1.33, transmission: 1.0, sigma_a: v3(0.1, 0.0, 0.1) })
+    s.instance(s2, Transform3D {}, Material3D { ior: 1.52, transmission: 1.0, dispersion: 0.004 })
+    s.instance(s3, Transform3D {}, Material3D {
+        ior: 1.40, transmission: 1.0, transmission_roughness: 0.08, sigma_a: v3(0.2, 0.1, 0.0)
+    })
+    s.instance(s4, Transform3D {}, Material3D { ior: 1.60, transmission: 1.0 })
+    trace_size(g, s, 24u32, 24u32)?
+}
+
+priv fn nd_overlap_scene() -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let slab = g.add(Mesh3D.slab(v3(2.0, 2.0, 1.0), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 20.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(109u64), spp: 16u32, bounces: 12u32, firefly_limit: 0.0
+        split_glass: true, environment: v3(1.0, 1.0, 1.0)
+    })
+    // Overlapping slabs: enter A (z=0.7), enter B (z=0.3), exit A (z=-0.3), exit B (z=-0.7).
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, 0.2)), Material3D { ior: 1.50, transmission: 1.0 })
+    s.instance(slab, Transform3D.at(v3(0.0, 0.0, -0.2)), Material3D {
+        ior: 1.33, transmission: 0.85, sigma_a: v3(0.1, 0.3, 0.5)
+    })
+    trace_size(g, s, 16u32, 16u32)?
+}
+
+test "bloodshot.gpu: 5-deep nested rough glass overflow and overlapping exit replay deterministically" {
+    provide { Host, std.sys.SystemStdio } {
+        let a = nd_concentric_scene()?
+        let b = nd_concentric_scene()?
+        assert nd_all_finite_nonneg(a) && nd_bits_equal(a, b)
+        let (mr, mg, mb) = nd_mean_rgb(a)
+        assert mr > 0.05 && mg > 0.05 && mb > 0.05
+
+        let oa = nd_overlap_scene()?
+        let ob = nd_overlap_scene()?
+        assert nd_all_finite_nonneg(oa) && nd_bits_equal(oa, ob)
+        let (ovr, _, _) = nd_mean_rgb(oa)
+        assert ovr > 0.05
+        std.sys.Stdio.eprintln("nested overflow/overlap: concentric=(${mr},${mg},${mb}) overlap_r=${ovr} deterministic=true")
+    }
+}
+
+priv fn overlap_bounce_probe(bounces: u32) -> f32 needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let wall = g.add(Mesh3D.slab(v3(4.0, 4.0, 0.2), 0.0))
+    let liquid = g.add(Mesh3D.slab(v3(4.0, 4.0, 0.9), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 6.0 }
+    s.begin(cam, Trace3D { sample_key: .Some(113u64), spp: 64u32, bounces, firefly_limit: 0.0 })
+    // 6 interfaces along -z: 4 real refractions (0.6, 0.45, -0.4, -0.6) + 2 eta=1 overlap exits (0.4, -0.45).
+    let clear_glass = Material3D { ior: 1.52, transmission: 1.0 }
+    s.instance(wall, Transform3D.at(v3(0.0, 0.0, 0.5)), clear_glass)
+    s.instance(wall, Transform3D.at(v3(0.0, 0.0, -0.5)), clear_glass)
+    s.instance(liquid, Transform3D {}, Material3D { ior: 1.46, transmission: 1.0 })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(10.0, 10.0, 1.0),
+        Material3D { emission: v3(1.0, 1.0, 1.0) })
+    let frame = trace_size(g, s, 8u32, 8u32)?
+    assert nd_all_finite_nonneg(frame)
+    let (r, _, _) = nd_mean_rgb(frame)
+    r
+}
+
+test "bloodshot.gpu: eta=1 nested-dielectric overlap exits do not consume the bounce budget" {
+    provide { Host, std.sys.SystemStdio } {
+        let b4 = overlap_bounce_probe(4u32)?
+        let b5 = overlap_bounce_probe(5u32)?
+        let b12 = overlap_bounce_probe(12u32)?
+        std.sys.Stdio.eprintln("nested overlap bounces: b4=${b4} b5=${b5} b12=${b12}")
+        // 4 real refractions + 1 non-terminal hit on the emissive backdrop needs bounces=5
+        // once the 2 eta=1 overlap exits are free (previously needed bounces=7, so b5 was 0).
+        assert b4 < 0.01
+        assert b5 > 0.80
+        assert std.f32.abs(b5 - b12) < 0.05
+    }
+}
+
+priv fn nd_trace_ext(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32>
+    needs { Host } fails { Error } {
+    let n = w.to_u64() * h.to_u64() * 4u64
+    let pixels = std.buf.filled<f32>(n, 0.0)
+    let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
+    if Host.pathtrace_linear_mat_ext(
+        g.vertices, g.indices, g.spans, g.maps, s.params,
+        s.mat_exts.data, s.mat_exts.ext_of_draw,
+        w, h, mut rgba,
+    ) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D nested MatExt probe failed"))
+    }
+    rgba.to_vec()
+}
+
+priv fn nd_priority_spheres_scene(order: [u8; 4]) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let m_glass = g.add(Mesh3D.sphere(0.72, 2))
+    let m_water = g.add(Mesh3D.sphere(0.62, 2))
+    let m_ice = g.add(Mesh3D.sphere(0.32, 2))
+    let m_bubble = g.add(Mesh3D.sphere(0.18, 2))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.1, 2.8), target: v3(0.0, 0.0, 0.0), focus_distance: 2.8, fov_y_deg: 38.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(211u64), spp: 16u32, bounces: 14u32, firefly_limit: 0.0,
+        environment: v3(0.35, 0.40, 0.48),
+    })
+    for tag in order {
+        if tag == 0u8 {
+            // Glass (priority 2) overlaps water (priority 1).
+            s.instance(m_glass, Transform3D.at(v3(-0.18, 0.0, 0.0)), Material3D {
+                ior: 1.52, transmission: 1.0, sigma_a: v3(0.05, 0.05, 0.2), dielectric_priority: 2u8,
+            })
+        } else if tag == 1u8 {
+            s.instance(m_water, Transform3D.at(v3(0.16, -0.04, 0.02)), Material3D {
+                ior: 1.333, transmission: 1.0, sigma_a: v3(0.1, 1.8, 2.6), dielectric_priority: 1u8,
+            })
+        } else if tag == 2u8 {
+            // Ice (priority 3) overlaps both glass and water.
+            s.instance(m_ice, Transform3D.at(v3(0.04, 0.10, 0.08)), Material3D {
+                ior: 1.31, transmission: 1.0, sigma_a: v3(0.4, 0.08, 0.02), dielectric_priority: 3u8,
+            })
+        } else {
+            // Air bubble (priority 4, ior == 1.0) inside water and overlapping ice.
+            s.instance(m_bubble, Transform3D.at(v3(0.18, 0.02, 0.12)), Material3D {
+                ior: 1.0, transmission: 1.0, dielectric_priority: 4u8,
+            })
+        }
+    }
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(6.0, 6.0, 1.0),
+        Material3D { emission: v3(1.2, 1.0, 0.8) })
+    nd_trace_ext(g, s, 24u32, 24u32)?
+}
+
+priv fn nd_priority_wall_probe(glass_prio: u8, liquid_prio: u8) -> (f32, f32, f32) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    // Two clear glass walls at z in [0.4, 0.8] and [-0.8, -0.4] (inner gap = 0.8 m).
+    // Absorbing liquid spans z in [-0.7, 0.7] (1.4 m, overlapping 0.3 m into each wall).
+    let wall = g.add(Mesh3D.slab(v3(6.0, 6.0, 0.4), 0.0))
+    let liquid = g.add(Mesh3D.slab(v3(6.0, 6.0, 1.4), 0.0))
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 0.4 }
+    s.begin(cam, Trace3D { sample_key: .Some(223u64), spp: 64u32, bounces: 10u32, firefly_limit: 0.0 })
+    // Index-matched (1.5) so only Beer-Lambert path length determines G/R.
+    let glass = Material3D { ior: 1.5, transmission: 1.0, dielectric_priority: glass_prio }
+    s.instance(wall, Transform3D.at(v3(0.0, 0.0, 0.6)), glass.clone())
+    s.instance(wall, Transform3D.at(v3(0.0, 0.0, -0.6)), glass)
+    s.instance(liquid, Transform3D {}, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.0, 2.0, 2.0), dielectric_priority: liquid_prio,
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(10.0, 10.0, 1.0),
+        Material3D { emission: v3(1.0, 1.0, 1.0) })
+    let px = nd_trace_ext(g, s, 8u32, 8u32)?
+    assert nd_all_finite_nonneg(px)
+    nd_mean_rgb(px)
+}
+
+test "bloodshot.gpu: dielectric_priority resolves overlapping glass/water/ice/bubble independent of draw order" {
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("nested")? { return } } }
+    provide { Host, std.sys.SystemStdio } {
+        let a = nd_priority_spheres_scene([0u8, 1u8, 2u8, 3u8])?
+        let b = nd_priority_spheres_scene([3u8, 2u8, 1u8, 0u8])?
+        let c = nd_priority_spheres_scene([1u8, 3u8, 0u8, 2u8])?
+        assert nd_all_finite_nonneg(a) && nd_all_finite_nonneg(b) && nd_all_finite_nonneg(c)
+        let dab = nd_max_abs_diff(a, b)
+        let dac = nd_max_abs_diff(a, c)
+        std.sys.Stdio.eprintln("nested priority draw-order: max_diff(ab)=$dab max_diff(ac)=$dac")
+        assert nd_bits_equal(a, b) && nd_bits_equal(a, c)
+
+        // Glass (2) > liquid (1): liquid spans only the 0.8 m cavity -> G/R = exp(-1.6) = 0.2019.
+        // Liquid (2) > glass (1): liquid spans the full 1.4 m slab -> G/R = exp(-2.8) = 0.0608.
+        let (gr, gg, _) = nd_priority_wall_probe(2u8, 1u8)?
+        let (lr, lg, _) = nd_priority_wall_probe(1u8, 2u8)?
+        let ratio_glass_wins = gg / gr
+        let ratio_liq_wins = lg / lr
+        std.sys.Stdio.eprintln("nested priority wall: glass_wins G/R=$ratio_glass_wins (expect 0.2019) liq_wins G/R=$ratio_liq_wins (expect 0.0608)")
+        assert std.f32.abs(ratio_glass_wins - 0.2019) < 0.015
+        assert std.f32.abs(ratio_liq_wins - 0.0608) < 0.015
+
+        // Verify ior=1.0 air bubble (priority 3) inside water (priority 1) refracts/reflects like air, not opaque.
+        let gb = Geometry3D {}
+        let panel = gb.add(Mesh3D.panel())
+        let tank = gb.add(Mesh3D.slab(v3(4.0, 4.0, 2.0), 0.0))
+        let bub = gb.add(Mesh3D.sphere(0.45, 3))
+        let sb = Scene3D {}
+        sb.begin(
+            Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 16.0 },
+            Trace3D { sample_key: .Some(227u64), spp: 32u32, bounces: 12u32, firefly_limit: 0.0 },
+        )
+        sb.instance(tank, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, dielectric_priority: 1u8 })
+        sb.instance(bub, Transform3D {}, Material3D { ior: 1.0, transmission: 1.0, dielectric_priority: 3u8 })
+        let side = Material3D { emission: v3(10.0, 10.0, 10.0) }
+        sb.instance(panel, Transform3D.at(v3(2.5, 0.0, 0.0)).yaw(-std.f32.PI * 0.5).scaled(8.0, 6.0, 1.0), side.clone())
+        sb.instance(panel, Transform3D.at(v3(-2.5, 0.0, 0.0)).yaw(std.f32.PI * 0.5).scaled(8.0, 6.0, 1.0), side)
+        let bpx = nd_trace_ext(gb, sb, 24u32, 24u32)?
+        let (bm, _, _) = nd_mean_rgb(bpx)
+        std.sys.Stdio.eprintln("nested priority ior=1.0 bubble mean=$bm")
+        assert nd_all_finite_nonneg(bpx) && bm > 0.5
+    }
+}
+
+test "bloodshot.gpu: 8-slot MediumStack preserves 5th-layer absorption across 8 nested slabs" {
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("nested 8-slot")? { return } } }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // 8 concentric index-matched (ior=1.5) slabs of thicknesses 3.2, 2.8, 2.4, 2.0, 1.6, 1.2, 0.8, 0.4.
+        // Only layer 4 (0-based, the 5th layer, thickness 1.6) absorbs; layer 5 (1.2) carves out its core,
+        // leaving 0.2 m on entry + 0.2 m on exit = 0.4 m of sigma_a = 4.0 -> G/R = exp(-1.6) = 0.2019.
+        // On a 4-slot stack, layer 4 was overwritten by layers 5..7 so the 0.2 m exit segment was lost (exp(-0.8) = 0.4493).
+        let s = Scene3D {}
+        let cam = Camera3D { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), focus_distance: 5.0, fov_y_deg: 0.4 }
+        s.begin(cam, Trace3D { sample_key: .Some(229u64), spp: 64u32, bounces: 20u32, firefly_limit: 0.0 })
+        for i in 0u64..8u64 {
+            let thick = 3.2f32 - 0.4f32 * i.to_f32()
+            let m = g.add(Mesh3D.slab(v3(6.0, 6.0, thick), 0.0))
+            let sa = if i == 4u64 { v3(0.0, 4.0, 4.0) } else { v3(0.0, 0.0, 0.0) }
+            s.instance(m, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, sigma_a: sa })
+        }
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -3.0)).scaled(10.0, 10.0, 1.0),
+            Material3D { emission: v3(1.0, 1.0, 1.0) })
+        let a = trace_size(g, s, 8u32, 8u32)?
+        let b = trace_size(g, s, 8u32, 8u32)?
+        assert nd_all_finite_nonneg(a) && nd_bits_equal(a, b)
+        let (r, gr, _) = nd_mean_rgb(a)
+        let ratio = gr / r
+        std.sys.Stdio.eprintln("nested 8-deep: G/R=$ratio (expect 0.2019, old 4-slot 0.4493)")
+        assert std.f32.abs(ratio - 0.2019) < 0.02
+    }
+}
+
+test "bloodshot.scene3d: sphere_cloud preserves mat_exts across interleaved draws" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 30.0 }
+    s.begin(cam, Trace3D { sample_key: .Some(1u64), spp: 1u32, bounces: 1u32 })
+
+    let bubbles = SphereCloud3D {}
+    bubbles.push(v3(0.0, 0.0, 0.0), 0.1f32)
+    let empty = SphereCloud3D {}
+    let dust = SphereCloud3D {}
+    dust.push(v3(0.2, 0.0, 0.0), 0.05f32)
+
+    // Draw 0: liquid (priority 1).
+    s.instance(panel, Transform3D {}, Material3D { ior: 1.33, transmission: 1.0, dielectric_priority: 1u8 })
+    // Cloud 0 (submitted before later instances): air bubble (priority 3, matte_group 2).
+    s.sphere_cloud(bubbles.clone(), Transform3D {}, Material3D {
+        ior: 1.0, transmission: 1.0, dielectric_priority: 3u8, matte_group: 2u8
+    })
+    // Empty cloud must be ignored without shifting indices or emitting a MatExt record.
+    s.sphere_cloud(empty, Transform3D {}, Material3D { dielectric_priority: 9u8 })
+    // Draw 1: plain panel (no MatExt).
+    s.instance(panel, Transform3D {}, Material3D { albedo: v3(0.5, 0.5, 0.5) })
+    // Draw 2: glass (priority 2).
+    s.instance(panel, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, dielectric_priority: 2u8 })
+    // Cloud 1: plain dust (no MatExt).
+    s.sphere_cloud(dust, Transform3D {}, Material3D { albedo: v3(0.8, 0.8, 0.8) })
+    // Cloud 2: same MatExt as cloud 0 (must deduplicate).
+    s.sphere_cloud(bubbles, Transform3D {}, Material3D {
+        ior: 1.0, transmission: 1.0, dielectric_priority: 3u8, matte_group: 2u8
+    })
+
+    // 3 unique MatExt records; ext_of_draw maps [draw 0..2, cloud 0..2].
+    assert s.mat_exts.data.len() == 3u64 * MAT_EXT_WORDS
+    assert s.mat_exts.ext_of_draw.len() == 6u64
+    let e0 = s.mat_exts.ext_of_draw[0]
+    let e1 = s.mat_exts.ext_of_draw[1]
+    let e2 = s.mat_exts.ext_of_draw[2]
+    let c0 = s.mat_exts.ext_of_draw[3]
+    let c1 = s.mat_exts.ext_of_draw[4]
+    let c2 = s.mat_exts.ext_of_draw[5]
+    assert e0 > 0u32 && e1 == 0u32 && e2 > 0u32
+    assert c0 > 0u32 && c1 == 0u32 && c2 == c0
+    assert c0 != e0 && c0 != e2
+    // Word 25 = matte_group, word 51 = dielectric_priority (BsMatExt ABI).
+    assert s.mat_exts.data[(e0 - 1u32).to_u64() * MAT_EXT_WORDS + 51u64] == 1u32
+    assert s.mat_exts.data[(e2 - 1u32).to_u64() * MAT_EXT_WORDS + 51u64] == 2u32
+    assert s.mat_exts.data[(c0 - 1u32).to_u64() * MAT_EXT_WORDS + 51u64] == 3u32
+    assert s.mat_exts.data[(c0 - 1u32).to_u64() * MAT_EXT_WORDS + 25u64] == 2u32
+
+    provide { Host } {
+        assert Host.canvas_mat_ext(s.mat_exts.data, s.mat_exts.ext_of_draw) == 1
+        assert Host.canvas_spheres(s.spheres.data, s.spheres.ext, s.spheres.spans, s.spheres.materials) == 1
+        assert Host.canvas_spheres([], [], [], []) == 1
+        assert Host.canvas_mat_ext([], []) == 1
+    }
+}

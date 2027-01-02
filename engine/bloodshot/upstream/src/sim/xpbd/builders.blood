@@ -1,0 +1,593 @@
+/// Body builders for `XpbdWorld`: cloth grid, arbitrary cloth triangle mesh,
+/// tetrahedral softbody box, and discrete elastic rod.
+namespace bloodshot
+
+@derive(Copy)
+priv struct XpbdEdgeRec {
+    priv a: u32
+    priv b: u32
+    priv opp: u32
+    priv lo: u32
+    priv hi: u32
+    priv area: f32
+    priv paired: bool
+    priv next: Option<u32>
+}
+
+@inline @overflow(wrap)
+priv fn is_grid_shear_edge(grid_stride: Option<u32>, lo: u32, hi: u32) -> bool {
+    let .Some(s) = grid_stride else { return false }
+    let d = hi - lo
+    // When `cols == 1` (`s == 2`), `i01 - i10 == 1` matches horizontal edges,
+    // so distinguish `(2*iz + 1, 2*iz + 2)` from `(2*iz, 2*iz + 1)` by parity of `lo`.
+    d == s + 1u32 || (d == s - 1u32 && (s > 2u32 || (lo & 1u32) == 1u32))
+}
+
+@inline @overflow(wrap)
+priv fn kuhn_edge_bit(diff: u64, vx: u64, plane: u64) -> u8 {
+    if diff < plane {
+        if diff == 1 { 1u8 } else if diff == vx { 2u8 } else { 4u8 }
+    } else {
+        let d = diff - plane
+        if d == 0 { 8u8 } else if d == 1 { 16u8 } else if d == vx { 32u8 } else { 64u8 }
+    }
+}
+
+/// Add a rectangular cloth sheet with alternating checkerboard (union-jack)
+/// diagonals. Each quad carries one diagonal shear bar along its mesh hinge
+/// (never a second cross-diagonal bar, which would lock out-of-plane bending)
+/// at `0.5 * shear_compliance` so a single diagonal matches the 2D shear
+/// modulus `G = 1 / shear_compliance` (`U = 0.5 * k * (L * gamma / sqrt(2))^2`).
+pub fn XpbdWorld.add_cloth_grid(mut w: XpbdWorld, spec: ClothGridSpec, mat: ClothMaterial) -> XpbdBody {
+    let cols = std.num.max<u32>(spec.cols, 1).to_u64()
+    let rows = std.num.max<u32>(spec.rows, 1).to_u64()
+    let width = std.num.max<f32>(spec.width, 1.0e-4)
+    let depth = std.num.max<f32>(spec.depth, 1.0e-4)
+    let stride = cols + 1
+    let rot = spec.rotation.normalized()
+    let nv = (rows + 1) * stride
+    let mesh = Mesh3D {}
+    mesh.positions.reserve(nv)
+    mesh.normals.reserve(nv)
+    mesh.uvs.reserve(nv)
+    mesh.indices.reserve(rows * cols * 6)
+    let up = rot.rotate(v3(0.0, 1.0, 0.0))
+
+    for iz in 0..=rows {
+        let vf = iz.to_f32() / rows.to_f32()
+        let lz = (vf - 0.5) * depth
+        for ix in 0..=cols {
+            let uf = ix.to_f32() / cols.to_f32()
+            let lx = (uf - 0.5) * width
+            let pos = spec.center.add(rot.rotate(v3(lx, 0.0, lz)))
+            mesh.vertex(pos, up, uf, 1.0 - vf)
+        }
+    }
+
+    for iz in 0..rows {
+        for ix in 0..cols {
+            let i00 = iz * stride + ix
+            let i10 = i00 + 1
+            let i01 = i00 + stride
+            let i11 = i01 + 1
+            if (ix + iz) % 2 == 0 {
+                mesh.triangle(i00, i01, i11)
+                mesh.triangle(i00, i11, i10)
+            } else {
+                mesh.triangle(i00, i01, i10)
+                mesh.triangle(i10, i01, i11)
+            }
+        }
+    }
+
+    let shear_c = 0.5 * std.num.max<f32>(mat.shear_compliance, 0.0)
+    let grid_mat = ClothMaterial { shear_compliance: shear_c, ..mat }
+    w.build_cloth(mesh, grid_mat, spec.velocity, .Some(stride.to_u32()))
+}
+
+/// Add an arbitrary indexed triangle-mesh cloth body (world-space positions).
+/// Builds lumped area-weighted vertex masses, one distance constraint per unique
+/// edge (blending stretch and shear stiffness `1 / alpha` and Rayleigh damping
+/// by `sin^2(2 a)` from the full UV metric when UVs are present and
+/// non-degenerate), and one signed dihedral bend constraint per shared interior edge.
+pub fn XpbdWorld.add_cloth_mesh(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial) -> XpbdBody {
+    let first = w.dists.len()
+    let body = w.build_cloth(mesh, mat, v3(0.0, 0.0, 0.0), .None)
+    apply_uv_weave(mut w, mesh, mat, first, body.first_vertex)
+    body
+}
+
+@overflow(wrap)
+priv fn XpbdWorld.build_cloth(mut w: XpbdWorld, mesh: Mesh3D, mat: ClothMaterial,
+                              vel: V3, grid_stride: Option<u32>) -> XpbdBody {
+    let body_id = w.bodies.len().to_u32()
+    let first_v = w.particles.len().to_u32()
+    let nv = mesh.positions.len()
+    let density = std.num.max<f32>(mat.density, 1.0e-4)
+    let radius = std.num.max<f32>(mat.thickness * 0.5, 0.0)
+    let friction = std.num.max<f32>(mat.friction, 0.0)
+    let stretch_c = std.num.max<f32>(mat.stretch_compliance, 0.0)
+    let shear_c = std.num.max<f32>(mat.shear_compliance, 0.0)
+    let bend_c = std.num.max<f32>(mat.bend_compliance, 0.0)
+    let stretch_d = std.num.max<f32>(mat.stretch_damping, 0.0)
+    let shear_d = std.num.max<f32>(mat.shear_damping, 0.0)
+    let bend_d = std.num.max<f32>(mat.bend_damping, 0.0)
+    let bend_hb = 0.5 * std.num.max<f32>(mat.bend_hysteresis, 0.0)
+    let tear_s = std.num.max<f32>(mat.tear_strain, 0.0)
+    let init_vel = if vector_finite(vel) { vel } else { v3(0.0, 0.0, 0.0) }
+
+    let masses = Vec.filled<f32>(nv, 0.0)
+    let n_tri = mesh.indices.len() / 3
+    for ti in 0..n_tri {
+        let la = mesh.indices[ti * 3].to_u64()
+        let lb = mesh.indices[ti * 3 + 1].to_u64()
+        let lc = mesh.indices[ti * 3 + 2].to_u64()
+        if la >= nv || lb >= nv || lc >= nv || la == lb || lb == lc || lc == la { continue }
+        let pa = mesh.positions[la]
+        let pb = mesh.positions[lb]
+        let pc = mesh.positions[lc]
+        let area = 0.5 * pb.sub(pa).cross(pc.sub(pa)).length()
+        if area > 1.0e-12 && std.f32.is_finite(area) {
+            let m = area * density / 3.0
+            masses[la] += m; masses[lb] += m; masses[lc] += m
+        }
+    }
+
+    let est_e = n_tri + n_tri / 2 + 4
+    w.particles.reserve(nv)
+    w.tris.reserve(n_tri)
+    w.dists.reserve(est_e)
+    w.bends.reserve(est_e)
+    for i in 0..nv {
+        let p = if vector_finite(mesh.positions[i]) { mesh.positions[i] } else { v3(0.0, 0.0, 0.0) }
+        let uv = if i < mesh.uvs.len() { mesh.uvs[i] } else { UV3D { u: 0.0, v: 0.0 } }
+        let inv_m = if masses[i] > 1.0e-12 { 1.0 / masses[i] } else { 0.0 }
+        w.particles.push(XpbdParticle {
+            pos: p, prev: p, vel: init_vel, uv,
+            inv_mass: inv_m, rest_inv_mass: inv_m,
+            radius, friction, body: body_id,
+        })
+    }
+
+    // Intrusive edge table bucketed by `min(lu, lv)`, spilling chains past
+    // `EDGE_CHAIN_CAP` into a lazy `(lo, hi)` hash table to stay O(1) on fan hubs.
+    let head: Vec<Option<u32>> = Vec.filled(nv, .None)
+    let spill: Vec<Option<u32>> = []
+    let edge_recs: Vec<XpbdEdgeRec> = Vec.with_capacity(est_e)
+    let shear_dists: Vec<XpbdDist> = Vec.with_capacity(if grid_stride is .Some(_) { n_tri / 2 } else { 0 })
+    let m_idx = mesh.indices.view_of()
+    for ti in 0..n_tri {
+        let la = m_idx[ti * 3]
+        let lb = m_idx[ti * 3 + 1]
+        let lc = m_idx[ti * 3 + 2]
+        if la.to_u64() >= nv || lb.to_u64() >= nv || lc.to_u64() >= nv { continue }
+        if la == lb || lb == lc || lc == la { continue }
+        let ga = first_v + la
+        let gb = first_v + lb
+        let gc = first_v + lc
+        let pa = w.particles[ga.to_u64()].pos
+        let pb = w.particles[gb.to_u64()].pos
+        let pc = w.particles[gc.to_u64()].pos
+        let area = 0.5 * pb.sub(pa).cross(pc.sub(pa)).length()
+        if !(area > 1.0e-12) || !std.f32.is_finite(area) { continue }
+        w.tris.push(XpbdTri { a: ga, b: gb, c: gc, body: body_id, aero: true })
+
+        let edges: [(u32, u32, u32, u32, u32); 3] = [
+            (ga, gb, gc, la, lb),
+            (gb, gc, ga, lb, lc),
+            (gc, ga, gb, lc, la),
+        ]
+        for ei in 0..3 {
+            let (eu, ev, eopp, lu, lv) = edges[ei]
+            let (lo, hi) = if lu < lv { (lu, lv) } else { (lv, lu) }
+            let lou = lo.to_u64()
+            let cur = head[lou]
+            let steps = 0u32
+            let found: Option<u32> = .None
+            while cur is .Some(ri) {
+                let r = edge_recs[ri.to_u64()]
+                if r.hi == hi { found = .Some(ri); break }
+                cur = r.next
+                steps += 1u32
+            }
+            let spilled = found is .None && steps >= EDGE_CHAIN_CAP
+            let slot = 0u64
+            if spilled {
+                if spill.is_empty() { spill = Vec.filled(edge_bucket_cap(n_tri * 2 + 4), .None) }
+                let h = (lou * 0x9e37_79b1u64) ^ (hi.to_u64() * 0x85eb_ca77u64)
+                slot = (h ^ (h >> 16u64)) & (spill.len() - 1)
+                let sc = spill[slot]
+                while sc is .Some(ri) {
+                    let r = edge_recs[ri.to_u64()]
+                    if r.lo == lo && r.hi == hi { found = .Some(ri); break }
+                    sc = r.next
+                }
+            }
+            match found {
+                .None => {
+                    let rest = w.particles[eu.to_u64()].pos.distance(w.particles[ev.to_u64()].pos)
+                    if rest > 1.0e-7 && std.f32.is_finite(rest) {
+                        let is_shear = is_grid_shear_edge(grid_stride, lo, hi)
+                        let comp = if is_shear { shear_c } else { stretch_c }
+                        let damp = if is_shear { shear_d } else { stretch_d }
+                        let rec = XpbdDist {
+                            a: eu, b: ev, rest_len: rest, compliance: comp,
+                            damping: damp, tear_strain: tear_s, active: true,
+                        }
+                        // Emit shear diagonals after structural edges so the reverse pass of
+                        // symmetric Gauss-Seidel finishes on the stiff warp/weft threads.
+                        if is_shear { shear_dists.push(rec) } else { w.dists.push(rec) }
+                    }
+                    let idx = edge_recs.len().to_u32()
+                    let prev = if spilled { spill[slot] } else { head[lou] }
+                    edge_recs.push(XpbdEdgeRec { a: eu, b: ev, opp: eopp, lo, hi, area, paired: false, next: prev })
+                    if spilled { spill[slot] = .Some(idx) } else { head[lou] = .Some(idx) }
+                }
+                .Some(idx) => {
+                    let ri = idx.to_u64()
+                    let rec = edge_recs[ri]
+                    if rec.paired || rec.opp == eopp { continue }
+                    edge_recs[ri].paired = true
+                    let ra = w.particles[rec.a.to_u64()].pos
+                    let rb = w.particles[rec.b.to_u64()].pos
+                    let rc = w.particles[rec.opp.to_u64()].pos
+                    let rd = w.particles[eopp.to_u64()].pos
+                    let e2 = rb.sub(ra).dot(rb.sub(ra))
+                    if !(e2 > 1.0e-12) { continue }
+                    let rest_angle = signed_dihedral_angle(ra, rb, rc, rd)
+                    let alpha_b = bend_c * (rec.area + area) / (3.0 * e2)
+                    let hyst = if bend_hb > 0.0 { bend_hb * std.f32.sqrt(e2) } else { 0.0 }
+                    w.bends.push(XpbdBend {
+                        a: rec.a, b: rec.b, c: rec.opp, d: eopp,
+                        rest_angle, compliance: alpha_b, damping: bend_d, hysteresis: hyst,
+                        yield_rad: std.num.max<f32>(mat.plastic_yield_rad, 0.0),
+                        creep: std.num.max<f32>(mat.plastic_creep, 0.0),
+                        active: true,
+                    })
+                }
+            }
+        }
+    }
+
+    for i in 0..shear_dists.len() { w.dists.push(shear_dists[i]) }
+
+    w.bodies.push(XpbdBodyRecord {
+        kind: .Cloth, first_vertex: first_v, vertex_count: nv.to_u32(),
+        drag: std.num.max<f32>(mat.drag, 0.0),
+        lift: std.num.max<f32>(mat.lift, 0.0),
+        restitution: 0.0, rod_radius: 0.0,
+    })
+    w.topo_dirty = true
+    w.lra_dirty = true
+    XpbdBody { id: body_id, first_vertex: first_v, vertex_count: nv.to_u32() }
+}
+
+/// Add a tetrahedral softbody box subdivided with 6 conforming Kuhn tetrahedra
+/// per cell, unique edge constraints, and outward CCW boundary triangles.
+pub fn XpbdWorld.add_softbody_box(mut w: XpbdWorld, spec: SoftbodyBoxSpec, mat: SoftbodyMaterial) -> XpbdBody {
+    let nx = std.num.max<u32>(spec.nx, 1).to_u64()
+    let ny = std.num.max<u32>(spec.ny, 1).to_u64()
+    let nz = std.num.max<u32>(spec.nz, 1).to_u64()
+    let sx = std.num.max<f32>(spec.size.x, 1.0e-4)
+    let sy = std.num.max<f32>(spec.size.y, 1.0e-4)
+    let sz = std.num.max<f32>(spec.size.z, 1.0e-4)
+    let rot = spec.rotation.normalized()
+    let init_vel = if vector_finite(spec.velocity) { spec.velocity } else { v3(0.0, 0.0, 0.0) }
+    let body_id = w.bodies.len().to_u32()
+    let first_v = w.particles.len().to_u32()
+    let vx = nx + 1; let vy = ny + 1; let vz = nz + 1
+    let nv = vx * vy * vz
+    let surf_r = std.num.max<f32>(mat.thickness * 0.5, 0.0)
+    let friction = std.num.max<f32>(mat.friction, 0.0)
+    let density = std.num.max<f32>(mat.density, 1.0)
+    w.particles.reserve(nv)
+
+    for iz in 0..vz {
+        let fz = iz.to_f32() / nz.to_f32()
+        for iy in 0..vy {
+            let fy = iy.to_f32() / ny.to_f32()
+            for ix in 0..vx {
+                let fx = ix.to_f32() / nx.to_f32()
+                let local = v3((fx - 0.5) * sx, (fy - 0.5) * sy, (fz - 0.5) * sz)
+                let pos = spec.center.add(rot.rotate(local))
+                let on_surf = ix == 0 || ix == nx || iy == 0 || iy == ny || iz == 0 || iz == nz
+                w.particles.push(XpbdParticle {
+                    pos, prev: pos, vel: init_vel, uv: UV3D { u: fx, v: fy },
+                    inv_mass: 0.0, rest_inv_mass: 0.0,
+                    radius: if on_surf { surf_r } else { 0.0 },
+                    friction, body: body_id,
+                })
+            }
+        }
+    }
+
+    let plane = vx * vy
+    let nc = nx * ny * nz
+    w.tets.reserve(nc * 6)
+    w.dists.reserve(nv * 7)
+    w.tris.reserve(4 * (nx * ny + nx * nz + ny * nz))
+    let masses = Vec.filled<f32>(nv, 0.0)
+    // Every Kuhn-tet edge has one of 7 strictly distinct positive offsets from `min(ea, eb)`.
+    let seen_bits = Vec.filled<u8>(nv, 0u8)
+    let is_plastic = softbody_plastic_enabled(mat)
+    let edge_slots = Map.new<u64, u32>()
+    let edge_c = std.num.max<f32>(mat.edge_compliance, 0.0)
+    let vol_c = std.num.max<f32>(mat.volume_compliance, 0.0)
+    let mu = std.num.max<f32>(mat.shear_modulus, 0.0)
+
+    for iz in 0..nz {
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let b0 = (iz * vy + iy) * vx + ix
+                let c000 = first_v + b0.to_u32()
+                let c100 = c000 + 1
+                let c010 = c000 + vx.to_u32()
+                let c110 = c010 + 1
+                let c001 = c000 + (vx * vy).to_u32()
+                let c101 = c001 + 1
+                let c011 = c001 + vx.to_u32()
+                let c111 = c011 + 1
+                let cell_tets: [(u32, u32, u32, u32); 6] = [
+                    (c000, c100, c110, c111),
+                    (c000, c110, c010, c111),
+                    (c000, c010, c011, c111),
+                    (c000, c011, c001, c111),
+                    (c000, c001, c101, c111),
+                    (c000, c101, c100, c111),
+                ]
+                for ti in 0..6 {
+                    let (t0, t1, t2, t3) = cell_tets[ti]
+                    let tet_before = w.tets.len()
+                    let vol = w.push_tet(t0, t1, t2, t3, vol_c, mu)
+                    let m = vol * density * 0.25
+                    masses[(t0 - first_v).to_u64()] += m
+                    masses[(t1 - first_v).to_u64()] += m
+                    masses[(t2 - first_v).to_u64()] += m
+                    masses[(t3 - first_v).to_u64()] += m
+                    let pairs: [(u32, u32); 6] = [
+                        (t0, t1), (t0, t2), (t0, t3), (t1, t2), (t1, t3), (t2, t3),
+                    ]
+                    for pi in 0..6 {
+                        let (ea, eb) = pairs[pi]
+                        let (lo_g, hi_g) = if ea < eb { (ea, eb) } else { (eb, ea) }
+                        let lo = (lo_g - first_v).to_u64()
+                        let bit = kuhn_edge_bit((hi_g - lo_g).to_u64(), vx, plane)
+                        if (seen_bits[lo] & bit) != 0u8 { continue }
+                        seen_bits[lo] = seen_bits[lo] | bit
+                        let rest = w.particles[ea.to_u64()].pos.distance(w.particles[eb.to_u64()].pos)
+                        if !(rest > 1.0e-7) { continue }
+                        let dist_idx = w.dists.len().to_u32()
+                        w.dists.push(XpbdDist {
+                            a: ea, b: eb, rest_len: rest,
+                            compliance: edge_c, damping: 0.0, tear_strain: 0.0, active: true,
+                        })
+                        if is_plastic { edge_slots.insert(xpbd_edge_key(ea, eb), dist_idx) }
+                    }
+                    if is_plastic && w.tets.len() > tet_before {
+                        record_plastic_tet(mut w, tet_before.to_u32(), mat, edge_slots)
+                    }
+                }
+                if iz == 0 {
+                    w.tris.push(XpbdTri { a: c000, b: c110, c: c100, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c000, b: c010, c: c110, body: body_id, aero: false })
+                }
+                if iz + 1 == nz {
+                    w.tris.push(XpbdTri { a: c001, b: c101, c: c111, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c001, b: c111, c: c011, body: body_id, aero: false })
+                }
+                if iy == 0 {
+                    w.tris.push(XpbdTri { a: c000, b: c100, c: c101, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c000, b: c101, c: c001, body: body_id, aero: false })
+                }
+                if iy + 1 == ny {
+                    w.tris.push(XpbdTri { a: c010, b: c111, c: c110, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c010, b: c011, c: c111, body: body_id, aero: false })
+                }
+                if ix == 0 {
+                    w.tris.push(XpbdTri { a: c000, b: c001, c: c011, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c000, b: c011, c: c010, body: body_id, aero: false })
+                }
+                if ix + 1 == nx {
+                    w.tris.push(XpbdTri { a: c100, b: c111, c: c101, body: body_id, aero: false })
+                    w.tris.push(XpbdTri { a: c100, b: c110, c: c111, body: body_id, aero: false })
+                }
+            }
+        }
+    }
+
+    for i in 0..nv {
+        let inv_m = if masses[i] > 1.0e-12 { 1.0 / masses[i] } else { 0.0 }
+        let gi = first_v.to_u64() + i
+        w.particles[gi].inv_mass = inv_m
+        w.particles[gi].rest_inv_mass = inv_m
+    }
+
+    w.bodies.push(XpbdBodyRecord {
+        kind: .Softbody, first_vertex: first_v, vertex_count: nv.to_u32(),
+        drag: 0.0, lift: 0.0,
+        restitution: clamp_f32(mat.restitution, 0.0, 1.0), rod_radius: 0.0,
+    })
+    w.topo_dirty = true
+    XpbdBody { id: body_id, first_vertex: first_v, vertex_count: nv.to_u32() }
+}
+
+priv fn XpbdWorld.push_tet(mut w: XpbdWorld, i0: u32, i1: u32, i2: u32, i3: u32,
+                           vol_c: f32, mu: f32) -> f32 {
+    let p0 = w.particles[i0.to_u64()].pos
+    let p1 = w.particles[i1.to_u64()].pos
+    let a2 = i2; let a3 = i3
+    let p2 = w.particles[a2.to_u64()].pos
+    let p3 = w.particles[a3.to_u64()].pos
+    let e1 = p1.sub(p0); let e2 = p2.sub(p0); let e3 = p3.sub(p0)
+    let det = e1.dot(e2.cross(e3))
+    if det < 0.0 {
+        a2 = i3; a3 = i2
+        let tmp = e2; e2 = e3; e3 = tmp
+        det = -det
+    }
+    if !(det > 1.0e-15) || !std.f32.is_finite(det) { return 0.0 }
+    let inv_det = 1.0 / det
+    let r0 = e2.cross(e3).mul(inv_det)
+    let r1 = e3.cross(e1).mul(inv_det)
+    let r2 = e1.cross(e2).mul(inv_det)
+    let rest_vol = det * (1.0 / 6.0)
+    w.tets.push(XpbdTet {
+        i0, i1, i2: a2, i3: a3, rest_vol,
+        vol_compliance: vol_c, shear_modulus: mu,
+        q0: v3(r0.x, r1.x, r2.x),
+        q1: v3(r0.y, r1.y, r2.y),
+        q2: v3(r0.z, r1.z, r2.z),
+    })
+    rest_vol
+}
+
+/// Minimum rod linear density (kg/m); preserves fine micrometre-scale fibres.
+priv const ROD_MIN_LINEAR_DENSITY: f32 = 1.0e-12
+/// Minimum rod collision and inertia radius (m); matches `solve_xpbd_self`'s 1 um floor.
+priv const ROD_MIN_RADIUS: f32 = 1.0e-6
+/// Minimum rod segment rest length (m).
+priv const ROD_MIN_SEG_LEN: f32 = 1.0e-5
+/// Minimum lumped rod vertex mass (kg); keeps `inv_mass <= 1e20` well inside `f32`.
+priv const ROD_MIN_MASS: f64 = 1.0e-20
+/// Minimum segment axial twist inertia (kg*m^2); keeps `inv_inertia <= 1e30` in `f32`.
+priv const ROD_MIN_INERTIA: f64 = 1.0e-30
+/// Upper bound on sanitized rod scalars and length-scaled compliances in `f32`.
+priv const ROD_MAX_VALUE: f64 = 1.0e30
+
+priv fn sanitize_rod_scalar(val: f32, floor: f32) -> f32 {
+    if std.f32.is_finite(val) && val > floor {
+        std.f64.min(val.to_f64(), ROD_MAX_VALUE).to_f32()
+    } else {
+        floor
+    }
+}
+
+priv fn scale_rod_compliance(compliance: f32, len: f32) -> f32 {
+    let scaled = compliance.to_f64() * len.to_f64()
+    if std.f64.is_finite(scaled) && scaled > 0.0 {
+        std.f64.min(scaled, ROD_MAX_VALUE).to_f32()
+    } else {
+        0.0
+    }
+}
+
+/// Add a discrete elastic rod or hair strand from ordered world-space knots.
+/// Scales `stretch_compliance` by each segment's rest length `L` and
+/// `bend_compliance` / `twist_compliance` by the dual length `l_avg` so
+/// stiffness is independent of segment count. Use `groom_rod` for paired
+/// guides, or `rod_points` for swept tubes.
+pub fn XpbdWorld.add_rod(mut w: XpbdWorld, points: [V3], mat: RodMaterial) -> XpbdBody {
+    let body_id = w.bodies.len().to_u32()
+    let first_v = w.particles.len().to_u32()
+    let n = points.len()
+    let rho = sanitize_rod_scalar(mat.linear_density, ROD_MIN_LINEAR_DENSITY)
+    let radius = sanitize_rod_scalar(mat.radius, ROD_MIN_RADIUS)
+    let friction = sanitize_rod_scalar(mat.friction, 0.0)
+    let drag = sanitize_rod_scalar(mat.drag, 0.0)
+    let stretch_c = sanitize_rod_scalar(mat.stretch_compliance, 0.0)
+    let bend_c = sanitize_rod_scalar(mat.bend_compliance, 0.0)
+    let twist_c = sanitize_rod_scalar(mat.twist_compliance, 0.0)
+    let rho64 = rho.to_f64()
+    let r64 = radius.to_f64()
+
+    let denom_v = if n > 1 { (n - 1).to_f32() } else { 1.0 }
+    for i in 0..n {
+        let p = if vector_finite(points[i]) { points[i] } else { v3(0.0, 0.0, 0.0) }
+        w.particles.push(XpbdParticle {
+            pos: p, prev: p, vel: v3(0.0, 0.0, 0.0),
+            uv: UV3D { u: 0.0, v: i.to_f32() / denom_v },
+            inv_mass: 0.0, rest_inv_mass: 0.0,
+            radius, friction, body: body_id,
+        })
+    }
+
+    let masses = Vec.filled<f64>(n, 0.0)
+    let first_seg = w.rod_segs.len().to_u32()
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            let ga = first_v + i.to_u32()
+            let gb = ga + 1
+            let raw_len = w.particles[ga.to_u64()].pos.distance(w.particles[gb.to_u64()].pos)
+            let len = sanitize_rod_scalar(raw_len, ROD_MIN_SEG_LEN)
+            let l64 = len.to_f64()
+            let half_m = 0.5 * rho64 * l64
+            masses[i] += half_m
+            masses[i + 1] += half_m
+            w.dists.push(XpbdDist {
+                a: ga, b: gb, rest_len: len,
+                compliance: scale_rod_compliance(stretch_c, len),
+                damping: 0.0, tear_strain: 0.0, active: true,
+            })
+            let inertia = 0.5 * rho64 * l64 * r64 * r64
+            let inv_i = if inertia > ROD_MIN_INERTIA && std.f64.is_finite(inertia) {
+                (1.0 / inertia).to_f32()
+            } else {
+                0.0
+            }
+            w.rod_segs.push(XpbdRodSeg {
+                a: ga, b: gb, body: body_id,
+                twist: 0.0, prev_twist: 0.0, twist_vel: 0.0,
+                inv_inertia: inv_i, rest_len: len,
+            })
+        }
+    }
+    for i in 0..n {
+        let m = masses[i]
+        let inv_m = if m > ROD_MIN_MASS && std.f64.is_finite(m) { (1.0 / m).to_f32() } else { 0.0 }
+        let gi = first_v.to_u64() + i
+        w.particles[gi].inv_mass = inv_m
+        w.particles[gi].rest_inv_mass = inv_m
+    }
+    if n >= 3 {
+        for i in 0..(n - 2) {
+            let ga = first_v + i.to_u32()
+            let gb = ga + 1
+            let gc = ga + 2
+            let e0 = w.particles[gb.to_u64()].pos.sub(w.particles[ga.to_u64()].pos)
+            let e1 = w.particles[gc.to_u64()].pos.sub(w.particles[gb.to_u64()].pos)
+            let l0 = e0.length(); let l1 = e1.length()
+            let l_avg = sanitize_rod_scalar(0.5 * (l0 + l1), ROD_MIN_SEG_LEN)
+            let rest_angle = if l0 > 1.0e-7 && l1 > 1.0e-7 && std.f32.is_finite(l0) && std.f32.is_finite(l1) {
+                let t0 = e0.mul(1.0 / l0); let t1 = e1.mul(1.0 / l1)
+                std.f32.atan2(t0.cross(t1).length(), t0.dot(t1))
+            } else { 0.0 }
+            w.rod_bends.push(XpbdRodBend {
+                a: ga, b: gb, c: gc, rest_angle,
+                compliance: scale_rod_compliance(bend_c, l_avg),
+            })
+            w.rod_twists.push(XpbdRodTwist {
+                s0: first_seg + i.to_u32(), s1: first_seg + i.to_u32() + 1,
+                rest_delta: 0.0,
+                compliance: scale_rod_compliance(twist_c, l_avg),
+            })
+        }
+    }
+
+    w.bodies.push(XpbdBodyRecord {
+        kind: .Rod, first_vertex: first_v, vertex_count: n.to_u32(),
+        drag, lift: 0.0,
+        restitution: 0.0, rod_radius: radius,
+    })
+    w.topo_dirty = true
+    XpbdBody { id: body_id, first_vertex: first_v, vertex_count: n.to_u32() }
+}
+
+test "bloodshot.xpbd.builders: cols=1 shear parity, fan-hub edge spill, and 1x1x1 Kuhn bitmask" {
+    let mat = ClothMaterial { stretch_compliance: 1.0e-5, shear_compliance: 4.0e-4 }
+    let wg = XpbdWorld.new(XpbdConfig {})
+    let _ = wg.add_cloth_grid(ClothGridSpec { cols: 1u32, rows: 4u32 }, mat)
+    // 1x4 grid: 5 horizontal + 8 vertical = 13 structural edges, then 4 alternating shear diagonals.
+    assert(wg.dists.len() == 17)
+    for i in 0..13 { assert(wg.dists[i].compliance == 1.0e-5) }
+    for i in 13..17 { assert(wg.dists[i].compliance == 2.0e-4) }
+
+    // 32-segment disc spills hub vertex 0 past EDGE_CHAIN_CAP while sharing all 32 radial hinges.
+    let wf = XpbdWorld.new(XpbdConfig {})
+    let _ = wf.add_cloth_mesh(Mesh3D.disc(1.0, 32), mat)
+    assert(wf.dists.len() == 64 && wf.bends.len() == 32)
+
+    // 1x1x1 softbody box (vx = vy = vz = 2): 6 Kuhn tets, 12 + 6 + 1 = 19 unique edges.
+    let ws = XpbdWorld.new(XpbdConfig {})
+    let _ = ws.add_softbody_box(SoftbodyBoxSpec { nx: 1u32, ny: 1u32, nz: 1u32 }, SoftbodyMaterial {})
+    assert(ws.tets.len() == 6 && ws.dists.len() == 19)
+}

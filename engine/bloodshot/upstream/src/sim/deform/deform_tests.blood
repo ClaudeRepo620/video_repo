@@ -1,0 +1,352 @@
+/// Tests for `src/sim/deform/`: identity, elastic-plastic yield + hardening,
+/// axial accordion buckling, zero-poke-through shared-cage roof crush,
+/// scrape/dirt surface transfer, creased normals, UV mask baking, and determinism.
+namespace bloodshot
+
+priv fn make_horizontal_panel(y: f32, half_x: f32, half_z: f32, nx: u64, nz: u64) -> Mesh3D {
+    let m = Mesh3D {}
+    let cols = nx + 1
+    let rows = nz + 1
+    for iz in 0..rows {
+        let vz = iz.to_f32() / nz.to_f32()
+        let z = (vz * 2.0f32 - 1.0f32) * half_z
+        for ix in 0..cols {
+            let ux = ix.to_f32() / nx.to_f32()
+            let x = (ux * 2.0f32 - 1.0f32) * half_x
+            m.vertex(v3(x, y, z), v3(0.0, 1.0, 0.0), ux, vz)
+            if ix < nx && iz < nz {
+                let a = iz * cols + ix
+                m.triangle(a, a + cols, a + 1)
+                m.triangle(a + 1, a + cols, a + cols + 1)
+            }
+        }
+    }
+    m
+}
+
+priv fn make_car_cage() -> CrumpleCage {
+    CrumpleCage.new(CrumpleConfig {
+        min: v3(-1.0, 0.0, -2.2)
+        max: v3(1.0, 1.5, 2.2)
+        nx: 9, ny: 7, nz: 15
+        default_yield: 400.0
+        default_stiffness: 1.0
+        hardening: 1.5
+        buckle_ratio: 0.5
+        max_crush: 0.65
+        seed: 77
+    })
+}
+
+test "bloodshot.deform: zero impulse is exact identity" {
+    let cage = make_car_cage()
+    let panel = make_horizontal_panel(1.5, 0.8, 1.2, 6, 6)
+    let snap = cage.sample(0.0)
+    let res = cage.deform_mesh(snap, panel, DeformOptions {})
+    assert res.mesh.positions.len() == panel.positions.len()
+    for i in 0..panel.positions.len() {
+        assert std.f32.to_bits(res.mesh.positions[i].x) == std.f32.to_bits(panel.positions[i].x)
+        assert std.f32.to_bits(res.mesh.positions[i].y) == std.f32.to_bits(panel.positions[i].y)
+        assert std.f32.to_bits(res.mesh.positions[i].z) == std.f32.to_bits(panel.positions[i].z)
+        assert res.damage[i].strain == 0.0 && res.damage[i].scrape == 0.0 && res.damage[i].dirt == 0.0
+    }
+}
+
+test "bloodshot.deform: below-yield recovers, above-yield persists and strain-hardens" {
+    let cage = make_car_cage()
+    let pt = v3(0.0, 1.5, 0.0)
+    // Below yield (400 N*s): zero permanent deformation.
+    let changed_lo = cage.apply_impact(ImpactSpec { local_point: pt, local_dir: v3(0.0, -1.0, 0.0), impulse: 250.0, radius: 0.7 })
+    assert !changed_lo
+    let s0 = cage.sample(0.0)
+    for d in s0.disp { assert d.length() == 0.0 }
+
+    // Above yield: permanent crush.
+    let hit = ImpactSpec { local_point: pt, local_dir: v3(0.0, -1.0, 0.0), impulse: 1600.0, radius: 0.8 }
+    assert cage.apply_impact(hit)
+    let s1 = cage.sample(0.0)
+    let max1 = 0.0f32
+    for d in s1.disp { if -d.y > max1 { max1 = -d.y } }
+    assert max1 > 0.08
+
+    // Second identical hit produces strictly smaller incremental crush due to strain hardening.
+    assert cage.apply_impact(hit)
+    let s2 = cage.sample(0.0)
+    let max2 = 0.0f32
+    for d in s2.disp { if -d.y > max2 { max2 = -d.y } }
+    let inc2 = max2 - max1
+    assert inc2 > 0.0 && inc2 < max1 * 0.92
+}
+
+test "bloodshot.deform: axial hood compression produces perpendicular upward buckling" {
+    let cage = make_car_cage()
+    cage.set_zone(CrumpleZone {
+        min: v3(-1.0, 0.6, 1.0), max: v3(1.0, 1.5, 2.2)
+        stiffness: 0.7, yield_impulse: 300.0, mass: 1.0, buckle: 0.65
+    })
+    // Purely axial -Z impact on the front hood.
+    assert cage.apply_impact(ImpactSpec {
+        local_point: v3(0.0, 1.0, 2.2)
+        local_dir: v3(0.0, 0.0, -1.0)
+        impulse: 2800.0
+        radius: 1.1
+    })
+    let snap = cage.sample(0.0)
+    let max_z_crush = 0.0f32
+    let max_y_buckle = 0.0f32
+    let max_crease = 0.0f32
+    for i in 0..snap.disp.len() {
+        if -snap.disp[i].z > max_z_crush { max_z_crush = -snap.disp[i].z }
+        if snap.disp[i].y > max_y_buckle { max_y_buckle = snap.disp[i].y }
+        if snap.crease[i] > max_crease { max_crease = snap.crease[i] }
+    }
+    assert max_z_crush > 0.15
+    assert max_y_buckle > 0.05
+    assert max_crease > 0.25
+}
+
+test "bloodshot.deform: shared-cage 0.30 m roof crush keeps zero inner-headliner poke-through" {
+    let cage = make_car_cage()
+    // Heavy downward roof impact producing >= 0.30 m of crush.
+    assert cage.apply_impact(ImpactSpec {
+        local_point: v3(0.0, 1.5, 0.0)
+        local_dir: v3(0.0, -1.0, 0.0)
+        impulse: 3600.0
+        radius: 1.15
+    })
+    let snap = cage.sample(0.0)
+    // Outer roof at y = 1.50, inner headliner only 4 cm beneath at y = 1.46.
+    let outer = make_horizontal_panel(1.50, 0.85, 1.3, 12, 12)
+    let inner = make_horizontal_panel(1.46, 0.85, 1.3, 12, 12)
+    let opts = DeformOptions { fold_amp: 0.025, fold_freq: 6.0, shared_fold: true }
+    let d_out = cage.deform_mesh(snap, outer, opts)
+    let d_in = cage.deform_mesh(snap, inner, opts)
+
+    let max_drop = 0.0f32
+    for i in 0..outer.positions.len() {
+        let oy = d_out.mesh.positions[i].y
+        let iy = d_in.mesh.positions[i].y
+        let drop = 1.50f32 - oy
+        if drop > max_drop { max_drop = drop }
+        assert oy > iy + 0.002f32
+    }
+    assert max_drop >= 0.30f32
+}
+
+test "bloodshot.deform: sand transfers dirt and asphalt high-slip transfers bare-metal scrape" {
+    let sand_cage = make_car_cage()
+    assert sand_cage.apply_impact(ImpactSpec {
+        local_point: v3(0.0, 0.5, 0.0), local_dir: v3(0.0, 1.0, 0.0)
+        impulse: 600.0, radius: 0.8, slip_speed: 6.0, surface: .Sand
+    })
+    let ss = sand_cage.sample(0.0)
+    let sand_dirt = 0.0f32; let sand_scrape = 0.0f32
+    for i in 0..ss.dirt.len() {
+        if ss.dirt[i] > sand_dirt { sand_dirt = ss.dirt[i] }
+        if ss.scrape[i] > sand_scrape { sand_scrape = ss.scrape[i] }
+    }
+    assert sand_dirt > 0.5
+    assert sand_scrape < 0.1
+
+    let asp_cage = make_car_cage()
+    assert asp_cage.apply_impact(ImpactSpec {
+        local_point: v3(0.0, 0.5, 0.0), local_dir: v3(0.0, 1.0, 0.0)
+        impulse: 600.0, radius: 0.8, slip_speed: 9.0, surface: .Asphalt
+    })
+    let sa = asp_cage.sample(0.0)
+    let asp_dirt = 0.0f32; let asp_scrape = 0.0f32
+    for i in 0..sa.dirt.len() {
+        if sa.dirt[i] > asp_dirt { asp_dirt = sa.dirt[i] }
+        if sa.scrape[i] > asp_scrape { asp_scrape = sa.scrape[i] }
+    }
+    assert asp_scrape > 0.5
+    assert asp_dirt == 0.0
+}
+
+priv fn build_fold_mesh(angle_deg: f32) -> Mesh3D {
+    let rad = angle_deg * (std.f32.PI / 180.0f32)
+    let m = Mesh3D {}
+    m.vertex(v3(-1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), 0.0, 0.5)
+    m.vertex(v3(0.0, 0.0, -1.0), v3(0.0, 1.0, 0.0), 0.5, 0.0)
+    m.vertex(v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.5, 1.0)
+    m.vertex(v3(std.f32.cos(rad), -std.f32.sin(rad), 0.0), v3(0.0, 1.0, 0.0), 1.0, 0.5)
+    m.triangle(0, 2, 1)
+    m.triangle(1, 2, 3)
+    m
+}
+
+priv fn run_keyframed_deform() -> DeformResult {
+    let c = make_car_cage()
+    c.record_keyframe(0.0)
+    let _ = c.apply_impact(ImpactSpec {
+        local_point: v3(0.0, 1.5, 0.0), local_dir: v3(0.0, -1.0, 0.0)
+        impulse: 2200.0, radius: 1.0, slip_speed: 8.0, surface: .Asphalt
+    })
+    c.record_keyframe(0.5)
+    let panel = make_horizontal_panel(1.5, 0.8, 0.8, 4, 4)
+    let mid = c.sample(0.25)
+    c.deform_mesh(mid, panel, DeformOptions { seam_flare: 0.02 })
+}
+
+test "bloodshot.deform: split_creases delegates to Mesh3D.creased_normals and keeps 1:1 damage" {
+    let gentle = build_fold_mesh(10.0).creased_normals(30.0)
+    assert gentle.positions.len() == 4
+
+    let sharp = build_fold_mesh(70.0).creased_normals(30.0)
+    assert sharp.positions.len() == 6
+    let n_left = sharp.normals[sharp.indices[0].to_u64()]
+    let n_right = sharp.normals[sharp.indices[5].to_u64()]
+    assert n_left.dot(n_right) < 0.5
+
+    let cage = make_car_cage()
+    cage.record_keyframe(0.0)
+    let pose = cage.sample(0.0)
+    let res = cage.deform_mesh(pose, build_fold_mesh(70.0), DeformOptions { crease_deg: 30.0, split_creases: true })
+    assert res.mesh.positions.len() == 6 && res.damage.len() == 6
+}
+
+test "bloodshot.deform: bake_damage_mask, keyframes, and determinism" {
+    let r1 = run_keyframed_deform()
+    let r2 = run_keyframed_deform()
+    for i in 0..r1.mesh.positions.len() {
+        assert std.f32.to_bits(r1.mesh.positions[i].y) == std.f32.to_bits(r2.mesh.positions[i].y)
+    }
+    let mask = bake_damage_mask(r1.mesh, r1.damage.view_of(), 32u32, 32u32)
+    let center = mask.get(16u32, 16u32)
+    assert center.r > 0.1 && center.b > 0.1 && center.a == 0.0
+}
+
+test "bloodshot.deform: apply_contacts holds pristine shape until impact and crushes on contact" {
+    let cage = make_car_cage()
+    let track = RigidTrack {
+        body_count: 1, frame_count: 2, start_t: 0.0, sample_dt: 2.0
+        poses: [BodyPose {}, BodyPose {}]
+        contacts: [
+            ContactEvent {
+                t: 1.0, body_a: 0, body_b: .None
+                point: v3(0.0, 1.5, 0.0), normal: v3(0.0, -1.0, 0.0)
+                normal_impulse: 2400.0, tangent_impulse: 120.0
+                rel_vel: v3(0.0, -8.0, 0.0), slip_speed: 2.0
+                surface: .Steel, penetration: 0.02
+            },
+        ]
+    }
+    cage.apply_contacts(0u32, track, 0.9)
+    // Well before t = 1.0, the cage must still be completely undamaged.
+    let pre = cage.sample(0.8)
+    for d in pre.disp { assert d.length() == 0.0 }
+    // At and after t = 1.0, permanent roof crush is present.
+    let post = cage.sample(1.1)
+    let max_drop = 0.0f32
+    for d in post.disp { if -d.y > max_drop { max_drop = -d.y } }
+    assert max_drop > 0.12
+}
+
+test "bloodshot.deform: sample_point matches deform_mesh and max_buckle clamps upward tenting" {
+    let cage = CrumpleCage.new(CrumpleConfig {
+        min: v3(-1.0, 0.0, -2.2)
+        max: v3(1.0, 1.5, 2.2)
+        nx: 9, ny: 7, nz: 15
+        default_yield: 200.0
+        default_stiffness: 0.2
+        buckle_ratio: 2.5
+        max_crush: 0.65
+        max_buckle: 0.12
+        seed: 99
+    })
+    // Repeated heavy axial hits with extreme buckle_ratio and low stiffness.
+    for _ in 0u64..3u64 {
+        let _ = cage.apply_impact(ImpactSpec {
+            local_point: v3(0.0, 1.4, 2.0), local_dir: v3(0.0, 0.0, -1.0)
+            impulse: 4500.0, radius: 1.2
+        })
+    }
+    let snap = cage.sample(0.0)
+    let max_up = 0.0f32
+    for d in snap.disp.view_of() {
+        if d.y > max_up { max_up = d.y }
+    }
+    assert max_up > 0.05 && max_up <= 0.121
+
+    // sample_point matches deform_mesh with fold_amp = 0 at an arbitrary non-node point.
+    let probe = v3(0.17, 1.43, 1.62)
+    let m = Mesh3D {}
+    m.vertex(probe, v3(0.0, 1.0, 0.0), 0.5, 0.5)
+    let res = cage.deform_mesh(snap, m, DeformOptions { fold_amp: 0.0 })
+    let s = cage.sample_point(snap, probe)
+    assert probe.add(s.disp).sub(res.mesh.positions[0]).length() < 1.0e-6
+    assert std.f32.abs(s.strain - res.damage[0].strain) < 1.0e-6
+
+    // Empty snapshot returns a safe zero sample instead of trapping.
+    let empty = CrumpleSnapshot { t: 0.0, disp: [], strain: [], crease: [], scrape: [], dirt: [], crush_dir: [] }
+    let z = cage.sample_point(empty, probe)
+    assert z.disp.length() == 0.0 && z.strain == 0.0
+}
+
+test "bloodshot.deform: sharp crease folds are bounded, strain-scaled, deterministic, and peak VertexDamage" {
+    let cage = make_car_cage()
+    let panel = make_horizontal_panel(1.5, 0.8, 1.0, 24, 24)
+    let amp = 0.04f32
+    let crease_opts = DeformOptions {
+        fold_amp: 0.0, crease_amplitude: amp, crease_scale: 4.5, crease_sharpness: 3.0, shared_fold: false,
+    }
+    // Zero strain produces exact bit-identical rest geometry even with crease_amplitude > 0.
+    let zero_snap = cage.sample(0.0)
+    let z_res = cage.deform_mesh(zero_snap, panel, crease_opts)
+    for i in 0..panel.positions.len() {
+        assert std.f32.to_bits(z_res.mesh.positions[i].y) == std.f32.to_bits(panel.positions[i].y)
+        assert z_res.damage[i].crease == 0.0
+    }
+
+    // Build two uniform-strain snapshots (0.3 vs 0.6) with axial -Z compression to test exact scaling and ridge peaks.
+    let n = zero_snap.disp.len()
+    let snap_lo = CrumpleSnapshot {
+        t: 0.0, disp: Vec.filled<V3>(n, v3(0.0, 0.0, 0.0)),
+        strain: Vec.filled<f32>(n, 0.3f32), crease: Vec.filled<f32>(n, 0.25f32),
+        scrape: Vec.filled<f32>(n, 0.0f32), dirt: Vec.filled<f32>(n, 0.0f32),
+        crush_dir: Vec.filled<V3>(n, v3(0.0, 0.0, -1.0)),
+    }
+    let snap_hi = CrumpleSnapshot {
+        t: 0.0, disp: Vec.filled<V3>(n, v3(0.0, 0.0, 0.0)),
+        strain: Vec.filled<f32>(n, 0.6f32), crease: Vec.filled<f32>(n, 0.5f32),
+        scrape: Vec.filled<f32>(n, 0.0f32), dirt: Vec.filled<f32>(n, 0.0f32),
+        crush_dir: Vec.filled<V3>(n, v3(0.0, 0.0, -1.0)),
+    }
+    // Zero amplitude leaves positions unchanged even at high strain.
+    let off = cage.deform_mesh(snap_hi, panel, DeformOptions { fold_amp: 0.0, crease_amplitude: 0.0 })
+    for i in 0..panel.positions.len() {
+        assert std.f32.abs(off.mesh.positions[i].y - panel.positions[i].y) < 1.0e-7f32
+    }
+
+    let r_lo = cage.deform_mesh(snap_lo, panel, crease_opts)
+    let r_hi = cage.deform_mesh(snap_hi, panel, crease_opts)
+    let r_hi2 = cage.deform_mesh(snap_hi, panel, crease_opts)
+    let max_dy = -1.0f32
+    let min_dy = 1.0f32
+    let crest_crease = 0.0f32
+    let trough_crease = 1.0f32
+    for i in 0..panel.positions.len() {
+        let dy_lo = r_lo.mesh.positions[i].y - panel.positions[i].y
+        let dy_hi = r_hi.mesh.positions[i].y - panel.positions[i].y
+        assert std.f32.is_finite(dy_hi) && std.f32.abs(dy_hi) <= amp * 0.6f32 + 1.0e-5f32
+        assert std.f32.abs(dy_hi - 2.0f32 * dy_lo) < 1.0e-5f32
+        assert std.f32.to_bits(r_hi.mesh.positions[i].y) == std.f32.to_bits(r_hi2.mesh.positions[i].y)
+        let nm = r_hi.mesh.normals[i]
+        let nl = nm.length()
+        assert std.f32.is_finite(nl) && std.f32.abs(nl - 1.0f32) < 1.0e-3f32
+        if dy_hi > max_dy { max_dy = dy_hi; crest_crease = r_hi.damage[i].crease }
+        if dy_hi < min_dy { min_dy = dy_hi; trough_crease = r_hi.damage[i].crease }
+    }
+    assert max_dy > 0.005f32 && min_dy < -0.005f32
+    assert crest_crease > trough_crease + 0.2f32
+
+    // Shared-fold mode keeps nested outer roof and inner headliner strictly ordered with sharp creases.
+    let outer = make_horizontal_panel(1.50, 0.8, 1.0, 12, 12)
+    let inner = make_horizontal_panel(1.46, 0.8, 1.0, 12, 12)
+    let shared = DeformOptions { fold_amp: 0.015, crease_amplitude: 0.035, crease_scale: 5.0, shared_fold: true }
+    let d_out = cage.deform_mesh(snap_hi, outer, shared)
+    let d_in = cage.deform_mesh(snap_hi, inner, shared)
+    for i in 0..outer.positions.len() {
+        assert d_out.mesh.positions[i].y > d_in.mesh.positions[i].y + 0.03f32
+    }
+}

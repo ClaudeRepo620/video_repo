@@ -1,0 +1,670 @@
+/// Regression tests for #1178: solid dielectrics that let NEE shadow rays pass
+/// (`transparent_shadows: true`, `LiquidPreset.water()`, `Scene3D.optical_shell`,
+/// and `clear_shadows` glass) must keep MIS pairing on transmitted BSDF rays so
+/// lamp light is never counted twice.
+namespace bloodshot
+
+@derive(Copy)
+priv enum Ts1178Lamp {
+    Area,
+    Spot,
+    Directional,
+}
+
+@derive(Copy)
+priv enum Ts1178Sheet {
+    Open,
+    GlassOpaqueShadow,
+    GlassTransShadow,
+    Water,
+    OpticalShell,
+    FrostedTransShadow,
+}
+
+priv fn ts_1178_mean_luma(px: [f32]) -> f32 {
+    let n = px.len() / 4u64
+    let sum = 0.0f64
+    for i in 0u64..n {
+        let r = px[4u64 * i]
+        let g = px[4u64 * i + 1u64]
+        let b = px[4u64 * i + 2u64]
+        assert std.f32.is_finite(r) && std.f32.is_finite(g) && std.f32.is_finite(b)
+        assert r >= 0.0 && g >= 0.0 && b >= 0.0
+        sum += (0.2126 * r + 0.7152 * g + 0.0722 * b).to_f64()
+    }
+    (sum / n.to_f64()).to_f32()
+}
+
+priv fn ts_1178_place_sheet(mut s: Scene3D, slab: MeshId, sheet: Ts1178Sheet) {
+    let pose = Transform3D.at(v3(0.0, 0.0, 1.5))
+    match sheet {
+        .Open => {}
+        .GlassOpaqueShadow => s.instance(slab, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: false,
+        })
+        .GlassTransShadow => s.instance(slab, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: true,
+        })
+        .Water => s.instance(slab, pose, LiquidPreset.water().material())
+        .OpticalShell => s.optical_shell(slab, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0,
+        }, 0.02)
+        .FrostedTransShadow => s.instance(slab, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transmission_roughness: 0.25, transparent_shadows: true,
+        })
+    }
+}
+
+priv fn ts_1178_wall_scene(
+    panel: MeshId, slab: MeshId, lamp: Ts1178Lamp, sheet: Ts1178Sheet, trace: Trace3D,
+) -> Scene3D {
+    let s = Scene3D {}
+    // Camera sits on the wall's side of the z = 1.5 sheet (never looking through it).
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, trace)
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    ts_1178_place_sheet(mut s, slab, sheet)
+    match lamp {
+        .Area => s.push_area_light(panel, AreaLight {
+            position: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+            width: 1.0, height: 1.0, flux: v3(20.0, 20.0, 20.0),
+        })
+        .Spot => s.spot(panel, Spot3D {
+            center: v3(0.0, 0.0, 3.0), aim: v3(0.0, 0.0, 0.0),
+            width: 0.5, height: 0.5, inner_deg: 25.0, outer_deg: 35.0,
+            radiance: v3(80.0, 80.0, 80.0),
+        })
+        .Directional => s.directional(
+            panel, v3(0.0, 0.0, -1.0), 5.0, v3(std.f32.PI, std.f32.PI, std.f32.PI),
+        )
+    }
+    s
+}
+
+priv fn ts_1178_measure_wall(
+    g: Geometry3D, panel: MeshId, slab: MeshId,
+    lamp: Ts1178Lamp, sheet: Ts1178Sheet,
+    spp: u32, denoise_passes: u32, firefly_limit: f32,
+) -> f32 needs { Host } fails { Error } {
+    let trace = Trace3D {
+        sample_key: .Some(1178u64), spp, bounces: 6u32,
+        denoise_passes, firefly_limit,
+    }
+    let s = ts_1178_wall_scene(panel, slab, lamp, sheet, trace)
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_temporal(
+    g: Geometry3D, panel: MeshId, slab: MeshId,
+    lamp: Ts1178Lamp, sheet: Ts1178Sheet,
+) -> f32 needs { Host } fails { Error } {
+    let trace_now = Trace3D {
+        spp: 64u32, bounces: 6u32, firefly_limit: 10.0,
+        temporal: .Some(Temporal3D { frame: 3u64, history: 4u32 }),
+    }
+    let shot = ts_1178_wall_scene(panel, slab, lamp, sheet, trace_now)
+    for age in 0u64..3u64 {
+        let trace_prev = Trace3D {
+            spp: 64u32, bounces: 6u32, firefly_limit: 10.0,
+            temporal: .Some(Temporal3D { frame: 2u64 - age, history: 4u32 }),
+        }
+        assert append_previous(mut shot, ts_1178_wall_scene(panel, slab, lamp, sheet, trace_prev))
+    }
+    let px = trace_size(g, shot, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_direct_view(
+    g: Geometry3D, panel: MeshId, slab: MeshId, sheet: Ts1178Sheet,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    // Camera looks straight through the z = 1.5 sheet at a camera-visible softbox at z = 3.0.
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, 3.0),
+        focus_distance: 3.0, fov_y_deg: 6.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1179u64), spp: 64u32, bounces: 6u32, firefly_limit: 0.0,
+    })
+    ts_1178_place_sheet(mut s, slab, sheet)
+    s.softbox(panel, v3(0.0, 0.0, 3.0), v3(2.0, 0.0, 0.0), v3(0.0, 2.0, 0.0), v3(4.0, 4.0, 4.0))
+    let px = trace_size(g, s, 16u32, 16u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_emissive_mesh(
+    g: Geometry3D, panel: MeshId, slab: MeshId, sheet: Ts1178Sheet,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1180u64), spp: 128u32, bounces: 6u32, firefly_limit: 0.0,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    ts_1178_place_sheet(mut s, slab, sheet)
+    // Unregistered emissive mesh is never sampled by NEE; transmitted BSDF rays must keep it.
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 3.0)).scaled(3.0, 3.0, 1.0), Material3D {
+        emission: v3(2.0, 2.0, 2.0),
+    })
+    let px = trace_size(g, s, 16u32, 16u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_in_band(label: str, val: f32, base: f32, lo: f32, hi: f32) -> bool
+    needs { std.sys.Stdio } {
+    let ratio = val / base
+    let ok = base > 0.01 && ratio >= lo && ratio <= hi
+    std.sys.Stdio.eprintln("ts_1178 $label: ratio=$ratio (val=$val base=$base) ok=$ok")
+    ok
+}
+
+test "bloodshot.gpu: MetalRT solid transparent_shadows and optical_shell do not double-count lamps" {
+    // MetalRT-only until the Linux/Windows CPU, wgpu, and Vulkan parity follow-up lands.
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let slab = g.add(Mesh3D.slab(v3(6.0, 6.0, 0.02), 0.0))
+        let all_ok = true
+
+        // 3x4 matrix with firefly_limit = 0.0 (no winsorizing to mask duplicate BSDF hits).
+        let lamps: [Ts1178Lamp; 3] = [.Area, .Spot, .Directional]
+        let lamp_names: [str; 3] = ["area", "spot", "dir5"]
+        let sheets: [Ts1178Sheet; 4] = [.GlassOpaqueShadow, .GlassTransShadow, .Water, .OpticalShell]
+        let sheet_names: [str; 4] = ["glass_off", "glass_on", "water", "shell"]
+        for li in 0u64..3u64 {
+            let base = ts_1178_measure_wall(g, panel, slab, lamps[li], .Open, 256u32, 0u32, 0.0)?
+            for si in 0u64..4u64 {
+                let val = ts_1178_measure_wall(g, panel, slab, lamps[li], sheets[si], 256u32, 0u32, 0.0)?
+                let ok = ts_1178_in_band("${lamp_names[li]}/${sheet_names[si]}", val, base, 0.85, 1.02)
+                all_ok = all_ok && ok
+            }
+        }
+
+        // Frosted transparent_shadows glass also passes NEE straight through.
+        let area_base = ts_1178_measure_wall(g, panel, slab, .Area, .Open, 128u32, 0u32, 0.0)?
+        let area_frost = ts_1178_measure_wall(g, panel, slab, .Area, .FrostedTransShadow, 128u32, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("area/frosted", area_frost, area_base, 0.85, 1.02) && all_ok
+
+        // Spatial denoise (clear_shadows active for non-dispersive glass, off for dispersive water).
+        let dn_area_base = ts_1178_measure_wall(g, panel, slab, .Area, .Open, 128u32, 2u32, 10.0)?
+        let dn_area_glass = ts_1178_measure_wall(g, panel, slab, .Area, .GlassTransShadow, 128u32, 2u32, 10.0)?
+        let dn_area_water = ts_1178_measure_wall(g, panel, slab, .Area, .Water, 128u32, 2u32, 10.0)?
+        all_ok = ts_1178_in_band("dn2/area/glass_on", dn_area_glass, dn_area_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("dn2/area/water", dn_area_water, dn_area_base, 0.85, 1.02) && all_ok
+
+        let dn_dir_base = ts_1178_measure_wall(g, panel, slab, .Directional, .Open, 128u32, 2u32, 10.0)?
+        let dn_dir_off = ts_1178_measure_wall(g, panel, slab, .Directional, .GlassOpaqueShadow, 128u32, 2u32, 10.0)?
+        let dn_dir_glass = ts_1178_measure_wall(g, panel, slab, .Directional, .GlassTransShadow, 128u32, 2u32, 10.0)?
+        let dn_dir_water = ts_1178_measure_wall(g, panel, slab, .Directional, .Water, 128u32, 2u32, 10.0)?
+        all_ok = ts_1178_in_band("dn2/dir5/glass_off", dn_dir_off, dn_dir_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("dn2/dir5/glass_on", dn_dir_glass, dn_dir_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("dn2/dir5/water", dn_dir_water, dn_dir_base, 0.85, 1.02) && all_ok
+
+        // Temporal3D with dispersive water and clear glass.
+        let tm_base = ts_1178_measure_temporal(g, panel, slab, .Area, .Open)?
+        let tm_glass = ts_1178_measure_temporal(g, panel, slab, .Area, .GlassTransShadow)?
+        let tm_water = ts_1178_measure_temporal(g, panel, slab, .Area, .Water)?
+        all_ok = ts_1178_in_band("tmp/area/glass_on", tm_glass, tm_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("tmp/area/water", tm_water, tm_base, 0.85, 1.02) && all_ok
+
+        // Positive controls: direct camera view through the sheet, and unregistered emissive mesh.
+        let dv_base = ts_1178_measure_direct_view(g, panel, slab, .Open)?
+        let dv_glass = ts_1178_measure_direct_view(g, panel, slab, .GlassTransShadow)?
+        let dv_water = ts_1178_measure_direct_view(g, panel, slab, .Water)?
+        let dv_shell = ts_1178_measure_direct_view(g, panel, slab, .OpticalShell)?
+        all_ok = ts_1178_in_band("direct/glass_on", dv_glass, dv_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("direct/water", dv_water, dv_base, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("direct/shell", dv_shell, dv_base, 0.85, 1.02) && all_ok
+
+        let em_base = ts_1178_measure_emissive_mesh(g, panel, slab, .Open)?
+        let em_glass = ts_1178_measure_emissive_mesh(g, panel, slab, .GlassTransShadow)?
+        all_ok = ts_1178_in_band("emissive/glass_on", em_glass, em_base, 0.85, 1.02) && all_ok
+
+        assert all_ok
+    }
+}
+
+priv fn ts_1178_measure_stack(
+    g: Geometry3D, panel: MeshId, slab: MeshId,
+    count: u64, thin: bool, trans_shadows: bool,
+    denoise_passes: u32, firefly_limit: f32,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1181u64), spp: 256u32, bounces: 16u32,
+        denoise_passes, firefly_limit,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    for i in 0u64..count {
+        let z = 1.2 + 0.12 * i.to_f32()
+        if thin {
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, z)).scaled(6.0, 6.0, 1.0), Material3D {
+                albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+                roughness: 0.0, thin_thickness: 0.004, transparent_shadows: trans_shadows,
+            })
+        } else {
+            s.instance(slab, Transform3D.at(v3(0.0, 0.0, z)), Material3D {
+                albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+                roughness: 0.0, transparent_shadows: trans_shadows,
+            })
+        }
+    }
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+        width: 1.0, height: 1.0, flux: v3(20.0, 20.0, 20.0),
+    })
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_nested_false_boundary(
+    g: Geometry3D, panel: MeshId, outer: MeshId, inner: MeshId,
+    inner_trans_shadows: bool,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1182u64), spp: 256u32, bounces: 8u32, firefly_limit: 0.0,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    // Higher-priority transparent_shadows outer solid encloses a lower-priority inner solid.
+    s.instance(outer, Transform3D.at(v3(0.0, 0.0, 1.5)), Material3D {
+        albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+        roughness: 0.0, transparent_shadows: true, dielectric_priority: 2u8,
+    })
+    s.instance(inner, Transform3D.at(v3(0.0, 0.0, 1.5)), Material3D {
+        albedo: v3(1.0, 1.0, 1.0), ior: 1.333, transmission: 1.0,
+        roughness: 0.0, transparent_shadows: inner_trans_shadows, dielectric_priority: 1u8,
+    })
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+        width: 1.0, height: 1.0, flux: v3(20.0, 20.0, 20.0),
+    })
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_enclosed_stack(
+    g: Geometry3D, panel: MeshId, enc: MeshId, slab: MeshId,
+    enc_prio: u8, slab_prio: u8,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1183u64), spp: 256u32, bounces: 16u32,
+        denoise_passes: 2u32, firefly_limit: 10.0,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    s.instance(enc, Transform3D.at(v3(0.0, 0.0, 1.5)), Material3D {
+        albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+        roughness: 0.0, transparent_shadows: false, dielectric_priority: enc_prio,
+    })
+    for i in 0u64..5u64 {
+        let z = 1.42 + 0.04 * i.to_f32()
+        s.instance(slab, Transform3D.at(v3(0.0, 0.0, z)), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: true, dielectric_priority: slab_prio,
+        })
+    }
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+        width: 1.0, height: 1.0, flux: v3(20.0, 20.0, 20.0),
+    })
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_null_medium_stack(
+    g: Geometry3D, panel: MeshId, enc: MeshId, slab: MeshId, vol_id: VolId,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 1.0, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1184u64), spp: 256u32, bounces: 16u32, firefly_limit: 0.0,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    let medium = Medium3D {
+        volume: vol_id, majorant: 0.001, sigma_s_scale: 0.0,
+        sigma_a_scale: v3(0.0, 0.0, 0.0), max_steps: 16u32,
+    }
+    s.instance(enc, Transform3D.at(v3(0.0, 0.0, 1.5)), Material3D {
+        ior: 1.0, transmission: 1.0, medium, dielectric_priority: 2u8,
+    })
+    for i in 0u64..5u64 {
+        let z = 1.42 + 0.04 * i.to_f32()
+        s.instance(slab, Transform3D.at(v3(0.0, 0.0, z)), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: true, dielectric_priority: 1u8,
+        })
+    }
+    // Off-scene optical_shell disables the analytic null-medium shortcut so the TLAS path runs.
+    s.optical_shell(slab, Transform3D.at(v3(50.0, 50.0, -50.0)), Material3D {
+        albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0,
+    }, 0.02)
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+        width: 1.0, height: 1.0, flux: v3(20.0, 20.0, 20.0),
+    })
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+test "bloodshot.gpu: MetalRT transparent_shadows keeps BSDF light past 8-interface cap and blocked false boundaries" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let slab = g.add(Mesh3D.slab(v3(6.0, 6.0, 0.02), 0.0))
+        let outer = g.add(Mesh3D.slab(v3(6.0, 6.0, 0.20), 0.0))
+        let inner = g.add(Mesh3D.slab(v3(5.8, 5.8, 0.06), 0.0))
+        let all_ok = true
+
+        // 5 solid slabs = 10 interfaces (> visibility_skipped's 8-interface cap).
+        let open = ts_1178_measure_stack(g, panel, slab, 0u64, false, false, 0u32, 0.0)?
+        let s5_off = ts_1178_measure_stack(g, panel, slab, 5u64, false, false, 0u32, 0.0)?
+        let s5_on = ts_1178_measure_stack(g, panel, slab, 5u64, false, true, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("stack5_solid/off_vs_open", s5_off, open, 0.60, 0.80) && all_ok
+        all_ok = ts_1178_in_band("stack5_solid/on_vs_open", s5_on, open, 0.60, 0.80) && all_ok
+        all_ok = ts_1178_in_band("stack5_solid/on_vs_off", s5_on, s5_off, 0.90, 1.10) && all_ok
+
+        // Same 5-slab stack with denoise_passes: 2 (clear_shadows active; NEE still caps at 8).
+        let dn_open = ts_1178_measure_stack(g, panel, slab, 0u64, false, false, 2u32, 10.0)?
+        let dn_s5_on = ts_1178_measure_stack(g, panel, slab, 5u64, false, true, 2u32, 10.0)?
+        all_ok = ts_1178_in_band("dn2/stack5_solid/on_vs_open", dn_s5_on, dn_open, 0.60, 0.80) && all_ok
+
+        // 9 thin-wall sheets = 9 crossings (> 8-interface cap).
+        let t9_off = ts_1178_measure_stack(g, panel, slab, 9u64, true, false, 0u32, 0.0)?
+        let t9_on = ts_1178_measure_stack(g, panel, slab, 9u64, true, true, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("stack9_thin/on_vs_open", t9_on, open, 0.45, 0.70) && all_ok
+        all_ok = ts_1178_in_band("stack9_thin/on_vs_off", t9_on, t9_off, 0.90, 1.10) && all_ok
+
+        // Nested dielectric: transparent outer (prio 2) enclosing shadow-blocking inner (prio 1).
+        let n_open = ts_1178_measure_wall(g, panel, slab, .Area, .Open, 256u32, 0u32, 0.0)?
+        let n_blocked = ts_1178_measure_nested_false_boundary(g, panel, outer, inner, false)?
+        let n_pass = ts_1178_measure_nested_false_boundary(g, panel, outer, inner, true)?
+        all_ok = ts_1178_in_band("nested/inner_off", n_blocked, n_open, 0.85, 1.08) && all_ok
+        all_ok = ts_1178_in_band("nested/inner_on", n_pass, n_open, 0.85, 1.02) && all_ok
+
+        // Mixed nested: 5 equal-IOR transparent_shadows slabs inside a clear_shadows-only enclosure.
+        // visibility_skipped() does not push the enclosure onto its media stack, so it still counts 10 hits.
+        let enc = g.add(Mesh3D.slab(v3(6.2, 6.2, 0.24), 0.0))
+        let mixed = ts_1178_measure_enclosed_stack(g, panel, enc, slab, 0u8, 0u8)?
+        all_ok = ts_1178_in_band("dn2/mixed_nested_stack5", mixed, dn_open, 0.85, 1.10) && all_ok
+        // Higher-priority clear_shadows-only enclosure (prio 2) around 5 prio-1 transparent_shadows slabs:
+        // BSDF skips all 10 inner faces as false boundaries, while visibility_skipped() still counts all 10.
+        let mixed_prio = ts_1178_measure_enclosed_stack(g, panel, enc, slab, 2u8, 1u8)?
+        all_ok = ts_1178_in_band("dn2/mixed_nested_prio_stack5", mixed_prio, dn_open, 0.85, 1.10) && all_ok
+
+        // Prio-2 empty open-air Medium3D (TLAS null medium) enclosing 5 prio-1 transparent_shadows slabs:
+        // visibility_skipped() pushes the null medium, so all 10 inner faces are false boundaries on both paths.
+        let vol = Vol3D.new(2u32, 2u32, 2u32)?
+        vol.fill(0.0, 0.0, 0.0, 1.0)
+        let vol_id = g.volume(vol, VolFormat3D.Rgba16Float)?
+        let null_med = ts_1178_measure_null_medium_stack(g, panel, enc, slab, vol_id)?
+        all_ok = ts_1178_in_band("null_med_prio_stack5", null_med, open, 0.92, 1.05) && all_ok
+
+        assert all_ok
+    }
+}
+
+priv fn ts_1178_measure_wide_budget(
+    g: Geometry3D, panel: MeshId, wide_slab: MeshId,
+    bounces: u32, count: u64, thin: bool, trans_shadows: bool,
+    water: bool, shell_spot: bool, denoise_passes: u32, firefly_limit: f32,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 0.8), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 0.8, fov_y_deg: 10.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1185u64), spp: 256u32, bounces,
+        denoise_passes, firefly_limit,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    for i in 0u64..count {
+        let z = 1.2 + 0.15 * i.to_f32()
+        if shell_spot {
+            s.optical_shell(wide_slab, Transform3D.at(v3(0.0, 0.0, z)), Material3D {
+                albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0,
+            }, 0.02)
+        } else if water {
+            s.instance(wide_slab, Transform3D.at(v3(0.0, 0.0, z)), LiquidPreset.water().material())
+        } else if thin {
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, z)).scaled(10.0, 10.0, 1.0), Material3D {
+                albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+                roughness: 0.0, thin_thickness: 0.004, transparent_shadows: trans_shadows,
+            })
+        } else {
+            s.instance(wide_slab, Transform3D.at(v3(0.0, 0.0, z)), Material3D {
+                albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+                roughness: 0.0, transparent_shadows: trans_shadows,
+            })
+        }
+    }
+    if shell_spot {
+        // Spot3D keeps studio_mis off so optical_shell goes through direct_light().
+        s.spot(panel, Spot3D {
+            center: v3(0.0, 0.0, 2.0), aim: v3(0.0, 0.0, 0.0),
+            width: 4.0, height: 4.0, inner_deg: 75.0, outer_deg: 85.0,
+            radiance: v3(2.0, 2.0, 2.0),
+        })
+    } else {
+        s.push_area_light(panel, AreaLight {
+            position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0),
+            width: 4.0, height: 4.0, flux: v3(40.0, 40.0, 40.0),
+        })
+    }
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+priv fn ts_1178_measure_final_mis(
+    g: Geometry3D, panel: MeshId, wide_slab: MeshId,
+    bounces: u32, cover: u32,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    // Camera reflects off a small mirror at z = 0.8 (depth 0) onto a glossy wall at z = 0.0
+    // (depth 1). At bounces = 2, depth + 1 == limit and m.ps > 0 activates finalMis (rem = 0).
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 0.2), target: v3(0.0, 0.0, 0.8),
+        focus_distance: 0.6, fov_y_deg: 6.0,
+    }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1186u64), spp: 256u32, bounces, firefly_limit: 0.0,
+    })
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.8)).scaled(0.4, 0.4, 1.0), Material3D {
+        albedo: v3(1.0, 1.0, 1.0), metallic: 1.0, roughness: 0.01,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.6, 0.6, 0.6), metallic: 0.5, roughness: 0.45,
+    })
+    if cover == 1u32 {
+        s.instance(wide_slab, Transform3D.at(v3(0.0, 0.0, 1.2)), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: true,
+        })
+    } else if cover == 2u32 {
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.2)).scaled(10.0, 10.0, 1.0), Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, thin_thickness: 0.004, transparent_shadows: true,
+        })
+    }
+    s.push_area_light(panel, AreaLight {
+        position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0),
+        width: 4.0, height: 4.0, flux: v3(40.0, 40.0, 40.0),
+    })
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+test "bloodshot.gpu: MetalRT transparent_shadows drops NEE MIS when bounce budget cannot cross glass" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let wide_slab = g.add(Mesh3D.slab(v3(10.0, 10.0, 0.02), 0.0))
+        let all_ok = true
+
+        // 1 solid slab (2 interfaces) under a wide 4x4 m lamp at 2 m: bounces = 2 leaves only
+        // 1 non-terminal step, so the BSDF ray dies on the back face and NEE owns full weight.
+        let b2_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 0u64, false, false, false, false, 0u32, 0.0)?
+        let b2_solid = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 1u64, false, true, false, false, 0u32, 0.0)?
+        let b2_water = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 1u64, false, true, true, false, 0u32, 0.0)?
+        let b2_thin = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 1u64, true, true, false, false, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("b2/solid", b2_solid, b2_open, 0.85, 1.02) && all_ok
+        all_ok = ts_1178_in_band("b2/water", b2_water, b2_open, 0.88, 1.02) && all_ok
+        all_ok = ts_1178_in_band("b2/thin", b2_thin, b2_open, 0.85, 1.02) && all_ok
+
+        let b2_spot_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 0u64, false, false, false, true, 0u32, 0.0)?
+        let b2_spot_shell = ts_1178_measure_wide_budget(g, panel, wide_slab, 2u32, 1u64, false, false, false, true, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("b2/spot_shell", b2_spot_shell, b2_spot_open, 0.85, 1.02) && all_ok
+
+        // bounces = 3 crosses both faces and reaches the lamp on the terminal step (MIS paired).
+        let b3_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 3u32, 0u64, false, false, false, false, 0u32, 0.0)?
+        let b3_solid = ts_1178_measure_wide_budget(g, panel, wide_slab, 3u32, 1u64, false, true, false, false, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("b3/solid", b3_solid, b3_open, 0.85, 1.02) && all_ok
+
+        // 2 solid slabs (4 interfaces): bounces = 4 (rem = 3) cannot cross all 4; bounces = 5 can.
+        let b4_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 4u32, 0u64, false, false, false, false, 0u32, 0.0)?
+        let b4_s2 = ts_1178_measure_wide_budget(g, panel, wide_slab, 4u32, 2u64, false, true, false, false, 0u32, 0.0)?
+        let b5_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 5u32, 0u64, false, false, false, false, 0u32, 0.0)?
+        let b5_s2 = ts_1178_measure_wide_budget(g, panel, wide_slab, 5u32, 2u64, false, true, false, false, 0u32, 0.0)?
+        all_ok = ts_1178_in_band("b4/solid2", b4_s2, b4_open, 0.78, 0.96) && all_ok
+        all_ok = ts_1178_in_band("b5/solid2", b5_s2, b5_open, 0.78, 0.96) && all_ok
+        all_ok = ts_1178_in_band("b4_vs_b5/solid2", b4_s2, b5_s2, 0.92, 1.08) && all_ok
+
+        // Same 2-slab bounces = 4 budget via clear_shadows (transparent_shadows: false, denoised).
+        let b4_dn_open = ts_1178_measure_wide_budget(g, panel, wide_slab, 4u32, 0u64, false, false, false, false, 2u32, 10.0)?
+        let b4_dn_s2 = ts_1178_measure_wide_budget(g, panel, wide_slab, 4u32, 2u64, false, false, false, false, 2u32, 10.0)?
+        all_ok = ts_1178_in_band("b4_dn2/clear_solid2", b4_dn_s2, b4_dn_open, 0.78, 0.96) && all_ok
+
+        // Secondary glossy bounce with finalMis (bounces = 2, rem = 0): even thin-wall glass
+        // stops the terminal BSDF ray, so NEE must take full weight for both solid and thin.
+        let fm2_open = ts_1178_measure_final_mis(g, panel, wide_slab, 2u32, 0u32)?
+        let fm2_solid = ts_1178_measure_final_mis(g, panel, wide_slab, 2u32, 1u32)?
+        let fm2_thin = ts_1178_measure_final_mis(g, panel, wide_slab, 2u32, 2u32)?
+        let fm4_open = ts_1178_measure_final_mis(g, panel, wide_slab, 4u32, 0u32)?
+        let fm4_solid = ts_1178_measure_final_mis(g, panel, wide_slab, 4u32, 1u32)?
+        all_ok = ts_1178_in_band("fm2/solid", fm2_solid, fm2_open, 0.82, 1.02) && all_ok
+        all_ok = ts_1178_in_band("fm2/thin", fm2_thin, fm2_open, 0.82, 1.02) && all_ok
+        all_ok = ts_1178_in_band("fm4/solid", fm4_solid, fm4_open, 0.82, 1.02) && all_ok
+
+        assert all_ok
+    }
+}
+
+priv fn ts_1178_measure_nested_budget(
+    g: Geometry3D, panel: MeshId, outer: MeshId, inner: MeshId,
+    map08: Map3D, bounces: u32, mode: u32,
+) -> f32 needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 0.8), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 0.8, fov_y_deg: 10.0,
+    }
+    let dn = if mode <= 1u32 { 2u32 } else { 0u32 }
+    let ff = if mode <= 1u32 { 10.0 } else { 0.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(1187u64), spp: 256u32, bounces,
+        denoise_passes: dn, firefly_limit: ff,
+    })
+    s.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D {
+        albedo: v3(0.5, 0.5, 0.5), roughness: 1.0, base_ior: 1.0,
+    })
+    let pose = Transform3D.at(v3(0.0, 0.0, 1.2))
+    if mode == 2u32 {
+        let gm = Material3D { albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0, roughness: 0.0 }
+        s.optical_shell(outer, pose, gm, 0.02)
+        s.optical_shell(inner, pose, gm, 0.02)
+        s.spot(panel, Spot3D {
+            center: v3(0.0, 0.0, 2.0), aim: v3(0.0, 0.0, 0.0),
+            width: 4.0, height: 4.0, inner_deg: 75.0, outer_deg: 85.0,
+            radiance: v3(2.0, 2.0, 2.0),
+        })
+    } else {
+        let ts = mode >= 3u32
+        let op = if mode == 1u32 { 2u8 } else { 0u8 }
+        let ip = if mode == 1u32 { 1u8 } else { 0u8 }
+        let ii = if mode == 1u32 { 1.333 } else if mode == 3u32 { 1.875 } else { 1.5 }
+        let im = if mode == 3u32 || mode == 4u32 { MaterialMasks3D { ior: map08.r() } } else { MaterialMasks3D {} }
+        let oa = if mode == 5u32 { 64.2 } else if mode == 6u32 { 25.0 } else { 0.0 }
+        let ia = if mode >= 5u32 { 25.0 } else { 0.0 }
+        s.instance(outer, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: 1.5, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: ts, dielectric_priority: op, abbe: oa,
+        })
+        s.instance(inner, pose, Material3D {
+            albedo: v3(1.0, 1.0, 1.0), ior: ii, transmission: 1.0,
+            roughness: 0.0, transparent_shadows: ts, dielectric_priority: ip, masks: im, abbe: ia,
+        })
+        s.push_area_light(panel, AreaLight {
+            position: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0),
+            width: 4.0, height: 4.0, flux: v3(40.0, 40.0, 40.0),
+        })
+    }
+    let px = trace_size(g, s, 32u32, 32u32)?
+    ts_1178_mean_luma(px.view_of())
+}
+
+test "bloodshot.gpu: MetalRT NEE MIS budget matches nested solids and mapped IOR" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let outer = g.add(Mesh3D.slab(v3(10.0, 10.0, 0.12), 0.0))
+        let inner = g.add(Mesh3D.slab(v3(9.8, 9.8, 0.04), 0.0))
+        // 204 / 255 = 0.8 linear: 1.875 * 0.8 = 1.5 (match), 1.5 * 0.8 = 1.2 (mismatch).
+        let raw = g.image(1u32, 1u32, [204u8, 204u8, 204u8, 255u8])?
+        let map08 = Map3D { index: raw.index, wrap_u: .Clamp, wrap_v: .Clamp }
+        let names: [str; 7] = [
+            "clear_same_ior", "clear_low_prio", "shell_same_ior", "ior_map_match", "ior_map_away",
+            "disp_diff", "disp_same",
+        ]
+        let all_ok = true
+        for m in 0u64..7u64 {
+            let b4 = ts_1178_measure_nested_budget(g, panel, outer, inner, map08, 4u32, m.to_u32())?
+            let b5 = ts_1178_measure_nested_budget(g, panel, outer, inner, map08, 5u32, m.to_u32())?
+            all_ok = ts_1178_in_band("b4_vs_b5/${names[m]}", b4, b5, 0.94, 1.06) && all_ok
+        }
+        assert all_ok
+    }
+}

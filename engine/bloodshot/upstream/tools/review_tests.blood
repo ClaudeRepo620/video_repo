@@ -1,0 +1,524 @@
+/// Unit tests for `tools/review.blood`.
+namespace tools.review
+
+test "tools.review: exact rationals round, floor, ceil and parse times" {
+    assert r_str(rat_parse("60000/1001")?) == "60000/1001" && r_str(rat_parse("6/3")?) == "2"
+    assert r_to_i64(rat(bi(1), bi(2))?, 0)? == 0 && r_to_i64(rat(bi(3), bi(2))?, 0)? == 2 && r_to_i64(rat(bi(-5), bi(2))?, 0)? == -2
+    assert r_to_i64(rat(bi(-1), bi(3))?, -1)? == -1 && r_to_i64(rat(bi(1), bi(3))?, 1)? == 1
+    assert r_str(rat_parse_time("250ms")?) == "1/4" && r_str(rat_parse_time("1.5s")?) == "3/2"
+}
+
+test "tools.review: general float and python float formatting match" {
+    assert fmt_g(0.0, 4) == "0" && fmt_g(12.3456, 4) == "12.35" && fmt_g(100.0, 9) == "100"
+    assert fmt_g(0.00012, 4) == "0.00012" && fmt_g(0.0000123, 4) == "1.23e-05" && fmt_g(12345.0, 4) == "1.234e+04"
+    assert fmt_py_float(0.0)? == "0.0" && fmt_py_float(1.5)? == "1.5" && fmt_py_float(1.5e-7)? == "1.5e-07"
+}
+
+test "tools.review: change_samples, review_grid and parsers" {
+    assert change_samples([]) == [] && change_samples([(10, 11)]) == [10]
+    assert change_samples([(0, 100)]) == [0, 12, 25, 37, 50, 62, 74, 87, 99]
+    assert review_grid(9, false, false) == (3, 3, 4) && review_grid(12, false, true) == (11, 2, 4) &&
+        review_grid(4, true, true) == (2, 2, 16)
+    assert parse_region("1,2,3,4", "--roi")? == Rect { x: 1, y: 2, w: 3, h: 4 }
+    assert parse_frame_list("25,f90,F125")? == [25, 90, 125]
+    assert split_opt("--out=--help") == ("--out", .Some("--help")) && split_opt("-h=1") == ("-h=1", .None)
+    assert try { let _ = parse_region("1,2,3", "--roi")?; false } catch { Fail { code, .. } => code == 2 }
+    assert try { let _ = parse_pos("1.5x")?; false } catch { Fail { code, .. } => code == 2 }
+}
+
+test "tools.review: changed_pixels, error_stats and bitmap" {
+    let data: Vec<u8> = [0, 10, 0, 20, 0, 0]
+    let (ch, mx) = changed_pixels(data, 0, 1, Rect { x: 5, y: 10, w: 3, h: 2 }, 0)
+    assert ch.count == 2 && mx == 20 && ch.bbox == .Some([5, 10, 7, 12])
+    let (ch2, _) = changed_pixels(data, 0, 1, Rect { x: 5, y: 10, w: 3, h: 2 }, 10)
+    assert ch2.count == 1 && ch2.bbox == .Some([5, 11, 6, 12])
+    let (psnr, mae, _, h) = error_stats(data, 0, 6, 1)
+    assert psnr.is_some() && mae == 5.0 && percentile(h, 6, 9900) == 20
+    assert bitmap("HI", 64, 32).len() == 64 * 32 * 3
+}
+
+test "tools.review: end to end diff on synthetic PNGs under target" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-test")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let a = "$dir/a.png"; let b = "$dir/b.png"; let o = "$dir/out.png"
+        let ra: Vec<u8> = Vec.filled(8 * 8 * 3, 16); let rb: Vec<u8> = Vec.filled(8 * 8 * 3, 16); rb[0] = 18
+        write_bytes("$dir/a.raw", ra)?; write_bytes("$dir/b.raw", rb)?
+        ffmpeg(["-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "8x8", "-i", "$dir/a.raw", "-frames:v", "1", a.clone()],
+            "")?
+        ffmpeg(["-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "8x8", "-i", "$dir/b.raw", "-frames:v", "1", b.clone()],
+            "")?
+        let (_, jv) = run_diff(DiffSpec {
+            ap: move a, bp: move b, af: .None, bf: .None, roi: .None, depth: "native", thresh: .None, max_edge: .None,
+            want_json: true, dest: o.clone(), work: dir.clone(),
+        })?
+        assert (j_i64(jv, "max_delta") ?? 0) == 2 && (j_i64(jv, "changed_pixels") ?? 0) == 1 && is_file(o)
+    }
+}
+
+priv fn make_stub_root(dir: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let scripts = join_path(dir, "scripts")
+    std.sys.Fs.make_dir_all(scripts)?
+    let bin = join_path(scripts, "bloodshot")
+    let root = if std.os.target() is .Windows { dir.replace("\\", "/") } else { dir.clone() }
+    write_bytes(bin, "#!/bin/sh\nr='$root'\n$script")?
+    if !(std.os.target() is .Windows) {
+        let _ = run_cmd("chmod", ["+x", bin], "", false)?
+    }
+}
+
+priv fn wrapper_args(cmd: std.sys.Command, dir: str) -> Vec<str> fails { std.sys.IoError } {
+    let want = join_path(join_path(dir, "scripts"), "bloodshot")
+    if std.os.target() is .Windows {
+        let want_bash = join_path(dir, "fake-bash.exe")
+        if cmd.program != want_bash || cmd.args.len() < 3
+            || cmd.args[0] != "--noprofile" || cmd.args[1] != "--norc" || cmd.args[2] != want {
+            fail std.sys.io(std.sys.IoKind.NotFound, cmd.program)
+        }
+        return cmd.args.slice(3, cmd.args.len())
+    }
+    if cmd.program != want { fail std.sys.io(std.sys.IoKind.NotFound, cmd.program) }
+    cmd.args.clone()
+}
+
+priv layer FakeProjectCli(dir: str, capture_render: bool): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let args = wrapper_args(cmd, dir)?
+        if capture_render {
+            if args.len() < 3 { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+            write_bytes(join_path(dir, "render_args"), "${std.text.join(args, " ")}\n")?
+            let _ = std.sys.Fs.copy_file(args[2], join_path(dir, "render_doc.json"))?
+            return std.sys.Output {
+                status: .Code { code: 2 },
+                stdout: "{\"ok\":false,\"field\":\"render\",\"message\":\"captured\"}\n",
+                stderr: "",
+            }
+        }
+        if args.len() < 3 { fail std.sys.io(std.sys.IoKind.Invalid, cmd.program) }
+        let stem = args[2].strip_suffix(".json") catch { NotFound => args[2].clone() }
+        let body = std.sys.Fs.read_text("$stem.info") catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+            std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, "$stem.info")
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: body, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "tools.review: flag=value rejected and --out=--help is a filename" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-cli")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let a = "$dir/a.json"; write_bytes(a, "{}")?
+        let cases: Vec<Vec<str>> = [
+            ["review", "--changes=a.json", "--out", "o.png"],
+            ["review", "--json=1", "--changes", "--out", "o.png"],
+            ["review", "--seam=1", "--out", "o.png"],
+            ["review", "--align-marker=x", "--out", "o.png"],
+            ["review", "--help=1"],
+            ["diff", "--json=true", "--out", "o.png"],
+            ["--help=1"],
+        ]
+        for bad in cases {
+            assert try {
+                let _ = run(bad)?; false
+            } catch {
+                Fail { code, msg, .. } => code == 2 && msg.contains("ignored explicit argument"), std.sys.IoError { .. } => false
+            }
+        }
+        assert run(["review", "--help"])? == 0
+        assert try {
+            let _ = run(["review", "--out=--help", "--around", "f0", a.clone()])?; false
+        } catch {
+            Fail { code, msg, .. } => code == 1 && msg.contains("regular .png"), std.sys.IoError { .. } => false
+        }
+        assert try {
+            let _ = run(["diff", "--out=--help", a.clone(), a.clone()])?; false
+        } catch {
+            Fail { code, msg, .. } => code == 1 && msg.contains("regular .png"), std.sys.IoError { .. } => false
+        }
+        assert try {
+            let _ = run(["review", "--", "--changes=a.json"])?; false
+        } catch {
+            Fail { code, msg, .. } => code == 2 && msg.contains("required"), std.sys.IoError { .. } => false
+        }
+    }
+}
+
+test "tools.review: deps cover EXR frame_paths, nested comps and live takes" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-deps")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let f0 = join_path(dir, "f0.exr")
+        let f1 = join_path(dir, "f1.exr")
+        let link = join_path(dir, "link.png")
+        let still = join_path(dir, "still.png")
+        let child = join_path(dir, "child.json")
+        let proj = join_path(dir, "p.json")
+        write_bytes(f0, "0")?; write_bytes(f1, "1")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(f1), std.path.OsPath.from_str(link))?
+        write_bytes(still, "s")?
+        write_bytes(child, "{}")?; write_bytes(proj, "{}")?
+        let head =
+            "\"ok\":true,\"frames\":1,\"rate\":\"60\",\"size\":[16,16],\"markers\":{},\"project\":{\"version\":1,\"rate\":\"60\",\"size\":[16,16],\"media\":{},\"clips\":[]}"
+        let f0_j = std.json.encode(f0)
+        let f1_j = std.json.encode(f1)
+        let still_j = std.json.encode(still)
+        let child_j = std.json.encode(child)
+        write_bytes(join_path(dir, "child.info"), "{$head,\"revision\":\"rc\",\"sources\":{\"s\":{\"path\":$still_j}}}")?
+        write_bytes(join_path(dir, "p.info"),
+            "{$head,\"revision\":\"r1\",\"sources\":{\"e\":{\"type\":\"exr_sequence\",\"path\":$f0_j,\"frame_paths\":[$f0_j,$f1_j]},\"c\":{\"comp\":$child_j},\"t\":{\"take\":\"rev\",\"film\":\"teabreak\"}}}")?
+        std.sys.Env.Test.set("BLOODSHOT_ROOT", dir)
+        for bad_bash in [
+            "C:\\Windows\\System32\\bash.exe",
+            "C:\\Windows\\System32\\bash",
+            "C:\\Windows\\System32\\.\\bash.exe",
+            "C:\\Windows\\System32\\\\bash.exe. ",
+            "C:\\Windows\\SysWOW64\\bash.exe",
+            "C:\\Windows\\Sysnative\\bash",
+            "C:\\Microsoft\\WindowsApps\\bash.exe",
+            "C:\\Microsoft\\WindowsApps\\bash",
+            ".\\bash.exe",
+            "C:bash.exe",
+        ] {
+            std.sys.Env.Test.set("BLOODSHOT_BASH", bad_bash)
+            assert find_git_bash().is_none()
+        }
+        std.sys.Env.Test.unset("BLOODSHOT_BASH")
+        std.sys.Env.Test.set("ProgramFiles", ".\\rel")
+        assert find_git_bash().is_none()
+        std.sys.Env.Test.unset("ProgramFiles")
+        std.sys.Env.Test.set("BLOODSHOT_BASH", "C:\\Program Files\\Git\\bin\\bash.exe")
+        assert find_git_bash() == .Some("C:\\Program Files\\Git\\bin\\bash.exe")
+        let fake_bash = join_path(dir, "fake-bash.exe")
+        write_bytes(fake_bash, "")?
+        std.sys.Env.Test.set("BLOODSHOT_BASH", fake_bash)
+        provide { FakeProjectCli(dir.clone(), false) } {
+            let (projs, stamps) = load_projects([proj.clone()])?
+            let want_bin = join_path(join_path(dir, "target"), "teabreak${std.os.os_names(std.os.target()).exe_suffix}")
+            assert projs[0].deps.contains(want_bin)
+            for target_out in [link, still] {
+                assert try { let _ = review_layout([proj.clone()], projs, target_out, 0)?; false }
+                    catch { Fail { msg, .. } => msg.contains("output must differ from project media"), std.sys.IoError { .. } => false }
+            }
+            verify_projects(projs, stamps)?
+            write_bytes(f1, "changed")?
+            assert try {
+                verify_projects(projs, stamps)?; false
+            } catch {
+                Fail { msg, .. } => msg.contains("changed during review"), std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+test "tools.review: preview reuses one child across batches and surfaces stderr" {
+    let host_bash: Option<str> = if std.os.target_os() == 2u8 {
+        provide { std.sys.SystemFs, std.sys.SystemEnv } { find_git_bash() }
+    } else {
+        .None
+    }
+    if std.os.target_os() == 2u8 && host_bash.is_none() { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-prev")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        make_stub_root(dir, r#"
+echo 1 >> "$r/spawns"
+if [ -e "$r/fail" ]; then echo BOOM_STDERR_DETAIL >&2; exit 1; fi
+while read -r line; do
+    out=${line#*'"out":"'}
+    out=${out%%'"'*}
+    out=$(printf '%s' "$out" | sed 's|\\\\|/|g')
+    head -c 1024 /dev/zero > "$out"
+    echo '{"ok":true}'
+done
+"#)?
+        std.sys.Env.Test.set("BLOODSHOT_ROOT", dir)
+        if host_bash is .Some(bash) { std.sys.Env.Test.set("BLOODSHOT_BASH", bash) }
+        let p = Project { path: join_path(dir, "p.json"), rev: "r1", frames: 20, rate: "60", w: 16, h: 16,
+            markers: std.json.object().finish(), doc: std.json.object().finish(), sources: std.json.object().finish(), deps: [] }
+        let rgb = sparse_pictures(p, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10], SparseSpec { w: 16, h: 16, crop: .None }, dir)?
+        assert rgb.len() == 11 * 16 * 16 * 3
+        assert std.sys.Fs.read_text(join_path(dir, "spawns"))? == "1\n"
+        write_bytes(join_path(dir, "fail"), "1")?
+        assert try { let _ = sparse_pictures(p, [0], SparseSpec { w: 16, h: 16, crop: .None }, dir)?; false }
+            catch { Fail { msg, .. } => msg.contains("BOOM_STDERR_DETAIL"), std.sys.IoError { .. } => false }
+    }
+}
+
+test "tools.review: project_frames renders tiny ffmpeg audio copy and caps metal audio" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-aud")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Env.Test.set("BLOODSHOT_ROOT", dir)
+        let fake_bash = join_path(dir, "fake-bash.exe")
+        write_bytes(fake_bash, "")?
+        std.sys.Env.Test.set("BLOODSHOT_BASH", fake_bash)
+        let abs_media = join_path(join_path(dir, "media"), "clip.mov")
+        let abs_media_j = std.json.encode(abs_media)
+        let args_path = join_path(dir, "render_args")
+        let doc_path = join_path(dir, "render_doc.json")
+        let doc = std.json.Value.parse("""
+            {"version":1,"rate":"60","size":[1920,1080],"shutter_deg":180,"shutter_samples":4,
+             "media":{"m1":"../media/clip.mov"},
+             "clips":[{"id":"c1","src":"m1","at":10,"in":0,"duration":400,"track":0,"effects":[{"type":"invert"}]}]}
+        """) catch { std.json.Bad { .. } => fail err("bad json") }
+        let sources = std.json.Value.parse("""
+            {"m1":{"path":$abs_media_j,"video":true,"audio":true,"seconds":"10"}}
+        """) catch { std.json.Bad { .. } => fail err("bad json") }
+        let p = Project { path: join_path(join_path(dir, "proj"), "p.json"), rev: "r1", frames: 500, rate: "60", w: 1920, h: 1080,
+            markers: std.json.object().finish(), doc, sources: sources.clone(), deps: [] }
+        provide { FakeProjectCli(dir.clone(), true) } {
+            // Non-overlapping span returns silent peaks without spawning project render.
+            let silent = project_frames(p, 420, 430, dir)?
+            assert silent.len() == 10 && !std.sys.Fs.exists(args_path)?
+            // Overlapping span spawns ffmpeg render on a 16x16 sound-only temp doc with resolved path.
+            assert try {
+                let _ = project_frames(p, 0, 500, dir)?; false
+            } catch {
+                Fail { msg, .. } => msg.contains("captured"), std.sys.IoError { .. } => false
+            }
+            let rargs = std.sys.Fs.read_text(args_path)?
+            assert rargs.contains("--engine ffmpeg") && rargs.contains("--from 10 --to 410 ")
+            let rdoc_s = std.sys.Fs.read_text(doc_path)?
+            let rdoc = std.json.Value.parse(rdoc_s) catch { std.json.Bad { .. } => fail err("bad doc") }
+            assert rdoc.get("size")?.encode() == "[16,16]" && rdoc.get_view("shutter_deg").is_none()
+            assert j_str(rdoc.get("media")?, "m1") == .Some(abs_media)
+            let rc = rdoc.get("clips")?.at(0)?
+            assert j_bool(rc, "video") == .Some(false) && j_bool(rc, "audio") == .Some(true) && rc.get_view("effects").is_none()
+            // Varispeed ramp clip with audio over >121 frames hits the cap before calling render.
+            let ramp_doc = std.json.Value.parse("""
+                {"version":1,"rate":"60","size":[1920,1080],"media":{"m1":"../media/clip.mov"},
+                 "clips":[{"id":"c1","src":"m1","at":0,"in":0,"duration":200,"track":0,"audio":true,
+                           "ramp":{"sound":"varispeed","keys":[{"at":0,"speed":"1"},{"at":200,"speed":"2"}]}}]}
+            """) catch { std.json.Bad { .. } => fail err("bad json") }
+            let pr = Project { path: join_path(join_path(dir, "proj"), "r.json"), rev: "r1", frames: 200, rate: "60", w: 1920, h: 1080,
+                markers: std.json.object().finish(), doc: ramp_doc, sources, deps: [] }
+            std.sys.Fs.remove(args_path)?
+            assert try {
+                let _ = project_frames(pr, 0, 200, dir)?; false
+            } catch {
+                Fail { msg, .. } => msg.contains("too many frames"), std.sys.IoError { .. } => false
+            }
+            assert !std.sys.Fs.exists(args_path)?
+        }
+    }
+}
+
+priv fn lab_1131_encode_clip(dir: str, out: str, trc: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let raw = join_path(dir, "clip.raw")
+    if !is_file(raw) {
+        let buf: Vec<u8> = Vec.filled(16 * 16 * 3 * 4, 64)
+        write_bytes(raw, buf)?
+    }
+    let args: Vec<str> = [
+        "-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", "16x16",
+        "-framerate", "20", "-i", raw, "-c:v", "libx264", "-preset", "ultrafast",
+        "-pix_fmt", "yuv420p",
+    ]
+    if trc.len() > 0 {
+        push_all(mut args, [
+            "-vf", "setparams=range=tv:colorspace=bt2020nc:color_primaries=bt2020:color_trc=${trc}",
+            "-color_range", "tv", "-color_primaries", "bt2020", "-colorspace", "bt2020nc",
+            "-color_trc", trc.clone(), "-movflags", "+write_colr",
+        ])
+    } else {
+        push_all(mut args, [
+            "-vf", "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=bt709",
+            "-color_range", "tv", "-color_primaries", "bt709", "-colorspace", "bt709",
+            "-color_trc", "bt709", "-movflags", "+write_colr",
+        ])
+    }
+    args.push(out.clone())
+    ffmpeg(args, "")?
+}
+
+test "tools.review: lab accepts MKV inputs via format duration and rejects unknown duration" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-lab-mkv")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let mp4 = join_path(dir, "a.mp4")
+        let mkv = join_path(dir, "b.mkv")
+        let live_mkv = join_path(dir, "nodur.mkv")
+        lab_1131_encode_clip(dir, mp4, "")?
+        ffmpeg(["-y", "-f", "lavfi", "-i", "color=c=red:s=16x16:r=20:d=0.5",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "0.5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", mkv.clone()], "")?
+        let .Some(mkv_v) = stream(mkv, "V:0")? else { fail err("expected MKV video stream") }
+        assert (j_i64(mkv_v, "duration_ts") ?? 0) <= 0
+        ffmpeg(["-y", "-i", mkv.clone(), "-c", "copy", "-live", "1", live_mkv.clone()], "")?
+        let out_l = join_path(dir, "left.mp4")
+        let out_r = join_path(dir, "right.mp4")
+        assert run(["lab", mkv.clone(), mp4.clone(), out_l.clone()])? == 0 && is_file(out_l)
+        assert run(["lab", mp4.clone(), mkv.clone(), out_r.clone()])? == 0 && is_file(out_r)
+        let out_bad = join_path(dir, "bad.mp4")
+        assert try {
+            let _ = run(["lab", live_mkv, mp4, out_bad.clone()])?; false
+        } catch {
+            Fail { code, msg, .. } => code == 1 && msg.contains("unknown video duration")
+            std.sys.IoError { .. } => false
+        }
+        assert !is_file(out_bad)
+    }
+    assert lab_1131_parse_seconds("0.500000") is .Some(half) && r_str(half) == "1/2"
+    assert lab_1131_parse_seconds("N/A").is_none() && lab_1131_parse_seconds("0").is_none()
+    assert lab_1131_parse_seconds("-1.5").is_none() && lab_1131_parse_seconds("1.2.3").is_none()
+}
+
+test "tools.review: lab rejects HDR color_transfer inputs instead of writing untagged SDR" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-lab-hdr")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let sdr = join_path(dir, "sdr.mp4")
+        lab_1131_encode_clip(dir, sdr, "")?
+        for trc in ["arib-std-b67", "smpte2084"] {
+            let hdr = join_path(dir, "hdr_${trc}.mp4")
+            lab_1131_encode_clip(dir, hdr, trc)?
+            let out = join_path(dir, "out_${trc}.mp4")
+            for pair in [(hdr.clone(), sdr.clone()), (sdr.clone(), hdr.clone()), (hdr.clone(), hdr.clone())] {
+                assert try {
+                    let _ = run(["lab", pair.0.clone(), pair.1.clone(), out.clone()])?; false
+                } catch {
+                    Fail { code, msg, .. } => code == 1 && msg.contains("unsupported color_transfer") && msg.contains(trc)
+                    std.sys.IoError { .. } => false
+                }
+                assert !is_file(out)
+            }
+        }
+    }
+}
+
+test "tools.review: --around seconds accepts CFR MKV (24/25/30/60) and rejects VFR (#1125)" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-1125")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        for fps in [24u64, 25u64, 30u64, 60u64] {
+            let mkv = join_path(dir, "cfr_${fps}.mkv")
+            let out = join_path(dir, "out_${fps}.png")
+            let work = make_temp_dir(dir, "w${fps}")?
+            ffmpeg([
+                "-y", "-f", "lavfi", "-i", "color=c=red:s=16x16:r=$fps:d=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", mkv.clone(),
+            ], "")?
+            let (_, jv) = run_around(
+                [mkv], [],
+                AroundSpec { pos: .Time { raw: "1s" }, align_marker: false, span: 2, step_opt: .None },
+                OutSpec { out: out.clone(), dest: out.clone(), work },
+            )?
+            assert j_i64(jv, "around") == .Some(fps.to_i64())
+            assert is_file(out)
+        }
+
+        // EOF boundary where MKV's truncated DefaultDuration yields end_pts = 999 ms (not 1000 ms).
+        for (fps, at_raw, want_f) in [(24u64, "958ms", 23i64), (60u64, "983ms", 59i64)] {
+            let mkv = join_path(dir, "eof_${fps}.mkv")
+            let out = join_path(dir, "eof_${fps}.png")
+            let work = make_temp_dir(dir, "we${fps}")?
+            ffmpeg([
+                "-y", "-f", "lavfi", "-i", "color=c=green:s=16x16:r=$fps:d=1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", mkv.clone(),
+            ], "")?
+            let (_, jv) = run_around(
+                [mkv], [],
+                AroundSpec { pos: .Time { raw: at_raw.clone() }, align_marker: false, span: 2, step_opt: .None },
+                OutSpec { out: out.clone(), dest: out.clone(), work },
+            )?
+            assert j_i64(jv, "around") == .Some(want_f)
+        }
+
+        // Genuine VFR (1 s @ 30 fps + 3 s @ 10 fps) stays rejected in both MP4 and MKV.
+        let vfr_mp4 = join_path(dir, "vfr.mp4")
+        let vfr_mkv = join_path(dir, "vfr.mkv")
+        ffmpeg([
+            "-y",
+            "-f", "lavfi", "-i", "color=c=red:s=16x16:r=30:d=1",
+            "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=10:d=3",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+            "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", vfr_mp4.clone(),
+        ], "")?
+        ffmpeg(["-y", "-i", vfr_mp4.clone(), "-c", "copy", vfr_mkv.clone()], "")?
+        for bad in [vfr_mp4, vfr_mkv] {
+            let out = join_path(dir, "vfr_out.png")
+            assert try {
+                let _ = run(["review", "--around", "1s", "--out", out, bad.clone()])?
+                false
+            } catch {
+                Fail { code, msg, .. } => code == 1 && msg.contains("VFR")
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+priv layer FakeFfprobeJson(body: str): std.sys.Process {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Output { status: .Code { code: 0 }, stdout: body.clone(), stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(std.sys.IoKind.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } { fail std.os.Errno { code: std.os.ESRCH } }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn fake_cfr_probe_json(rate: str, dur: i64, pts: [i64]) -> str {
+    let pkts: Vec<str> = Vec.with_capacity(pts.len())
+    for p in pts {
+        pkts.push("{\"pts\":$p,\"duration\":$dur,\"flags\":\"K__\"}")
+    }
+    "{\"streams\":[{\"time_base\":\"1/1000\",\"start_pts\":0,\"r_frame_rate\":\"$rate\",\"avg_frame_rate\":\"$rate\"}],\"packets\":[${std.text.join(pkts, ",")}]}"
+}
+
+test "tools.review: cfr_grid rejects adjacent PTS jitter and accepts NTSC MKV remux (#1125)" {
+    // 30 fps in 1/1000 ms: 0, 34, 66, 100 sits inside per-frame [floor, ceil] bounds,
+    // but 66 - 34 = 32 ms is below floor(1000/30) = 33 ms.
+    provide { FakeFfprobeJson(fake_cfr_probe_json("30/1", 33, [0, 34, 66, 100])) } {
+        assert cfr_grid("jitter_lo.mkv", .None)?.is_none()
+    }
+    // 24 fps in 1/1000 ms: 84 - 41 = 43 ms exceeds ceil(1000/24) = 42 ms.
+    provide { FakeFfprobeJson(fake_cfr_probe_json("24/1", 41, [0, 41, 84, 125])) } {
+        assert cfr_grid("jitter_hi.mkv", .None)?.is_none()
+    }
+    // Consistently rounded 30 fps grid (deltas 33, 34, 33) stays accepted.
+    provide { FakeFfprobeJson(fake_cfr_probe_json("30/1", 33, [0, 33, 67, 100])) } {
+        assert cfr_grid("ok_30.mkv", .None)?.is_some()
+    }
+
+    // NTSC 30000/1001 MP4 remuxed into MKV (1/1000 ms time base) is accepted.
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("target")?
+        let dir = std.sys.Fs.resolve(make_temp_dir("target", "review-1125-ntsc")?)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let mp4 = join_path(dir, "ntsc.mp4")
+        let mkv = join_path(dir, "ntsc.mkv")
+        let out = join_path(dir, "ntsc.png")
+        let work = make_temp_dir(dir, "wntsc")?
+        ffmpeg([
+            "-y", "-f", "lavfi", "-i", "color=c=red:s=16x16:r=30000/1001:d=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", mp4.clone(),
+        ], "")?
+        ffmpeg(["-y", "-i", mp4, "-c", "copy", mkv.clone()], "")?
+        let (_, jv) = run_around(
+            [mkv], [],
+            AroundSpec { pos: .Time { raw: "1s" }, align_marker: false, span: 2, step_opt: .None },
+            OutSpec { out: out.clone(), dest: out.clone(), work },
+        )?
+        assert j_i64(jv, "around") == .Some(30)
+        assert is_file(out)
+    }
+}

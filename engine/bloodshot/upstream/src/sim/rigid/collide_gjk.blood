@@ -1,0 +1,511 @@
+/// Robust `f64` GJK intersection test and EPA penetration extraction for
+/// `ConvexHull`, `Obb`, `Sphere`, `Capsule`, and `Triangle` support shapes,
+/// reusing `RigidScratch` buffers across warm substeps.
+///
+/// Convention: `RawContact.normal` points from B toward A (pushing A along `+normal` separates).
+namespace bloodshot
+
+@derive(Copy)
+priv enum SupportShape {
+    Hull { hull_idx: u32, pos: V3, rot: RigidQuat }
+    Box { obb: WorldObb }
+    Sphere { center: V3, radius: f32 }
+    Capsule { a: V3, b: V3, radius: f32 }
+    Triangle { a: V3, b: V3, c: V3 }
+}
+
+priv struct GjkVertex {
+    priv p: space3d.Vec3
+    priv a: space3d.Vec3
+    priv b: space3d.Vec3
+}
+
+@derive(Copy)
+priv struct GjkHit {
+    /// Unit normal pointing from B toward A.
+    priv normal: V3
+    priv depth: f32
+    priv point: V3
+}
+
+@derive(Copy)
+priv struct EpaFace {
+    priv i0: u32
+    priv i1: u32
+    priv i2: u32
+    priv normal: space3d.Vec3
+    priv dist: f64
+}
+
+@inline
+priv fn dvec3_rotate_quat(q: RigidQuat, v: space3d.Vec3) -> space3d.Vec3 {
+    let qv = space3d.Vec3 { x: q.x.to_f64(), y: q.y.to_f64(), z: q.z.to_f64() }
+    let qw = q.w.to_f64()
+    let t = qv.cross(v).scaled(2.0)
+    v.add(t.scaled(qw)).add(qv.cross(t))
+}
+
+@inline
+priv fn dvec3_inv_rotate_quat(q: RigidQuat, v: space3d.Vec3) -> space3d.Vec3 {
+    dvec3_rotate_quat(q.conjugate(), v)
+}
+
+priv fn support_shape_center(s: SupportShape) -> space3d.Vec3 {
+    match s {
+        .Hull { hull_idx, pos, rot } => { let _ = hull_idx; let _ = rot; dvec3_from_v3(pos) }
+        .Box { obb } => dvec3_from_v3(obb.center)
+        .Sphere { center, radius } => { let _ = radius; dvec3_from_v3(center) }
+        .Capsule { a, b, radius } => { let _ = radius; dvec3_from_v3(a).add(dvec3_from_v3(b)).scaled(0.5) }
+        .Triangle { a, b, c } => dvec3_from_v3(a).add(dvec3_from_v3(b)).add(dvec3_from_v3(c)).scaled(1.0 / 3.0)
+    }
+}
+
+priv const F64_EPSILON: f64 = 2.220446049250313e-16
+
+priv fn shape_radius(s: SupportShape, hulls: Vec<ConvexHull>) -> f64 {
+    match s {
+        .Hull { hull_idx, pos, rot } => {
+            let _ = pos; let _ = rot
+            let hi = hull_idx.to_u64()
+            if hi < hulls.len() { std.f64.max(hulls[hi].bounding_radius.to_f64(), 0.0) } else { 0.0 }
+        }
+        .Box { obb } => dvec3_len(dvec3_from_v3(obb.half))
+        .Sphere { center, radius } => { let _ = center; std.f64.max(radius.to_f64(), 0.0) }
+        .Capsule { a, b, radius } => {
+            0.5 * dvec3_len(dvec3_from_v3(b).sub(dvec3_from_v3(a))) + std.f64.max(radius.to_f64(), 0.0)
+        }
+        .Triangle { a, b, c } => {
+            let da = dvec3_from_v3(a); let db = dvec3_from_v3(b); let dc = dvec3_from_v3(c)
+            let ctr = da.add(db).add(dc).scaled(1.0 / 3.0)
+            let ra = dvec3_len(da.sub(ctr))
+            let rb = dvec3_len(db.sub(ctr))
+            let rc = dvec3_len(dc.sub(ctr))
+            std.f64.max(ra, std.f64.max(rb, rc))
+        }
+    }
+}
+
+/// Characteristic `(feature, span, coord)` lengths (m) for scale-relative GJK/EPA tolerances.
+/// `feature` uses the smaller positive radius so a tiny hull against a huge triangle keeps
+/// tight relative depth accuracy, while `span` and `coord` bound `f64` rounding error.
+priv fn pair_scales(a: SupportShape, b: SupportShape, hulls: Vec<ConvexHull>) -> (f64, f64, f64) {
+    let ra = shape_radius(a, hulls)
+    let rb = shape_radius(b, hulls)
+    let hi = std.f64.max(ra, rb)
+    let lo = if ra > 0.0 && rb > 0.0 { std.f64.min(ra, rb) } else { hi }
+    let feat = std.f64.max(lo, 1.0e-12)
+    let span = std.f64.max(ra + rb, 1.0e-12)
+    let coord = std.f64.max(span, dvec3_len(support_shape_center(a)) + dvec3_len(support_shape_center(b)))
+    (feat, span, coord)
+}
+
+priv fn support_shape_point(s: SupportShape, hulls: Vec<ConvexHull>, dir: space3d.Vec3) -> space3d.Vec3 {
+    let d = dvec3_unit_or(dir, space3d.Vec3 { x: 1.0, y: 0.0, z: 0.0 })
+    match s {
+        .Hull { hull_idx, pos, rot } => {
+            let hi = hull_idx.to_u64()
+            if hi >= hulls.len() || hulls[hi].vertices.is_empty() {
+                return dvec3_from_v3(pos)
+            }
+            let ld = dvec3_inv_rotate_quat(rot, d)
+            let best_v = dvec3_from_v3(hulls[hi].vertices[0])
+            let best_dot = best_v.dot(ld)
+            for i in 1..hulls[hi].vertices.len() {
+                let v = dvec3_from_v3(hulls[hi].vertices[i])
+                let dp = v.dot(ld)
+                if dp > best_dot { best_dot = dp; best_v = v }
+            }
+            dvec3_from_v3(pos).add(dvec3_rotate_quat(rot, best_v))
+        }
+        .Box { obb } => {
+            let p = dvec3_from_v3(obb.center)
+            for k in 0u64..3u64 {
+                let ax = dvec3_from_v3(obb.axes[k])
+                let h = vector_axis(obb.half, k).to_f64()
+                let sgn = if ax.dot(d) >= 0.0 { h } else { -h }
+                p = p.add(ax.scaled(sgn))
+            }
+            p
+        }
+        .Sphere { center, radius } => {
+            dvec3_from_v3(center).add(d.scaled(radius.to_f64()))
+        }
+        .Capsule { a, b, radius } => {
+            let da = dvec3_from_v3(a)
+            let db = dvec3_from_v3(b)
+            let base = if da.dot(d) >= db.dot(d) { da } else { db }
+            base.add(d.scaled(radius.to_f64()))
+        }
+        .Triangle { a, b, c } => {
+            let da = dvec3_from_v3(a); let db = dvec3_from_v3(b); let dc = dvec3_from_v3(c)
+            let pa = da.dot(d); let pb = db.dot(d); let pc = dc.dot(d)
+            if pa >= pb && pa >= pc { da } else if pb >= pc { db } else { dc }
+        }
+    }
+}
+
+@inline
+priv fn gjk_support(a: SupportShape, b: SupportShape, hulls: Vec<ConvexHull>, dir: space3d.Vec3) -> GjkVertex {
+    let sa = support_shape_point(a, hulls, dir)
+    let sb = support_shape_point(b, hulls, dvec3_neg(dir))
+    GjkVertex { p: sa.sub(sb), a: sa, b: sb }
+}
+
+priv fn gjk_step_line(mut s: Vec<GjkVertex>, mut dir: space3d.Vec3) -> bool {
+    let a = s[1].clone()
+    let b = s[0].clone()
+    let ab = b.p.sub(a.p)
+    let ao = dvec3_neg(a.p)
+    if ab.dot(ao) > 0.0 {
+        let d = ab.cross(ao).cross(ab)
+        let d2 = dvec3_len2(d)
+        let ab2 = dvec3_len2(ab)
+        let ao2 = dvec3_len2(ao)
+        if !(d2 > 1.0e-24 * ab2 * ab2 * ao2) || !std.f64.is_finite(d2) {
+            // Origin lies on segment AB.
+            return true
+        }
+        dir = d.scaled(1.0 / std.f64.sqrt(d2))
+    } else {
+        s.clear(); s.push(move a)
+        let ao2 = dvec3_len2(ao)
+        dir = if ao2 > 0.0 && std.f64.is_finite(ao2) { ao.scaled(1.0 / std.f64.sqrt(ao2)) } else { ao }
+    }
+    false
+}
+
+priv fn gjk_step_triangle(mut s: Vec<GjkVertex>, mut dir: space3d.Vec3, feat: f64) -> bool {
+    let a = s[2].clone()
+    let b = s[1].clone()
+    let c = s[0].clone()
+    let ab = b.p.sub(a.p)
+    let ac = c.p.sub(a.p)
+    let ao = dvec3_neg(a.p)
+    let abc = ab.cross(ac)
+
+    if abc.cross(ac).dot(ao) > 0.0 {
+        if ac.dot(ao) > 0.0 {
+            let d = ac.cross(ao).cross(ac)
+            s.clear(); s.push(move c); s.push(move a)
+            let d2 = dvec3_len2(d)
+            let ac2 = dvec3_len2(ac)
+            let ao2 = dvec3_len2(ao)
+            if !(d2 > 1.0e-24 * ac2 * ac2 * ao2) || !std.f64.is_finite(d2) { return true }
+            dir = d.scaled(1.0 / std.f64.sqrt(d2))
+            return false
+        }
+        s.clear(); s.push(move b); s.push(move a)
+        return gjk_step_line(mut s, mut dir)
+    }
+    if ab.cross(abc).dot(ao) > 0.0 {
+        s.clear(); s.push(move b); s.push(move a)
+        return gjk_step_line(mut s, mut dir)
+    }
+    let side = abc.dot(ao)
+    let abc_len = dvec3_len(abc)
+    let ao_len = dvec3_len(ao)
+    if !(abc_len > 0.0) || !std.f64.is_finite(abc_len) ||
+        std.f64.abs(side) <= 1.0e-14 * abc_len * std.f64.max(ao_len, feat) {
+        return true
+    }
+    let inv_abc = 1.0 / abc_len
+    if side > 0.0 {
+        dir = abc.scaled(inv_abc)
+    } else {
+        s.clear(); s.push(move b); s.push(move c); s.push(move a)
+        dir = abc.scaled(-inv_abc)
+    }
+    false
+}
+
+priv fn gjk_step_tetra(mut s: Vec<GjkVertex>, mut dir: space3d.Vec3, feat: f64) -> bool {
+    let a = s[3].clone()
+    let b = s[2].clone()
+    let c = s[1].clone()
+    let d = s[0].clone()
+    let ab = b.p.sub(a.p)
+    let ac = c.p.sub(a.p)
+    let ad = d.p.sub(a.p)
+    let ao = dvec3_neg(a.p)
+
+    let abc = ab.cross(ac)
+    if abc.dot(ad) > 0.0 { abc = dvec3_neg(abc) }
+    if abc.dot(ao) > 0.0 {
+        s.clear(); s.push(move c); s.push(move b); s.push(move a)
+        return gjk_step_triangle(mut s, mut dir, feat)
+    }
+    let acd = ac.cross(ad)
+    if acd.dot(ab) > 0.0 { acd = dvec3_neg(acd) }
+    if acd.dot(ao) > 0.0 {
+        s.clear(); s.push(move d); s.push(move c); s.push(move a)
+        return gjk_step_triangle(mut s, mut dir, feat)
+    }
+    let adb = ad.cross(ab)
+    if adb.dot(ac) > 0.0 { adb = dvec3_neg(adb) }
+    if adb.dot(ao) > 0.0 {
+        s.clear(); s.push(move b); s.push(move d); s.push(move a)
+        return gjk_step_triangle(mut s, mut dir, feat)
+    }
+    true
+}
+
+priv fn gjk_has_vertex(verts: Vec<GjkVertex>, p: space3d.Vec3, eps2: f64) -> bool {
+    for i in 0..verts.len() {
+        if dvec3_len2(verts[i].p.sub(p)) <= eps2 { return true }
+    }
+    false
+}
+
+/// Expand a `< 4`-vertex simplex containing the origin into a non-degenerate tetrahedron.
+priv fn epa_expand_simplex(
+    a: SupportShape, b: SupportShape, hulls: Vec<ConvexHull>,
+    feat: f64,
+    mut s: Vec<GjkVertex>,
+) -> bool {
+    let f2 = feat * feat
+    let dirs: [space3d.Vec3; 6] = [
+        space3d.Vec3 { x: 1.0, y: 0.0, z: 0.0 }, space3d.Vec3 { x: -1.0, y: 0.0, z: 0.0 },
+        space3d.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, space3d.Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        space3d.Vec3 { x: 0.0, y: 0.0, z: 1.0 }, space3d.Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+    ]
+    if s.len() == 1 {
+        for k in 0u64..6u64 {
+            let v = gjk_support(a, b, hulls, dirs[k])
+            if !gjk_has_vertex(s, v.p, 1.0e-12 * f2) { s.push(move v); break }
+        }
+    }
+    if s.len() == 2 {
+        let ab = s[1].p.sub(s[0].p)
+        let ab_len = dvec3_len(ab)
+        let ab_u = if ab_len > 1.0e-14 * feat && std.f64.is_finite(ab_len) {
+            ab.scaled(1.0 / ab_len)
+        } else {
+            dirs[0]
+        }
+        let (u, v) = dvec3_basis(ab_u)
+        let tries: [space3d.Vec3; 4] = [u, dvec3_neg(u), v, dvec3_neg(v)]
+        let area2_eps = 1.0e-16 * f2 * f2
+        for k in 0u64..4u64 {
+            let sp = gjk_support(a, b, hulls, tries[k])
+            if dvec3_len2(ab.cross(sp.p.sub(s[0].p))) > area2_eps {
+                s.push(move sp); break
+            }
+        }
+    }
+    if s.len() == 3 {
+        let cr = s[1].p.sub(s[0].p).cross(s[2].p.sub(s[0].p))
+        let cr_len = dvec3_len(cr)
+        let n = if cr_len > 1.0e-14 * f2 && std.f64.is_finite(cr_len) {
+            cr.scaled(1.0 / cr_len)
+        } else {
+            dirs[2]
+        }
+        let h_eps = 1.0e-7 * feat
+        let sp_pos = gjk_support(a, b, hulls, n)
+        if std.f64.abs(sp_pos.p.sub(s[0].p).dot(n)) > h_eps {
+            s.push(move sp_pos)
+        } else {
+            let sp_neg = gjk_support(a, b, hulls, dvec3_neg(n))
+            if std.f64.abs(sp_neg.p.sub(s[0].p).dot(n)) > h_eps {
+                s.push(move sp_neg)
+            }
+        }
+    }
+    if s.len() < 4 { return false }
+    let det = s[1].p.sub(s[0].p).dot(s[2].p.sub(s[0].p).cross(s[3].p.sub(s[0].p)))
+    std.f64.abs(det) > 1.0e-15 * f2 * feat && std.f64.is_finite(det)
+}
+
+priv fn epa_make_face(
+    verts: Vec<GjkVertex>, i0: u32, i1: u32, i2: u32, ref_inside: space3d.Vec3, area_eps: f64,
+) -> Option<EpaFace> {
+    let a = verts[i0.to_u64()].p
+    let b = verts[i1.to_u64()].p
+    let c = verts[i2.to_u64()].p
+    let cr = b.sub(a).cross(c.sub(a))
+    let len = dvec3_len(cr)
+    if !(len > area_eps) || !std.f64.is_finite(len) { return .None }
+    let n = cr.scaled(1.0 / len)
+    let j1 = i1
+    let j2 = i2
+    if n.dot(ref_inside.sub(a)) > 0.0 {
+        n = dvec3_neg(n)
+        j1 = i2
+        j2 = i1
+    }
+    let dist = std.f64.max(n.dot(a), 0.0)
+    .Some(EpaFace { i0, i1: j1, i2: j2, normal: n, dist })
+}
+
+priv fn epa_add_horizon_edge(mut edges: Vec<(u32, u32)>, u: u32, v: u32) {
+    for i in 0..edges.len() {
+        let (eu, ev) = edges[i]
+        if eu == v && ev == u {
+            let last = edges.len() - 1
+            if i != last { edges[i] = edges[last] }
+            let _ = edges.pop() catch { NotFound => (0u32, 0u32) }
+            return
+        }
+    }
+    edges.push((u, v))
+}
+
+priv fn epa_barycentric(p: space3d.Vec3, a: space3d.Vec3, b: space3d.Vec3, c: space3d.Vec3) -> (f64, f64, f64) {
+    let v0 = b.sub(a)
+    let v1 = c.sub(a)
+    let v2 = p.sub(a)
+    let d00 = v0.dot(v0)
+    let d01 = v0.dot(v1)
+    let d11 = v1.dot(v1)
+    let d20 = v2.dot(v0)
+    let d21 = v2.dot(v1)
+    let denom = d00 * d11 - d01 * d01
+    if !(std.f64.abs(denom) > 1.0e-24 * std.f64.max(d00 * d11, 1.0e-120)) || !std.f64.is_finite(denom) {
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    }
+    let v = std.num.clamp<f64>((d11 * d20 - d01 * d21) / denom, 0.0, 1.0)
+    let w = std.num.clamp<f64>((d00 * d21 - d01 * d20) / denom, 0.0, 1.0)
+    let u = std.f64.max(1.0 - v - w, 0.0)
+    let sum = u + v + w
+    if sum > 1.0e-12 { (u / sum, v / sum, w / sum) } else { (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) }
+}
+
+priv fn epa_solve(
+    a: SupportShape, b: SupportShape, hulls: Vec<ConvexHull>,
+    feat: f64, span: f64, coord: f64,
+    mut sc: RigidScratch,
+) -> Option<GjkHit> {
+    if !epa_expand_simplex(a, b, hulls, feat, mut sc.gjk_verts) { return .None }
+    let centroid = sc.gjk_verts[0].p.add(sc.gjk_verts[1].p).add(sc.gjk_verts[2].p.add(sc.gjk_verts[3].p)).scaled(0.25)
+    let centroid_len = dvec3_len(centroid)
+    let area_eps = std.f64.max(1.0e-14 * feat * span, 1.0e-30)
+    let rel_tol = 1.0e-6 * feat
+    let dup_eps = std.f64.max(1.0e-9 * feat, 64.0 * F64_EPSILON * (coord + centroid_len))
+    let dup_eps2 = dup_eps * dup_eps
+    sc.epa_faces.clear()
+    let init: [(u32, u32, u32); 4] = [(0, 1, 2), (0, 2, 3), (0, 3, 1), (1, 3, 2)]
+    for k in 0u64..4u64 {
+        let (i0, i1, i2) = init[k]
+        if epa_make_face(sc.gjk_verts, i0, i1, i2, centroid, area_eps) is .Some(f) { sc.epa_faces.push(f) }
+    }
+    if sc.epa_faces.len() < 4 { return .None }
+
+    let best = sc.epa_faces[0]
+    for _ in 0u64..64u64 {
+        if sc.epa_faces.is_empty() || sc.epa_faces.len() > 192 { break }
+        let bi: u64 = 0
+        for i in 1..sc.epa_faces.len() {
+            if sc.epa_faces[i].dist < sc.epa_faces[bi].dist { bi = i }
+        }
+        best = sc.epa_faces[bi]
+        let sup = gjk_support(a, b, hulls, best.normal)
+        let s_dist = sup.p.dot(best.normal)
+        // Scale-relative stop: keeps 1 mm hulls accurate and avoids chasing f64 rounding on huge/distant hulls.
+        let round_tol = 64.0 * F64_EPSILON * (dvec3_len(sup.p) + centroid_len + coord)
+        let stop_tol = std.f64.max(std.f64.max(rel_tol, round_tol), 1.0e-12)
+        if !std.f64.is_finite(s_dist) || s_dist - best.dist <= stop_tol { break }
+        if gjk_has_vertex(sc.gjk_verts, sup.p, dup_eps2) { break }
+
+        let vis_eps = std.f64.max(1.0e-12 * span, round_tol)
+        sc.epa_edges.clear()
+        sc.epa_kept.clear()
+        for i in 0..sc.epa_faces.len() {
+            let f = sc.epa_faces[i]
+            let vis = f.normal.dot(sup.p.sub(sc.gjk_verts[f.i0.to_u64()].p)) > vis_eps
+            if vis || i == bi {
+                epa_add_horizon_edge(mut sc.epa_edges, f.i0, f.i1)
+                epa_add_horizon_edge(mut sc.epa_edges, f.i1, f.i2)
+                epa_add_horizon_edge(mut sc.epa_edges, f.i2, f.i0)
+            } else {
+                sc.epa_kept.push(f)
+            }
+        }
+        if sc.epa_edges.len() < 3 { break }
+        let new_idx = sc.gjk_verts.len().to_u32()
+        sc.gjk_verts.push(move sup)
+        let added: u64 = 0
+        for i in 0..sc.epa_edges.len() {
+            let (u, v) = sc.epa_edges[i]
+            if epa_make_face(sc.gjk_verts, u, v, new_idx, centroid, area_eps) is .Some(nf) {
+                sc.epa_kept.push(nf)
+                added += 1
+            }
+        }
+        if added == 0 { break }
+        std.mem.swap(mut sc.epa_faces, mut sc.epa_kept)
+    }
+
+    let v0 = sc.gjk_verts[best.i0.to_u64()].clone()
+    let v1 = sc.gjk_verts[best.i1.to_u64()].clone()
+    let v2 = sc.gjk_verts[best.i2.to_u64()].clone()
+    let proj = best.normal.scaled(best.dist)
+    let (w0, w1, w2) = epa_barycentric(proj, v0.p, v1.p, v2.p)
+    let wa = v0.a.scaled(w0).add(v1.a.scaled(w1)).add(v2.a.scaled(w2))
+    let wb = v0.b.scaled(w0).add(v1.b.scaled(w1)).add(v2.b.scaled(w2))
+    let pt = dvec3_to_v3(wa.add(wb).scaled(0.5))
+    // In Minkowski difference A - B, separating A from B moves A along -best.normal.
+    let n = vector_unit_or(dvec3_to_v3(dvec3_neg(best.normal)), v3(0.0, 1.0, 0.0))
+    let depth = std.f64.max(best.dist, 0.0).to_f32()
+    if !vector_finite(pt) || !vector_finite(n) || !std.f32.is_finite(depth) { return .None }
+    .Some(GjkHit { normal: n, depth, point: pt })
+}
+
+/// Run `f64` GJK intersection test followed by EPA penetration extraction.
+/// Returns `(overlapping, hit)`. When `overlapping` is true and `hit` is `.None`,
+/// the overlap was degenerate (zero-thickness) and callers should use SAT fallback.
+priv fn gjk_epa_query(
+    a: SupportShape, b: SupportShape, hulls: Vec<ConvexHull>,
+    mut sc: RigidScratch,
+) -> (bool, Option<GjkHit>) {
+    let (feat, span, coord) = pair_scales(a, b, hulls)
+    let round_tol = 64.0 * F64_EPSILON * coord
+    let dup_eps = std.f64.max(1.0e-10 * feat, round_tol)
+    let dup_eps2 = dup_eps * dup_eps
+    let sep_tol = std.f64.max(1.0e-9 * feat, round_tol)
+    let touch_tol = std.f64.max(1.0e-7 * feat, round_tol)
+
+    let dir = support_shape_center(b).sub(support_shape_center(a))
+    let dir_l2 = dvec3_len2(dir)
+    if !(dir_l2 >= 1.0e-18 * span * span) || !std.f64.is_finite(dir_l2) {
+        dir = space3d.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    } else {
+        dir = dir.scaled(1.0 / std.f64.sqrt(dir_l2))
+    }
+    let first = gjk_support(a, b, hulls, dir)
+    let first_p = first.p
+    sc.gjk_verts.clear()
+    sc.gjk_verts.push(move first)
+    let first_l2 = dvec3_len2(first_p)
+    if !(first_l2 > dup_eps2) || !std.f64.is_finite(first_l2) {
+        return (true, epa_solve(a, b, hulls, feat, span, coord, mut sc))
+    }
+    dir = first_p.scaled(-1.0 / std.f64.sqrt(first_l2))
+
+    for _ in 0u64..48u64 {
+        if dvec3_len2(dir) <= 1.0e-28 || !dir.finite() {
+            return (true, epa_solve(a, b, hulls, feat, span, coord, mut sc))
+        }
+        let sup = gjk_support(a, b, hulls, dir)
+        let d_len = dvec3_len(dir)
+        if sup.p.dot(dir) < -sep_tol * d_len {
+            return (false, .None)
+        }
+        if gjk_has_vertex(sc.gjk_verts, sup.p, dup_eps2) {
+            // Reached boundary without strictly enclosing origin; check if touching.
+            if sup.p.dot(dir) <= touch_tol * d_len {
+                return (true, epa_solve(a, b, hulls, feat, span, coord, mut sc))
+            }
+            return (false, .None)
+        }
+        sc.gjk_verts.push(move sup)
+        let inside = match sc.gjk_verts.len() {
+            2 => gjk_step_line(mut sc.gjk_verts, mut dir)
+            3 => gjk_step_triangle(mut sc.gjk_verts, mut dir, feat)
+            _ => gjk_step_tetra(mut sc.gjk_verts, mut dir, feat)
+        }
+        if inside {
+            return (true, epa_solve(a, b, hulls, feat, span, coord, mut sc))
+        }
+    }
+    (false, .None)
+}

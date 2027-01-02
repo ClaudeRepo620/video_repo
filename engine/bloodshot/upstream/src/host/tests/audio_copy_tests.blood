@@ -1,0 +1,682 @@
+/// Hermetic tests for `--audio-copy` compressed audio stream-copy passthrough on `--render`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct AudioCopyCard {}
+
+impl Painter for AudioCopyCard {
+    fn draw(_r: AudioCopyCard, s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        let ink: u32 = if (s.frame & 1u64) == 0u64 { 0x1e3a5fu32 } else { 0x2a527au32 }
+        let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ink, 1.0)) })
+        let root = v.open_stack("audio-copy-card", ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+    }
+}
+
+priv fn build_audio_copy_scene(frames: u64) -> Scene<AudioCopyCard> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(frames, spec.fps)
+    Scene<AudioCopyCard> {
+        title: "AudioCopyCard"
+        spec
+        duration_ns: dur
+        rig: AudioCopyCard {}
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+priv fn probe_audio_stream(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "a:0", "-count_packets",
+        "-show_entries", "stream=codec_name,nb_read_packets",
+        "-of", "csv=p=0", path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    ran.stdout.trim()
+}
+
+priv fn probe_video_frames(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "v:0", "-count_frames",
+        "-show_entries", "stream=codec_name,nb_read_frames",
+        "-of", "csv=p=0", path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    ran.stdout.trim()
+}
+
+priv fn probe_audio_duration_sec(path: str) -> f64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-select_streams", "a:0",
+        "-show_entries", "stream=duration",
+        "-of", "csv=p=0", path.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Capture {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    std.num.parse_f64(ran.stdout.trim()) ?? -1.0
+}
+
+priv fn generate_aac_fixture(path: str, duration_sec: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let gen = std.sys.command("ffmpeg")
+    gen.args = [
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=$duration_sec",
+        "-c:a", "aac", "-b:a", "128k", path.clone(),
+    ]
+    gen.stdout = std.sys.Stream.Null {}
+    gen.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(gen)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn decode_audio_pcm_hash(path: str, pcm_out: str) -> (u64, u32) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-y", "-v", "error", "-i", path.clone(),
+        "-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", pcm_out.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    let bytes = std.sys.Fs.read(pcm_out)?
+    (bytes.len(), std.hash.crc32(bytes.view_of()))
+}
+
+priv fn find_arg_index(args: [str], needle: str) -> u64 {
+    for i in 0..args.len() {
+        if args[i] == needle { return i }
+    }
+    args.len()
+}
+
+priv fn has_arg_pair(args: [str], key: str, val: str) -> bool {
+    if args.len() < 2 { return false }
+    for i in 0..(args.len() - 1) {
+        if args[i] == key && args[i + 1] == val { return true }
+    }
+    false
+}
+
+test "bloodshot.encode: --audio-copy command shape and CLI validation" {
+    let mp4 = build_audio_copy_cmd("v.mp4", "song.m4a", "out.mp4", Format.Mp4H264, 0u64, .None, .Some("aac"), .Some(48_000u64))
+    let ma = mp4.args.view_of()
+    assert has_arg_pair(ma, "-map", "0:v:0")
+    assert has_arg_pair(ma, "-map", "1:a:0")
+    assert has_arg_pair(ma, "-c", "copy")
+    assert has_arg_pair(ma, "-movflags", "+faststart")
+    assert !mp4.args.contains("-shortest")
+    assert !mp4.args.contains("-ss")
+    assert !mp4.args.contains("-t")
+
+    let sliced = build_audio_copy_cmd(
+        "v.webm", "song.opus", "out.webm", Format.WebmVp9, 1_500_000_000u64, .Some(2_000_000_000u64),
+        .Some("opus"), .Some(48_000u64),
+    )
+    let sa = sliced.args.view_of()
+    assert has_arg_pair(sa, "-ss", "1.500000000")
+    assert has_arg_pair(sa, "-t", "2")
+    assert has_arg_pair(sa, "-c", "copy")
+    assert !sliced.args.contains("-af")
+    assert !sliced.args.contains("-shortest")
+    assert !sliced.args.contains("-movflags")
+
+    // Untrimmed PCM stays on -c copy; trimmed PCM re-packetizes losslessly with atrim.
+    let pcm_full = build_audio_copy_cmd(
+        "v.mp4", "full.wav", "out.mp4", Format.Mp4H264, 0u64, .None, .Some("pcm_s24le"), .Some(48_000u64),
+    )
+    assert has_arg_pair(pcm_full.args.view_of(), "-c", "copy")
+    assert !pcm_full.args.contains("-af")
+    assert !pcm_full.args.contains("-c:a")
+
+    let pcm_trim = build_audio_copy_cmd(
+        "v.mp4", "after.wav", "out.mp4", Format.Mp4H264, 500_000_000u64, .Some(1_000_000_000u64),
+        .Some("pcm_s24le"), .Some(48_000u64),
+    )
+    let pa = pcm_trim.args.view_of()
+    assert has_arg_pair(pa, "-ss", "0.500000000")
+    assert !pcm_trim.args.contains("-t")
+    assert has_arg_pair(pa, "-c:v", "copy")
+    assert has_arg_pair(pa, "-af", "atrim=end_sample=48000,asetpts=PTS-STARTPTS")
+    assert has_arg_pair(pa, "-c:a", "pcm_s24le")
+
+    // Non-round 59/60 s duration from ffprobe (0.983333 s) rounds to exact 47,200 samples.
+    let pcm_59 = build_audio_copy_cmd(
+        "v.mp4", "after.wav", "out.mp4", Format.Mp4H264, 0u64, .Some(983_333_000u64),
+        .Some("pcm_s16le"), .Some(48_000u64),
+    )
+    assert has_arg_pair(pcm_59.args.view_of(), "-af", "atrim=end_sample=47200,asetpts=PTS-STARTPTS")
+
+    // Unknown sample rate falls back to timestamp-based atrim; skip-only resets PTS.
+    let pcm_nosr = build_audio_copy_cmd(
+        "v.mp4", "after.wav", "out.mp4", Format.Mp4H264, 0u64, .Some(1_000_000_000u64),
+        .Some("pcm_s24le"), .None,
+    )
+    assert has_arg_pair(pcm_nosr.args.view_of(), "-af", "atrim=end=1,asetpts=PTS-STARTPTS")
+
+    let pcm_skip = build_audio_copy_cmd(
+        "v.mp4", "short.wav", "out.mp4", Format.Mp4H264, 500_000_000u64, .None,
+        .Some("pcm_s24le"), .Some(48_000u64),
+    )
+    assert has_arg_pair(pcm_skip.args.view_of(), "-af", "asetpts=PTS-STARTPTS")
+    assert has_arg_pair(pcm_skip.args.view_of(), "-c:a", "pcm_s24le")
+
+    assert is_uncompressed_pcm_codec("pcm_s24le")
+    assert is_uncompressed_pcm_codec("pcm_s16le")
+    assert is_uncompressed_pcm_codec("pcm_f32le")
+    assert is_uncompressed_pcm_codec("pcm_alaw")
+    assert is_uncompressed_pcm_codec("pcm_mulaw")
+    assert !is_uncompressed_pcm_codec("aac")
+    assert !is_uncompressed_pcm_codec("flac")
+    assert !is_uncompressed_pcm_codec("opus")
+    assert !is_uncompressed_pcm_codec("pcm_dvd")
+    assert !is_uncompressed_pcm_codec("pcm_bluray")
+    assert !is_uncompressed_pcm_codec("pcm_f16le")
+    assert !is_uncompressed_pcm_codec("pcm_s16le_planar")
+    // Both -ss and -t must precede the audio input and follow the video input.
+    let vid_idx = find_arg_index(sa, "v.webm")
+    let ss_idx = find_arg_index(sa, "-ss")
+    let t_idx = find_arg_index(sa, "-t")
+    let aud_idx = find_arg_index(sa, "song.opus")
+    assert vid_idx < ss_idx && ss_idx < aud_idx
+    assert vid_idx < t_idx && t_idx < aud_idx
+
+    // Duration parsing, WebM format-duration fallback, and audio trim-limit policy.
+    assert parse_probe_duration_ns("2.500000") is .Some(2_500_000_000u64)
+    assert parse_probe_duration_ns("0.250000") is .Some(250_000_000u64)
+    assert parse_probe_duration_ns("N/A") is .None
+    assert parse_probe_duration_ns("") is .None
+    assert parse_probe_duration_ns("-1.0") is .None
+    let webm_probe = parse_media_probe_output(
+        "[STREAM]\ncodec_type=video\nduration=N/A\nnb_read_packets=10\n[/STREAM]\n[FORMAT]\nduration=1.000000\n[/FORMAT]\n",
+    )
+    assert webm_probe.has_stream
+    assert webm_probe.duration_ns is .Some(1_000_000_000u64)
+    assert webm_probe.packets is .Some(10u64)
+    let pcm_probe = parse_media_probe_output(
+        "[STREAM]\ncodec_name=pcm_s24le\ncodec_type=audio\nsample_rate=48000\nduration=4.000000\n[/STREAM]\n",
+    )
+    assert pcm_probe.has_stream
+    assert pcm_probe.codec_name is .Some("pcm_s24le")
+    assert pcm_probe.sample_rate is .Some(48_000u64)
+    assert pcm_probe.duration_ns is .Some(4_000_000_000u64)
+    let no_stream = parse_media_probe_output("[FORMAT]\nduration=2.500000\n[/FORMAT]\n")
+    assert !no_stream.has_stream
+    assert no_stream.codec_name is .None
+    assert no_stream.sample_rate is .None
+    assert audio_copy_limit_ns(.Some(2_500_000_000u64), .Some(250_000_000u64), 0u64) is .None
+    assert audio_copy_limit_ns(.Some(1_000_000_000u64), .Some(1_000_000_000u64), 0u64) is .None
+    assert audio_copy_limit_ns(.Some(1_000_000_000u64), .Some(5_000_000_000u64), 1_000_000_000u64) is .Some(1_000_000_000u64)
+    assert audio_copy_limit_ns(.Some(1_000_000_000u64), .None, 0u64) is .Some(1_000_000_000u64)
+    assert audio_copy_limit_ns(.None, .Some(5_000_000_000u64), 0u64) is .None
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-cli")
+        let root = "target/audio-copy-cli-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let existing = "$root/dummy.m4a"
+        std.sys.Fs.write(existing, [0u8, 1u8, 2u8, 3u8])?
+        let missing = "$root/missing.m4a"
+
+        assert validate_audio_copy(.None, false, .None, true)? is .None
+        assert validate_audio_copy(.Some(existing.clone()), false, .None, true)? is .Some(_)
+
+        let conflict_no_audio = try {
+            let _ = validate_audio_copy(.Some(existing.clone()), true, .None, true)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("--no-audio")
+            e => fail e
+        }
+        assert conflict_no_audio
+
+        let conflict_audio_out = try {
+            let _ = validate_audio_copy(.Some(existing.clone()), false, .Some("$root/mix.wav"), true)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("--audio-out")
+            e => fail e
+        }
+        assert conflict_audio_out
+
+        let needs_render = try {
+            let _ = validate_audio_copy(.Some(existing.clone()), false, .None, false)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("--render")
+            e => fail e
+        }
+        assert needs_render
+
+        let empty_path = try {
+            let _ = validate_audio_copy(.Some(""), false, .None, true)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, .. } => true
+            e => fail e
+        }
+        assert empty_path
+
+        let missing_err = try {
+            let _ = validate_audio_copy(.Some(missing.clone()), false, .None, true)?
+            false
+        } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("not found")
+            e => fail e
+        }
+        assert missing_err
+
+        // End-to-end CLI guards fail before rendering (including GIF output and missing file).
+        let sc = build_audio_copy_scene(2)
+        let .Ok(cli_no_audio) = parse_request(["--render", "$root/a.mp4", "--audio-copy", existing.clone(), "--no-audio"])
+            else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(sc, move cli_no_audio) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("--no-audio")
+        assert !std.sys.Fs.exists("$root/a.mp4")?
+
+        let .Ok(cli_missing) = parse_request(["--render", "$root/b.mp4", "--audio-copy", missing])
+            else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(sc, move cli_missing) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("not found")
+        assert !std.sys.Fs.exists("$root/b.mp4")?
+
+        let .Ok(cli_gif) = parse_request(["--render", "$root/c.gif", "--audio-copy", existing, "--no-verify"])
+            else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(sc, move cli_gif) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("GIF")
+        assert !std.sys.Fs.exists("$root/c.gif")?
+    }
+}
+
+test "bloodshot.encode: --render --audio-copy stream-copies AAC .m4a with identical packets and PCM" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-mux")
+        let root = "target/audio-copy-mux-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let song = "$root/song.m4a"
+        let gen = std.sys.command("ffmpeg")
+        gen.args = [
+            "-nostdin", "-y", "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.4",
+            "-c:a", "aac", "-b:a", "128k", song.clone(),
+        ]
+        gen.stdout = std.sys.Stream.Null {}
+        gen.stderr = std.sys.Stream.Capture {}
+        let gen_res = std.sys.Process.run_status(gen)?
+        assert gen_res.status is std.sys.Exit.Code { code: 0u8 }
+
+        let out_mp4 = "$root/out.mp4"
+        let sc = build_audio_copy_scene(10)
+        let .Ok(req) = parse_request([
+            "--render", out_mp4.clone(),
+            "--audio-copy", song.clone(),
+            "--backend", "ffmpeg",
+            "--no-verify",
+            "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc = run_scene_cli(sc, move req)
+        assert rc == 0u8
+        assert std.sys.Fs.exists(out_mp4)?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_mp4, Format.Mp4H264, "video"))?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_mp4, Format.Mp4H264, "mux"))?
+
+        let src_probe = probe_audio_stream(song)?
+        let dst_probe = probe_audio_stream(out_mp4)?
+        assert src_probe.starts_with("aac,")
+        assert dst_probe == src_probe
+
+        let src_pcm_path = "$root/src.pcm"
+        let dst_pcm_path = "$root/dst.pcm"
+        let (src_len, src_crc) = decode_audio_pcm_hash(song, src_pcm_path)?
+        let (dst_len, dst_crc) = decode_audio_pcm_hash(out_mp4, dst_pcm_path)?
+        assert src_len > 0 && dst_len == src_len && dst_crc == src_crc
+        assert std.bytes.eq(std.sys.Fs.read(src_pcm_path)?.view_of(), std.sys.Fs.read(dst_pcm_path)?.view_of())
+        assert probe_video_frames(out_mp4)? == "h264,10"
+    }
+}
+
+test "bloodshot.encode: --audio-copy preserves all video frames for short, equal, and long audio" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-dur")
+        let root = "target/audio-copy-dur-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let short_aac = "$root/short.m4a"
+        let equal_aac = "$root/equal.m4a"
+        let long_aac = "$root/long.m4a"
+        generate_aac_fixture(short_aac, "0.25")?
+        generate_aac_fixture(equal_aac, "1.0")?
+        generate_aac_fixture(long_aac, "5.0")?
+
+        // Short audio (0.25 s) on longer video (20 frames @ 10 fps = 2.0 s): all 20 frames survive.
+        let out_short = "$root/out_short.mp4"
+        let .Ok(req_short) = parse_request([
+            "--render", out_short.clone(), "--audio-copy", short_aac.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(20), move req_short) == 0u8
+        assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("packet boundary")
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_short, Format.Mp4H264, "video"))?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_short, Format.Mp4H264, "mux"))?
+        assert probe_video_frames(out_short)? == "h264,20"
+        assert probe_audio_stream(out_short)? == probe_audio_stream(short_aac)?
+
+        // Equal audio (1.0 s) on 10 frames @ 10 fps (1.0 s): all frames + identical PCM.
+        let out_eq = "$root/out_eq.mp4"
+        let .Ok(req_eq) = parse_request([
+            "--render", out_eq.clone(), "--audio-copy", equal_aac.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_eq) == 0u8
+        assert probe_video_frames(out_eq)? == "h264,10"
+        assert probe_audio_stream(out_eq)? == probe_audio_stream(equal_aac)?
+        let (eq_src_len, eq_src_crc) = decode_audio_pcm_hash(equal_aac, "$root/eq_src.pcm")?
+        let (eq_dst_len, eq_dst_crc) = decode_audio_pcm_hash(out_eq, "$root/eq_dst.pcm")?
+        assert eq_src_len > 0 && eq_dst_len == eq_src_len && eq_dst_crc == eq_src_crc
+
+        // Long audio (5.0 s) on short video (10 frames @ 10 fps = 1.0 s): trimmed to ~video duration.
+        let out_long = "$root/out_long.mp4"
+        let .Ok(req_long) = parse_request([
+            "--render", out_long.clone(), "--audio-copy", long_aac.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_long) == 0u8
+        assert probe_video_frames(out_long)? == "h264,10"
+        assert probe_audio_stream(out_long)?.starts_with("aac,")
+        let long_dur = probe_audio_duration_sec(out_long)?
+        assert long_dur >= 0.9 && long_dur <= 1.2
+
+        // Long audio (5.0 s) on a 1.0 s slice (--from f10 --to f20): stream-copied (never re-encoded),
+        // warning emitted only when packet-boundary overhang exceeds 1 ms.
+        let out_slice = "$root/out_slice.mp4"
+        let .Ok(req_slice) = parse_request([
+            "--render", out_slice.clone(), "--audio-copy", long_aac.clone(),
+            "--from", "f10", "--to", "f20",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(20), move req_slice) == 0u8
+        let slice_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert probe_video_frames(out_slice)? == "h264,10"
+        assert probe_audio_stream(out_slice)?.starts_with("aac,")
+        let slice_dur = probe_audio_duration_sec(out_slice)?
+        assert slice_dur >= 0.9 && slice_dur <= 1.2
+        assert slice_err.contains("packet boundary") == (slice_dur > 1.001)
+
+        // [0.5, 1.5) AAC slice overhangs by > 1 ms on a 1,024-sample AAC packet boundary and warns.
+        let out_half = "$root/out_half.mp4"
+        let .Ok(req_half) = parse_request([
+            "--render", out_half.clone(), "--audio-copy", long_aac.clone(),
+            "--from", "f5", "--to", "f15",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(20), move req_half) == 0u8
+        let half_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert probe_video_frames(out_half)? == "h264,10"
+        assert probe_audio_stream(out_half)?.starts_with("aac,")
+        let half_dur = probe_audio_duration_sec(out_half)?
+        assert half_dur > 1.001 && half_dur <= 1.2
+        assert half_err.contains("warning: --audio-copy: aac stream copy stops on a packet boundary")
+    }
+}
+
+test "bloodshot.encode: --audio-copy rejects range starting at or after short audio ends" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-past")
+        let root = "target/audio-copy-past-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let short_aac = "$root/short.m4a"
+        generate_aac_fixture(short_aac, "0.25")?
+
+        let out_past = "$root/out_past.mp4"
+        let .Ok(req_past) = parse_request([
+            "--render", out_past.clone(), "--audio-copy", short_aac.clone(),
+            "--from", "f10", "--to", "f20",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(20), move req_past) == 1u8
+        let err_text = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err_text.contains("--audio-copy") && err_text.contains("no audio remains")
+        assert !std.sys.Fs.exists(out_past)?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_past, Format.Mp4H264, "video"))?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_past, Format.Mp4H264, "mux"))?
+
+        // Video-only input (no audio stream) fails cleanly without publishing or leaving temp files.
+        let silent_vid = "$root/silent.mp4"
+        let .Ok(req_silent) = parse_request([
+            "--render", silent_vid.clone(), "--no-audio",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(4), move req_silent) == 0u8
+
+        let out_no_aud = "$root/out_no_aud.mp4"
+        let .Ok(req_no_aud) = parse_request([
+            "--render", out_no_aud.clone(), "--audio-copy", silent_vid,
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(4), move req_no_aud) == 1u8
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("no audio stream")
+        assert !std.sys.Fs.exists(out_no_aud)?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_no_aud, Format.Mp4H264, "video"))?
+        assert !std.sys.Fs.exists(audio_copy_stage_path(out_no_aud, Format.Mp4H264, "mux"))?
+    }
+}
+
+priv fn build_audio_copy_scene_fps(frames: u64, fps: u32) -> Scene<AudioCopyCard> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(fps)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(frames, spec.fps)
+    Scene<AudioCopyCard> {
+        title: "AudioCopyCard"
+        spec
+        duration_ns: dur
+        rig: AudioCopyCard {}
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+priv fn generate_pcm_fixture(path: str, expr: str, duration_sec: str, codec: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let gen = std.sys.command("ffmpeg")
+    gen.args = [
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "aevalsrc=$expr:d=$duration_sec:s=48000",
+        "-c:a", codec.clone(), path.clone(),
+    ]
+    gen.stdout = std.sys.Stream.Null {}
+    gen.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(gen)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn decode_audio_raw(path: str, fmt: str, codec: str, raw_out: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = [
+        "-nostdin", "-y", "-v", "error", "-i", path.clone(),
+        "-map", "0:a:0", "-f", fmt.clone(), "-c:a", codec.clone(), raw_out.clone(),
+    ]
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    let ran = std.sys.Process.run_status(cmd)?
+    assert ran.status is std.sys.Exit.Code { code: 0u8 }
+    std.sys.Fs.read(raw_out)?
+}
+
+priv fn count_nonzero_bytes(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] != 0u8 { n = n + 1 }
+    }
+    n
+}
+
+test "bloodshot.encode: --audio-copy trims uncompressed PCM sample-exactly without leaking past --to" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("audio-copy-pcm")
+        let root = "target/audio-copy-pcm-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 4 s, 48 kHz stereo pcm_s24le: 330 Hz tone before 0.5 s and at >= 1.5 s; silent on [0.5, 1.5).
+        let bracket = "$root/bracket.wav"
+        let gate = "0.05*sin(2*PI*330*t)*(lt(t\\,0.5)+gte(t\\,1.5))"
+        generate_pcm_fixture(bracket, "$gate|$gate", "4", "pcm_s24le")?
+
+        let slice_mp4 = "$root/slice.mp4"
+        let .Ok(req_slice) = parse_request([
+            "--render", slice_mp4.clone(), "--audio-copy", bracket.clone(),
+            "--from", "f30", "--to", "f90",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene_fps(120, 60u32), move req_slice) == 0u8
+        assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("packet boundary")
+        assert probe_video_frames(slice_mp4)? == "h264,60"
+        assert probe_audio_stream(slice_mp4)?.starts_with("pcm_s24le,")
+        let slice_dur = probe_audio_duration_sec(slice_mp4)?
+        assert slice_dur >= 0.999999 && slice_dur <= 1.000001
+        let slice_raw = decode_audio_raw(slice_mp4, "s24le", "pcm_s24le", "$root/slice.s24le")?
+        assert slice_raw.len() == 288_000u64
+        assert count_nonzero_bytes(slice_raw.view_of()) == 0u64
+
+        // 3.0 s cut [0.0, 3.0) on 4.0 s WAV: exact 144,000 stereo frames (864,000 bytes), not 147,456.
+        let cut3_mp4 = "$root/cut3.mp4"
+        let .Ok(req_cut3) = parse_request([
+            "--render", cut3_mp4.clone(), "--audio-copy", bracket.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_scene_cli(build_audio_copy_scene(30), move req_cut3) == 0u8
+        assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("packet boundary")
+        assert probe_video_frames(cut3_mp4)? == "h264,30"
+        let cut3_raw = decode_audio_raw(cut3_mp4, "s24le", "pcm_s24le", "$root/cut3.s24le")?
+        assert cut3_raw.len() == 864_000u64
+
+        // Non-silent pcm_s24le and pcm_s16le slices [0.5, 1.5) are bit-identical to the source WAV.
+        let tone_expr = "0.37*sin(2*PI*440*t)+0.13*cos(2*PI*131*t)|0.29*sin(2*PI*554*t)"
+        let tone24 = "$root/tone24.wav"
+        generate_pcm_fixture(tone24, tone_expr, "4", "pcm_s24le")?
+        let src24 = decode_audio_raw(tone24, "s24le", "pcm_s24le", "$root/src24.raw")?
+        let out24 = "$root/out24.mp4"
+        let .Ok(req24) = parse_request([
+            "--render", out24.clone(), "--audio-copy", tone24.clone(),
+            "--from", "f5", "--to", "f15",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(20), move req24) == 0u8
+        let got24 = decode_audio_raw(out24, "s24le", "pcm_s24le", "$root/got24.raw")?
+        assert got24.len() == 288_000u64
+        assert std.bytes.eq(got24.view_of(), src24.view_of()[144_000..432_000])
+
+        let tone16 = "$root/tone16.wav"
+        generate_pcm_fixture(tone16, tone_expr, "4", "pcm_s16le")?
+        let src16 = decode_audio_raw(tone16, "s16le", "pcm_s16le", "$root/src16.raw")?
+        let out16 = "$root/out16.mp4"
+        let .Ok(req16) = parse_request([
+            "--render", out16.clone(), "--audio-copy", tone16.clone(),
+            "--from", "f5", "--to", "f15",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(20), move req16) == 0u8
+        let got16 = decode_audio_raw(out16, "s16le", "pcm_s16le", "$root/got16.raw")?
+        assert got16.len() == 192_000u64
+        assert std.bytes.eq(got16.view_of(), src16.view_of()[96_000..288_000])
+
+        // Shorter PCM with non-zero start offset (1.0 s WAV, skip 0.5 s on 1.5 s video): exact tail.
+        let one24 = "$root/one24.wav"
+        generate_pcm_fixture(one24, tone_expr, "1", "pcm_s24le")?
+        let one24_src = decode_audio_raw(one24, "s24le", "pcm_s24le", "$root/one24_src.raw")?
+        let out_tail = "$root/out_tail.mp4"
+        let .Ok(req_tail) = parse_request([
+            "--render", out_tail.clone(), "--audio-copy", one24.clone(),
+            "--from", "f5", "--to", "f20",
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(20), move req_tail) == 0u8
+        assert probe_video_frames(out_tail)? == "h264,15"
+        let got_tail = decode_audio_raw(out_tail, "s24le", "pcm_s24le", "$root/got_tail.raw")?
+        assert got_tail.len() == 144_000u64
+        assert std.bytes.eq(got_tail.view_of(), one24_src.view_of()[144_000..288_000])
+
+        // Untrimmed equal pcm_s24le and shorter pcm_s16le stay on -c copy with exact bytes.
+        let out_eq24 = "$root/out_eq24.mp4"
+        let .Ok(req_eq24) = parse_request([
+            "--render", out_eq24.clone(), "--audio-copy", one24.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_eq24) == 0u8
+        assert probe_audio_stream(out_eq24)?.starts_with("pcm_s24le,")
+        let got_eq24 = decode_audio_raw(out_eq24, "s24le", "pcm_s24le", "$root/got_eq24.raw")?
+        assert std.bytes.eq(got_eq24.view_of(), one24_src.view_of())
+
+        let short16 = "$root/short16.wav"
+        generate_pcm_fixture(short16, tone_expr, "0.4", "pcm_s16le")?
+        let short16_src = decode_audio_raw(short16, "s16le", "pcm_s16le", "$root/short16_src.raw")?
+        let out_short16 = "$root/out_short16.mp4"
+        let .Ok(req_short16) = parse_request([
+            "--render", out_short16.clone(), "--audio-copy", short16.clone(),
+            "--backend", "ffmpeg", "--no-verify", "--shutter-samples", "1",
+        ]) else { assert false; return }
+        assert run_scene_cli(build_audio_copy_scene(10), move req_short16) == 0u8
+        assert probe_audio_stream(out_short16)?.starts_with("pcm_s16le,")
+        let got_short16 = decode_audio_raw(out_short16, "s16le", "pcm_s16le", "$root/got_short16.raw")?
+        assert std.bytes.eq(got_short16.view_of(), short16_src.view_of())
+    }
+}

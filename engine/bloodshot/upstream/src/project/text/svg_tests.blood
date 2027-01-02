@@ -1,0 +1,162 @@
+/// Regression tests for `project svg` path commands and editable icon plans.
+namespace bloodshot
+
+priv fn plan_icon(path: str, xml: str) -> PJson needs { std.sys.Fs } fails { ProjError, std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(xml))?
+    let doc = proj_parse_json(r#"{"version":1,"size":[64,64],"rate":"30","media":{},"clips":[]}"#)?
+    let (plan, _) = proj_svg_plan(doc, ["svg", "--input", path.clone(), "--duration", "30"])?
+    plan
+}
+
+test "bloodshot.project.svg: icon metadata, px, style inheritance and clip opacity" {
+    provide { std.sys.SystemFs } {
+        let path = "target/project_svg_icon.svg"
+        defer { std.sys.Fs.remove(path) ?? () }
+        let plan = plan_icon(path, r##"<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- A & B --><svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="unused" version="1.1"
+    width="16px" height="16px" viewBox="0 0 16 16" fill-opacity=".5">
+    <title>Logo</title><metadata><rdf:RDF xmlns:rdf="urn:rdf"><rdf:title>Mark</rdf:title></rdf:RDF></metadata>
+    <g opacity=".5" color="Red"><!-- <text/> -->
+        <path style="fill:#f00; fill: currentColor; opacity:.5;" fill="blue" d="M0 0h9v9m0 0"/>
+    </g>
+    <circle cx="8px" cy="8" r="3px" fill="none" style="stroke:rgb(0, 128, 255);stroke-width:2px;stroke-opacity:.5"/>
+    <rect width="3px" height="4px" fill="#abc" fill-opacity="1"/>
+</svg><!-- end -->"##)?
+        assert (pjson_get_i64(plan, "paths") ?? 0) == 3
+        let ops = pjson_get(plan, "ops") ?? PJson.Null
+        let .Arr(rows) = ops else { assert false; return }
+        assert rows.len() == 9
+        assert (pjson_get_str(pjson_get(rows[3], "source") ?? PJson.Null, "fill") ?? "") == "#ff000080"
+        let clip = pjson_get(rows[4], "clip") ?? PJson.Null
+        assert (pjson_as_f64(pjson_get(clip, "opacity") ?? PJson.Null) ?? 0.0) == 0.25
+        assert (pjson_get_str(pjson_get(rows[5], "source") ?? PJson.Null, "stroke") ?? "") == "#0080ff80"
+        assert (pjson_get_str(pjson_get(rows[7], "source") ?? PJson.Null, "fill") ?? "") == "#aabbcc"
+    }
+}
+
+test "bloodshot.project.svg: rejects malformed or unsupported artwork even beside a valid path" {
+    provide { std.sys.SystemFs } {
+        let path = "target/project_svg_reject.svg"
+        defer { std.sys.Fs.remove(path) ?? () }
+        let root = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">"#
+        let mark = "<path d='M0 0h9v9z'/>"
+        let many = std.bytes.Bytes.new()
+        for _ in 0..128 { many.push_str("<title/>") }
+        for bad in ["<!--", "<!-- a--b -->", "<metadata><x></metadata>", "<title>&foo;</title>",
+            "<!DOCTYPE svg>", "<?xml version='1.0'?>", "<style/>", "<linearGradient/>", "<text/>", "<clipPath/>",
+            "<metadata xmlns:s='http://www.w3.org/2000/svg'><s:style>path{fill:blue}</s:style></metadata>",
+            "<metadata xmlns:s='http://www.w3.org/2000/svg'><s:script/></metadata>",
+            "<g style='fill:red !important;fill:blue'/>", "<g style='fill:red ! IMPORTANT;fill:blue'/>",
+            "<g style='filter:url(#a)'/>", "<g style='fill'/>", "<g style='fill:url(#a)'/>",
+            "<g fill='#xyz'/>", "<g fill='rgb(1+2+3)'/>", "<g opacity='1.2'/>", "<g fill-opacity='1px'/>", "<g stroke-width='2em'/>",
+            "<g opacity='.5'>$mark$mark</g>", many.to_str() ?? ""] {
+            let rejected = try { let _ = plan_icon(path, "$root$mark$bad</svg>")?; false } catch {
+                ProjError { .. } => true
+                _ => ?
+            }
+            assert rejected
+        }
+    }
+}
+
+test "bloodshot.project.svg: multiply hex alpha by paint opacity before rounding to bytes" {
+    let ink = icon_color("black")?
+    assert icon_paint("#f008", ink, 0.5)? == "#ff000044"
+    assert icon_paint("#12345681", ink, 0.5)? == "#12345640"
+    assert icon_paint("#12345683", ink, 0.5)? == "#12345642"
+}
+
+priv fn check_icon_limit(path: str, before: str, extra: str, after: str)
+    needs { std.sys.Fs } fails { ProjError, std.sys.IoError } {
+    let plan = plan_icon(path, "$before$after")?
+    assert (pjson_get_i64(plan, "paths") ?? 0) == 1
+    let rejected = try { let _ = plan_icon(path, "$before$extra$after")?; false } catch {
+        ProjError { .. } => true
+        _ => ?
+    }
+    assert rejected
+}
+
+test "bloodshot.project.svg: exact byte, style, attribute, node and depth limits" {
+    provide { std.sys.SystemFs } {
+        let path = "target/project_svg_limits.svg"
+        defer { std.sys.Fs.remove(path) ?? () }
+        let root = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">"#
+        let end = "<path d='M0 0h9v9z'/></svg>"
+        let pad = std.bytes.Bytes.with_capacity(131072)
+        for _ in 0..131072 { pad.push_byte(' ') }
+        let spaces = pad.to_str() ?? ""
+        let count = 131072u64 - root.len() - end.len()
+        check_icon_limit(path, "$root${spaces[0..count]}", " ", end)?
+        check_icon_limit(path, "$root<g style='fill:red${spaces[0..4088]}", " ", "'/>$end")?
+        let attrs = std.bytes.Bytes.new()
+        for i in 0..64 { attrs.push_str(" data-$i='a'") }
+        let fields = attrs.to_str() ?? ""
+        check_icon_limit(path, "$root<g$fields", " data-more='a'", "/>$end")?
+        let titles = std.bytes.Bytes.new()
+        for _ in 0..126 { titles.push_str("<title/>") }
+        let notes = titles.to_str() ?? ""
+        check_icon_limit(path, "$root$notes", "<title/>", end)?
+        let open = "$root<metadata>"
+        let close = "</metadata>$end"
+        for _ in 0..14 {
+            open = "$open<x>"
+            close = "</x>$close"
+        }
+        check_icon_limit(path, open, "<x/>", close)?
+    }
+}
+
+priv fn svg_near(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) < 1e-9
+}
+
+priv fn svg_pt_near(p: ProjSvgC, x: f64, y: f64) -> bool {
+    svg_near(p.re, x) && svg_near(p.im, y)
+}
+
+test "bloodshot.project.svg: T and t read two coordinates and reflect quadratic control points" {
+    // Q (0,0)->(6,0) ctrl (3,6); T (12,0) reflects ctrl to (9,-6) -> cubic (8,-4), (10,-4), (12,0).
+    let abs_rows = proj_svg_path("M 0 0 Q 3 6 6 0 T 12 0")?
+    assert abs_rows.len() == 3
+    assert abs_rows[2].op == "C" && abs_rows[2].pts.len() == 3
+    assert svg_pt_near(abs_rows[2].pts[0], 8.0, -4.0)
+    assert svg_pt_near(abs_rows[2].pts[1], 10.0, -4.0)
+    assert svg_pt_near(abs_rows[2].pts[2], 12.0, 0.0)
+
+    // Relative t with one endpoint matches absolute T.
+    let rel_rows = proj_svg_path("M 0 0 Q 3 6 6 0 t 6 0")?
+    assert rel_rows.len() == 3
+    assert svg_pt_near(rel_rows[2].pts[0], 8.0, -4.0)
+    assert svg_pt_near(rel_rows[2].pts[1], 10.0, -4.0)
+    assert svg_pt_near(rel_rows[2].pts[2], 12.0, 0.0)
+
+    // Four numbers after T/t emit two chained smooth quadratics instead of dropping the first point.
+    // Second segment reflects (9,-6) across (12,0) -> (15,6) -> cubic (14,4), (16,4), (18,0).
+    let chain_abs = proj_svg_path("M 0 0 Q 3 6 6 0 T 12 0 18 0")?
+    assert chain_abs.len() == 4
+    assert svg_pt_near(chain_abs[2].pts[2], 12.0, 0.0)
+    assert svg_pt_near(chain_abs[3].pts[0], 14.0, 4.0)
+    assert svg_pt_near(chain_abs[3].pts[1], 16.0, 4.0)
+    assert svg_pt_near(chain_abs[3].pts[2], 18.0, 0.0)
+
+    let chain_rel = proj_svg_path("M 0 0 q 3 6 6 0 t 6 0 6 0")?
+    assert chain_rel.len() == 4
+    assert svg_pt_near(chain_rel[2].pts[2], 12.0, 0.0)
+    assert svg_pt_near(chain_rel[3].pts[0], 14.0, 4.0)
+    assert svg_pt_near(chain_rel[3].pts[1], 16.0, 4.0)
+    assert svg_pt_near(chain_rel[3].pts[2], 18.0, 0.0)
+
+    // After a non-quadratic command, the control point equals the current point (3,0).
+    let plain = proj_svg_path("M 0 0 L 3 0 T 9 6")?
+    assert plain.len() == 3
+    assert svg_pt_near(plain[2].pts[0], 3.0, 0.0)
+    assert svg_pt_near(plain[2].pts[1], 5.0, 2.0)
+    assert svg_pt_near(plain[2].pts[2], 9.0, 6.0)
+
+    // Missing coordinate is still rejected.
+    let bad = try { let _ = proj_svg_path("M 0 0 T 3")?; false } catch {
+        ProjError { .. } => true
+    }
+    assert bad
+}

@@ -1,0 +1,665 @@
+/// Audio timing, FFmpeg filter graphs, codec arguments, and shared process helpers.
+///
+/// Shared audio and timing helpers used by `render_ffmpeg.blood`, `mux.blood`, and
+/// `loudness.blood`: sample rate, audio controls, seek, fades, clip planning, tempo,
+/// encoding arguments, and FFmpeg process execution.
+namespace bloodshot
+
+priv const PROJ_RF_HZ: i64 = 48000
+
+pub struct ProjRfRunOutcome {
+    pub spawn_failed: bool
+    pub spawn_message: str
+    pub status: i64
+    pub frames: i64
+    pub needs_canvas: bool
+    pub detail: str
+    pub progress_done: Vec<i64>
+}
+
+priv fn proj_rf_join(items: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(items[i].clone())
+    }
+    out.to_str() ?? ""
+}
+
+priv fn proj_rf_push_strs(mut out: Vec<str>, items: [str]) {
+    for i in 0..items.len() { out.push(items[i].clone()) }
+}
+
+priv fn proj_rf_clips(project: PJson) -> Vec<PJson> {
+    let cv = pjson_get(project, "clips") ?? PJson.Null
+    if pjson_is_arr(cv) { pjson_arr_items(cv) } else { [] }
+}
+
+priv fn proj_rf_media_audio(media: [ProjMediaMetadata], id: str) -> bool {
+    if proj_media_index(media, id) is .Some(i) { media[i].audio } else { false }
+}
+
+priv fn proj_rf_speed_opt(clip: PJson) -> Option<Rational> {
+    let v = pjson_get(clip, "speed") ?? PJson.Str("1")
+    try { .Some(proj_scalar_speed(v, "speed")?) } catch { ProjError { .. } => .None }
+}
+
+priv fn proj_rf_speed(clip: PJson) -> Rational fails { ProjError } {
+    proj_scalar_speed(pjson_get(clip, "speed") ?? PJson.Str("1"), "speed")?
+}
+
+priv fn proj_rf_continuous_core(left: PJson, right: PJson) -> bool {
+    if pjson_has(left, "ramp") || pjson_has(right, "ramp") { return false }
+    if !pjson_eq_py(pjson_get(left, "track") ?? PJson.Int(0), pjson_get(right, "track") ?? PJson.Int(0)) {
+        return false
+    }
+    let lsrc_v = pjson_get(left, "src") ?? PJson.Null
+    if !pjson_eq_py(lsrc_v, pjson_get(right, "src") ?? PJson.Null) { return false }
+    if (pjson_get_i64(left, "at") ?? 0) + (pjson_get_i64(left, "duration") ?? 0)
+        != (pjson_get_i64(right, "at") ?? 0) { return false }
+    if !pjson_truthy(pjson_get(left, "audio") ?? PJson.Bool(true)) { return false }
+    if !pjson_truthy(pjson_get(right, "audio") ?? PJson.Bool(true)) { return false }
+    if !pjson_eq_py(pjson_get(left, "audio_offset_samples") ?? PJson.Int(0),
+                    pjson_get(right, "audio_offset_samples") ?? PJson.Int(0)) { return false }
+    if pjson_truthy(pjson_get(left, "fade_out") ?? PJson.Null) { return false }
+    if pjson_truthy(pjson_get(right, "fade_in") ?? PJson.Null) { return false }
+    let lspeed = match proj_rf_speed_opt(left) { .Some(v) => v, .None => return false }
+    let rspeed = match proj_rf_speed_opt(right) { .Some(v) => v, .None => return false }
+    if !rat_eq(lspeed, rspeed) { return false }
+    let ldur = pjson_get_i64(left, "duration") ?? 0
+    let prod = try { rat_mul(lspeed, rat_from_i64(ldur))? } catch { RationalError { .. } => return false }
+    let lpos = try { rat_add(rat_from_i64(pjson_get_i64(left, "in") ?? 0), prod)? } catch {
+        RationalError { .. } => return false
+    }
+    rat_eq(lpos, rat_from_i64(pjson_get_i64(right, "in") ?? 0))
+}
+
+/// Returns true when two adjacent clips form a continuous audio join in geometry and speed.
+priv fn proj_rf_continuous_audio(left: PJson, right: PJson, rate: Rational) -> bool {
+    if rat_le(rate, rat_zero()) { return false }
+    proj_rf_continuous_core(left, right)
+}
+
+/// The same join test including the source's probed audio capability.
+priv fn proj_rf_continuous_audio_media(left: PJson, right: PJson, media: [ProjMediaMetadata]) -> bool {
+    if !proj_rf_continuous_core(left, right) { return false }
+    proj_rf_media_audio(media, pjson_get_str(left, "src") ?? "")
+}
+
+/// Collects coalesced `[end_frame, gain_db, clip_at]` spans when a joined run varies in `gain_db`
+/// or contains any keyframed `gain_db` clip.
+priv fn joined_gain_spans(clips: [PJson], order: [u64], i: u64, j: u64, end: i64) -> Option<PJson> {
+    let spans: Vec<PJson> = []
+    let first = clips[order[i]]
+    let prev_val = pjson_get(first, "gain_db") ?? PJson.Int(0)
+    let prev_at = pjson_get_i64(first, "at") ?? 0
+    let prev_keyed = pjson_is_arr(prev_val)
+    let prev_num = if prev_keyed { 0.0 } else { pjson_py_num(prev_val) ?? 0.0 }
+    for k in (i + 1)..j {
+        let c = clips[order[k]]
+        let c_at = pjson_get_i64(c, "at") ?? 0
+        let g_val = pjson_get(c, "gain_db") ?? PJson.Int(0)
+        let g_keyed = pjson_is_arr(g_val)
+        let g_num = if g_keyed { 0.0 } else { pjson_py_num(g_val) ?? 0.0 }
+        if !prev_keyed && !g_keyed && g_num == prev_num { continue }
+        let stored = if prev_keyed { pjson_clone(prev_val) } else { PJson.Float(prev_num) }
+        spans.push(PJson.Arr([PJson.Int(c_at), move stored, PJson.Int(prev_at)]))
+        prev_val = move g_val
+        prev_at = c_at
+        prev_keyed = g_keyed
+        prev_num = g_num
+    }
+    if spans.len() == 0 && !prev_keyed { return .None }
+    let stored = if prev_keyed { pjson_clone(prev_val) } else { PJson.Float(prev_num) }
+    spans.push(PJson.Arr([PJson.Int(end), move stored, PJson.Int(prev_at)]))
+    .Some(PJson.Arr(move spans))
+}
+
+priv fn proj_rf_plan_clips(project: PJson, media: [ProjMediaMetadata], audio: bool) -> Vec<PJson> {
+    let clips = proj_rf_clips(project)
+    let order: Vec<u64> = []
+    for i in 0..clips.len() { order.push(i) }
+    order.sort_by { a: u64, b: u64 =>
+        let ta = pjson_get_i64(clips[a], "track") ?? 0
+        let tb = pjson_get_i64(clips[b], "track") ?? 0
+        if ta < tb { Ordering.Less } else if ta > tb { Ordering.Greater } else {
+            let aa = pjson_get_i64(clips[a], "at") ?? 0
+            let ab = pjson_get_i64(clips[b], "at") ?? 0
+            if aa < ab { Ordering.Less } else if aa > ab { Ordering.Greater }
+            else if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+        }
+    }
+    let out: Vec<PJson> = []
+    let i: u64 = 0
+    while i < order.len() {
+        let first_i = order[i]
+        let j = i + 1
+        while audio && j < order.len()
+            && proj_rf_continuous_audio_media(clips[order[j - 1]], clips[order[j]], media) {
+            j += 1
+        }
+        if j == i + 1 {
+            out.push(pjson_clone(clips[first_i]))
+        } else {
+            let first = clips[first_i]
+            let last = clips[order[j - 1]]
+            let run_end = (pjson_get_i64(last, "at") ?? 0) + (pjson_get_i64(last, "duration") ?? 0)
+            let duration = run_end - (pjson_get_i64(first, "at") ?? 0)
+            let joined = pjson_with_field(pjson_clone(first), "video", PJson.Bool(false))
+            joined = pjson_with_field(joined, "duration", PJson.Int(duration))
+            let fo = if pjson_get(last, "fade_out") is .Some(v) { v } else { PJson.Int(0) }
+            joined = pjson_with_field(joined, "fade_out", move fo)
+            if joined_gain_spans(clips.view_of(), order.view_of(), i, j, run_end) is .Some(gs) {
+                joined = pjson_with_field(joined, "_gain_spans", move gs)
+                joined = pjson_with_field(joined, "_gain_tag", PJson.Int(first_i.to_i64()))
+            }
+            out.push(joined)
+            for k in i..j {
+                out.push(pjson_with_field(pjson_clone(clips[order[k]]), "audio", PJson.Bool(false)))
+            }
+        }
+        i = j
+    }
+    out
+}
+
+/// Converts a frame index or fractional frame to a sample index (`frame * PROJ_RF_HZ / rate`, ties to even).
+priv fn proj_rf_sample_r(rate: Rational, frame: Rational) -> i64 fails { ProjError } {
+    let prod = try {
+        rat_mul(frame, rat_div(rat_from_i64(PROJ_RF_HZ), rate)?)?
+    } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    rat_round(prod)
+}
+
+priv fn proj_rf_sample(rate: Rational, frame: i64) -> i64 fails { ProjError } {
+    proj_rf_sample_r(rate, rat_from_i64(frame))?
+}
+
+priv fn proj_rf_seek(source: Rational) -> i64 fails { ProjError } {
+    let prod = try { rat_mul(source, rat_from_i64(10))? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    let adj = rat_floor(prod) - 1
+    if adj < 0 { 0 } else { adj * 100_000 }
+}
+
+/// Positive video stream start offset in seconds used as the shared clip origin for picture and
+/// audio so both engines stay in sync when a container's video stream begins after zero.
+priv fn media_video_start(item: ProjMediaMetadata) -> Rational {
+    if !item.video || item.video_start.len() == 0 { return rat_zero() }
+    match proj_rf_rat_parse(item.video_start) {
+        .Some(vs) if rat_gt(vs, rat_zero()) => vs,
+        _ => rat_zero(),
+    }
+}
+
+priv fn proj_rf_audio_seek(clip: PJson, item: ProjMediaMetadata, rate: Rational, speed: Rational,
+    begin: i64) -> i64 fails { ProjError } {
+    let source = pjson_get_i64(clip, "in") ?? 0
+    let codec_none = match pjson_get_str(item.json, "audio_codec") {
+        .None => true,
+        .Some(s) => s != "aac" && s != "aac_latm",
+    }
+    let clip_faded = pjson_truthy(pjson_get(clip, "fade_in") ?? PJson.Null)
+        || pjson_truthy(pjson_get(clip, "fade_out") ?? PJson.Null)
+    let sample_rate = pjson_get_i64(item.json, "sample_rate") ?? 0
+    // Keep non-48 kHz clips anchored to their own in-point so resampling phase never shifts with the render window.
+    if rat_eq(speed, rat_one()) && !clip_faded && codec_none && sample_rate == PROJ_RF_HZ {
+        source += begin - (pjson_get_i64(clip, "at") ?? 0)
+    }
+    let off = pjson_get_i64(clip, "audio_offset_samples") ?? 0
+    let origin = media_video_start(item)
+    let sum = try {
+        let sum0 = rat_add(rat_div(rat_from_i64(source), rate)?, rat_new(off, PROJ_RF_HZ)?)?
+        if rat_gt(origin, rat_zero()) { rat_add(sum0, origin)? } else { sum0 }
+    } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    let seek = proj_rf_seek(sum)?
+    if sample_rate > 0 && sample_rate != PROJ_RF_HZ {
+        let g = gcd_i64(gcd_i64(sample_rate, PROJ_RF_HZ).to_i64(), 1_000_000).to_i64()
+        let step_us = 1_000_000 / g
+        return (seek / step_us) * step_us
+    }
+    seek
+}
+
+priv fn proj_rf_native(rate: Rational, frame: Rational) -> str fails { ProjError } {
+    let t = try { rat_div(frame, rate)? } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    let pos = "SR*${t.num}/${t.den}"
+    "(round(${pos})-eq(mod(${pos},2),0.5))"
+}
+
+priv fn proj_rf_tempo(speed_arg: Rational, samples_arg: i64) -> Vec<str> fails { ProjError } {
+    let block = 1024i64
+    let tail0 = 2 * block + samples_arg % block
+    let tail = if samples_arg < tail0 { samples_arg } else { tail0 }
+    let repeats = try {
+        let a = rat_mul(rat_from_i64(4 * block), rat_max(rat_one(), speed_arg))?
+        rat_ceil(rat_div(a, rat_from_i64(tail))?)
+    } catch {
+        RationalError { .. } => fail proj_failed("rational overflow")
+    }
+    let out: Vec<str> = []
+    out.push("apad=whole_len=${samples_arg}")
+    out.push("asetnsamples=n=${block}:p=0")
+    out.push("aloop=loop=${repeats}:start=${samples_arg - tail}:size=${tail}")
+    let clock = PROJ_RF_HZ
+    let samples = samples_arg
+    let speed = speed_arg
+    while rat_lt(speed, rat_one()) && samples < 4 * block && clock > PROJ_RF_HZ / 8 {
+        clock = clock / 2
+        samples = samples * 2
+    }
+    if clock != PROJ_RF_HZ { out.push("asetrate=${clock}") }
+    while !rat_eq(speed, rat_one()) {
+        let step = rat_min(rat_from_i64(2), rat_max(Rational { num: 1, den: 2 }, speed))
+        let step_f = proj_py_float(rat_to_f64(step))?
+        out.push("atempo=${step_f}")
+        speed = try { rat_div(speed, step)? } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        if clock != PROJ_RF_HZ {
+            clock = if !rat_eq(speed, rat_one()) { clock * 2 } else { PROJ_RF_HZ }
+            out.push("asetrate=${clock}")
+        }
+    }
+    out
+}
+
+/// Applies a uniform or keyframed `gain_db`, or sample-exact post-retime per-clip gains for a joined run.
+priv fn append_gain_filter(mut filters: Vec<str>, clip: PJson, rate: Rational,
+    begin: i64, finish: i64, begin_s: i64, mut envs: GainEnvelopeSink)
+    needs { std.sys.Fs } fails { ProjError } {
+    let segs = clip_gain_segments(clip, rate, begin, finish, begin_s)?
+    if segs.len() == 0 { return }
+    if segs.len() == 1 {
+        let frag = format_gain_segment_filter(
+            pjson_clone(segs[0].3), segs[0].2, rate, segs[0].0, segs[0].1, begin, mut envs,
+        )?
+        if frag.len() > 0 { filters.push(frag) }
+        return
+    }
+    let tag = pjson_get_i64(clip, "_gain_tag") ?? 0
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("asplit=${segs.len()}")
+    for k in 0..segs.len() { buf.push_str("[rg${tag}_${k}]") }
+    for k in 0..segs.len() {
+        let lo_abs = segs[k].0
+        let hi_abs = segs[k].1
+        let lo = lo_abs - begin_s
+        let hi = hi_abs - begin_s
+        let frag = format_gain_segment_filter(
+            pjson_clone(segs[k].3), segs[k].2, rate, lo_abs, hi_abs, begin, mut envs,
+        )?
+        let vol = if frag.len() > 0 { ",${frag}" } else { "" }
+        buf.push_str(";[rg${tag}_${k}]atrim=start_sample=${lo}:end_sample=${hi},asetpts=PTS-STARTPTS${vol}[rs${tag}_${k}]")
+    }
+    buf.push_str(";")
+    for k in 0..segs.len() { buf.push_str("[rs${tag}_${k}]") }
+    buf.push_str("concat=n=${segs.len()}:v=0:a=1,asettb=1/${PROJ_RF_HZ},asetpts=N")
+    filters.push(buf.to_str() ?? "")
+}
+
+priv fn proj_rf_audio_controls_vec(mut filters: Vec<str>, clip: PJson, rate: Rational,
+    start: i64, begin: i64, finish: i64, mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let begin_s = proj_rf_sample(rate, begin)?
+    let delay = begin_s - proj_rf_sample(rate, start)?
+    append_gain_filter(mut filters, clip, rate, begin, finish, begin_s, mut envs)?
+    let fade_in = pjson_get_i64(clip, "fade_in") ?? 0
+    let fade_out = pjson_get_i64(clip, "fade_out") ?? 0
+    if fade_in != 0 || fade_out != 0 {
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        filters.push("asetpts=N+${begin_s + 1}")
+        if fade_in != 0 {
+            let first = proj_rf_sample(rate, at)? + 1
+            let last = proj_rf_sample(rate, at + fade_in)?
+            let steps = std.num.max(1i64, last - first)
+            filters.push("afade=t=in:ss=${first}:ns=${steps}:curve=qsin")
+        }
+        if fade_out != 0 {
+            let first = proj_rf_sample(rate, end - fade_out)? + 1
+            let last = proj_rf_sample(rate, end)?
+            let steps = std.num.max(1i64, last - first)
+            filters.push("afade=t=out:ss=${last - steps}:ns=${steps}:curve=qsin")
+        }
+        filters.push("asetpts=N")
+    }
+    if delay != 0 { filters.push("adelay=${delay}S:all=1") }
+    proj_rf_join(filters.view_of(), ",")
+}
+
+/// Exact `render._audio_controls`: retime-independent gains, fades and sample delay.
+priv fn proj_rf_audio_controls(filters: [str], clip: PJson, rate: Rational, start: i64,
+    begin: i64, finish: i64, mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let f = Vec.with_capacity<str>(filters.len() + 8u64)
+    proj_rf_push_strs(mut f, filters)
+    proj_rf_audio_controls_vec(mut f, clip, rate, start, begin, finish, mut envs)?
+}
+
+/// Exact `render._audio`: one clip's complete audio filter chain, anchored at `origin` seconds.
+priv fn proj_rf_audio(clip: PJson, rate: Rational, speed: Rational, start: i64, begin: i64,
+    finish: i64, seek: i64, origin: Rational, audio_channels: Option<i64>,
+    mut envs: GainEnvelopeSink) -> str
+    needs { std.sys.Fs } fails { ProjError } {
+    let at = pjson_get_i64(clip, "at") ?? 0
+    let cin = pjson_get_i64(clip, "in") ?? 0
+    let cdur = pjson_get_i64(clip, "duration") ?? 0
+    let begin_s = proj_rf_sample(rate, begin)?
+    let elapsed0 = begin_s - proj_rf_sample(rate, at)?
+    let length = proj_rf_sample(rate, finish)? - begin_s
+    let cin_r = if rat_gt(origin, rat_zero()) {
+        try { rat_add(rat_from_i64(cin), rat_mul(origin, rate)?)? } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+    } else { rat_from_i64(cin) }
+    let first = proj_rf_sample_r(rate, cin_r)?
+    let head: i64 = 0
+    let last: i64 = 0
+    let elapsed = elapsed0
+    let trim = ""
+    if rat_eq(speed, rat_one()) {
+        first += elapsed + (pjson_get_i64(clip, "audio_offset_samples") ?? 0)
+        if first < 0 {
+            let neg = -first
+            head = if neg < length { neg } else { length }
+            first = 0
+        }
+        last = first + length - head
+        elapsed = 0
+        trim = "atrim=start=${seek}us"
+    } else {
+        let out = try {
+            let prod = rat_mul(speed, rat_from_i64(cdur))?
+            rat_add(cin_r, prod)?
+        } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        last = proj_rf_sample_r(rate, out)?
+        let left = proj_rf_native(rate, cin_r)?
+        let right = proj_rf_native(rate, out)?
+        trim = "asettb=1/sr,asetpts='PTS-${left}',atrim=start_pts=0,asetpts='PTS+${left}-${right}',atrim=end_pts=0,asetpts='PTS+${right}'"
+    }
+    let filters: Vec<str> = []
+    filters.push(trim)
+    filters.push("aresample=${PROJ_RF_HZ}")
+    // Duplicate mono to stereo at unity (L = R = M) instead of FFmpeg's -3 dB default.
+    if audio_channels == .Some(1i64) {
+        filters.push("pan=stereo|c0=c0|c1=c0")
+    }
+    filters.push("aformat=sample_fmts=fltp:channel_layouts=stereo")
+    filters.push("atrim=start_pts=${first}:end_pts=${last}")
+    filters.push("asetpts=PTS-${first}")
+    filters.push("aresample=async=1:first_pts=0")
+    if head != 0 { filters.push("adelay=${head}S:all=1") }
+    if !rat_eq(speed, rat_one()) {
+        let tempo = proj_rf_tempo(speed, last - first)?
+        proj_rf_push_strs(mut filters, tempo.view_of())
+    }
+    filters.push("atrim=start_sample=${elapsed}:end_sample=${elapsed + length}")
+    if elapsed != 0 { filters.push("asetpts=PTS-STARTPTS") }
+    proj_rf_audio_controls_vec(mut filters, clip, rate, start, begin, finish, mut envs)?
+}
+
+/// Exact `render._input`: input options for one source clip.
+priv fn proj_rf_input(item: ProjMediaMetadata, seek: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if seek != 0 {
+        proj_rf_push_strs(mut out, ["-ss", "${seek}us", "-noaccurate_seek"])
+    }
+    let vcodec = pjson_get_str(item.json, "video_codec") ?? ""
+    let audio_ok = match pjson_get_str(item.json, "audio_codec") {
+        .None => true,
+        .Some(s) => s == "aac",
+    }
+    let has_frames = match item.frames { .Some(n) => n != 0, .None => false }
+    if vcodec == "h264" && audio_ok && has_frames
+        && proj_ascii_lower(item.path).ends_with(".mp4") {
+        out.push("-nofind_stream_info")
+    }
+    proj_rf_push_strs(mut out, ["-protocol_whitelist", "file", "-threads:v", "4", "-i", item.path.clone()])
+    out
+}
+
+priv fn proj_rf_exit_code(st: std.sys.Exit) -> i64 {
+    match st {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => -(number.to_i64()),
+        std.sys.Exit.Unknown => -1i64,
+    }
+}
+
+priv fn proj_rf_parse_digits(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn proj_rf_is_identifier(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let b0 = s.byte(0)
+    if !((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z') || b0 == '_' || b0 >= 128u8) {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+            || b == '_' || b >= 128u8) { return false }
+    }
+    true
+}
+
+priv fn proj_rf_diag_detail(lines: [str]) -> str {
+    let start: u64 = if lines.len() > 16u64 { lines.len() - 16u64 } else { 0u64 }
+    proj_rf_join(lines[start..lines.len()], "\n")
+}
+
+priv fn ffmpeg_io_failure(kind: std.sys.IoKind, path: str) -> ProjRfRunOutcome {
+    let fb = "${kind.message()}: '${path}'"
+    ProjRfRunOutcome {
+        spawn_failed: true, spawn_message: "ffmpeg: ${proj_io_errno_message(kind, path, fb)}",
+        status: 0, frames: 0, needs_canvas: false, detail: "", progress_done: [],
+    }
+}
+
+/// Run one child with merged stdout/stderr, streaming progress lines live and collecting diagnostics.
+priv fn proj_rf_run_outcome(args: [str], total: i64, progress: bool) -> ProjRfRunOutcome
+    needs { std.sys.Process, std.sys.Stdio } {
+    let program = if args.len() > 0 { args[0].clone() } else { "ffmpeg" }
+    let cmd = std.sys.command(program)
+    let rest: Vec<str> = Vec.with_capacity(if args.len() > 1 { args.len() - 1u64 } else { 0u64 })
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    cmd.args = rest
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let child = try { spawn_merged_child(cmd)? } catch {
+        std.sys.IoError { kind, path } => return ffmpeg_io_failure(kind, path)
+    }
+    let reader = new_child_line_buffer(program)
+    let frames: i64 = 0
+    let needs_canvas = false
+    let diagnostics: Vec<str> = []
+    let progress_done: Vec<i64> = []
+    let read_err: Option<(std.sys.IoKind, str)> = .None
+    loop {
+        let next = try { read_merged_child_line(mut child, mut reader)? } catch {
+            std.sys.IoError { kind, path } => {
+                read_err = .Some((kind, path))
+                break
+            }
+        }
+        let .Some(line) = next else { break }
+        if line.starts_with("[crop@full_canvas ") { needs_canvas = true }
+        let stripped = line.trim()
+        let eq = stripped.find_byte_in(0, stripped.len(), '=')
+        let has_sep = eq < stripped.len()
+        let key = if has_sep { stripped[0..eq].clone() } else { stripped.clone() }
+        let value = if has_sep { stripped[eq + 1..stripped.len()].clone() } else { "" }
+        let vtrim = value.trim()
+        if key == "frame" && proj_rf_parse_digits(vtrim) is .Some(done) {
+            if frames < done && done < total {
+                progress_done.push(done)
+                if progress { proj_rf_emit_progress(done, total) }
+            }
+            frames = done
+        } else if !has_sep || !proj_rf_is_identifier(key) {
+            if diagnostics.len() >= 16u64 {
+                let n = diagnostics.len()
+                for di in 1..n { diagnostics[di - 1] = diagnostics[di].clone() }
+                diagnostics[n - 1] = stripped.clone()
+            } else {
+                diagnostics.push(stripped.clone())
+            }
+        }
+    }
+    if read_err is .Some((kind, path)) {
+        child.abort()
+        return ffmpeg_io_failure(kind, path)
+    }
+    let exit = try { child.wait()? } catch {
+        std.sys.IoError { kind, path } => return ffmpeg_io_failure(kind, path)
+    }
+    let status = proj_rf_exit_code(exit)
+    let detail = proj_rf_diag_detail(diagnostics.view_of())
+    ProjRfRunOutcome {
+        spawn_failed: false, spawn_message: "", status: status, frames: frames,
+        needs_canvas: needs_canvas, detail: detail, progress_done: progress_done,
+    }
+}
+
+priv fn proj_rf_emit_progress(done: i64, total: i64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"event\":\"progress\",\"done\":${done},\"total\":${total}}")
+}
+
+/// `_run`'s error and progress completion rules for a finished child.
+/// Intermediate progress lines are emitted live inside `proj_rf_run_outcome`.
+priv fn proj_rf_finish_run(outcome: ProjRfRunOutcome, total: i64, progress: bool)
+    needs { std.sys.Stdio } fails { ProjError } {
+    if outcome.spawn_failed { fail proj_failed(outcome.spawn_message) }
+    if outcome.status != 0 {
+        if outcome.needs_canvas && outcome.frames == 0 { fail proj_failed(outcome.detail) }
+        fail proj_failed("ffmpeg exited ${outcome.status}: ${outcome.detail}")
+    }
+    if outcome.frames != total {
+        fail proj_failed("ffmpeg rendered ${outcome.frames} frames, expected ${total}")
+    }
+    if progress { proj_rf_emit_progress(total, total) }
+}
+
+/// Maximum inline `-filter_complex` argument size in bytes before spilling to a temp file.
+/// Keeps graphs well under Linux `MAX_ARG_STRLEN` (128 KiB) and Windows' 32,767-char command line.
+priv const INLINE_FILTER_COMPLEX_MAX_BYTES: u64 = 16_384u64
+
+/// Picks the FFmpeg option that reads a complex filtergraph from a file.
+/// FFmpeg 7+ adds `-/filter_complex` (and 9.0 removes `-filter_complex_script`);
+/// older releases only accept `-filter_complex_script`.
+priv fn select_filter_complex_file_flag(help: str) -> str {
+    if help.contains("-filter_complex_script") && !help.contains("-/filter_complex") {
+        "-filter_complex_script"
+    } else {
+        "-/filter_complex"
+    }
+}
+
+priv fn probe_filter_complex_file_flag() -> str needs { std.sys.Process } fails { ProjError } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-hide_banner", "-h", "long"]
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            fail proj_failed(proj_io_errno_message(kind, "ffmpeg", "cannot run ffmpeg"))
+        }
+    }
+    select_filter_complex_file_flag(ran.stdout)
+}
+
+priv fn has_oversized_filter_complex(args: [str]) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-i" && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if args[i] == "-filter_complex" && i + 1 < args.len()
+            && args[i + 1].len() > INLINE_FILTER_COMPLEX_MAX_BYTES {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Replaces any `-filter_complex` argument larger than `INLINE_FILTER_COMPLEX_MAX_BYTES` with a
+/// file inside a fresh private `0700` directory under `stage_parent`. Returns the rewritten argv
+/// and the temporary directory the caller must remove once FFmpeg exits.
+priv fn spill_filter_complex_args(args: [str], stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    if !has_oversized_filter_complex(args) {
+        let copy: Vec<str> = Vec.with_capacity(args.len())
+        proj_rf_push_strs(mut copy, args)
+        return (copy, .None)
+    }
+    let flag = probe_filter_complex_file_flag()?
+    let parent = if stage_parent.len() == 0 { "." } else { stage_parent.clone() }
+    let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("filtergraph")
+    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    let flavor = std.path.host_flavor()
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "-i" && i + 1 < args.len() {
+            out.push(args[i].clone())
+            out.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if args[i] == "-filter_complex" && i + 1 < args.len()
+            && args[i + 1].len() > INLINE_FILTER_COMPLEX_MAX_BYTES {
+            let script_path = std.path.join_in(flavor, dir, "filter-${count}.txt")
+            try { proj_runner_write_text(script_path, args[i + 1])? } catch {
+                ProjError { code, field, message, extra } => {
+                    std.sys.Fs.remove_tree(dir) ?? ()
+                    fail ProjError { code, field, message, extra }
+                }
+            }
+            out.push(flag.clone())
+            out.push(script_path)
+            count += 1
+            i += 2
+            continue
+        }
+        out.push(args[i].clone())
+        i += 1
+    }
+    (out, .Some(dir))
+}
+
+/// Runs FFmpeg after spilling any oversized `-filter_complex` argument, always removing the temp dir.
+priv fn run_ffmpeg_with_spilled_graph(args: [str], total: i64, stage_parent: str, progress: bool)
+    -> ProjRfRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let (prepared, temp_dir) = spill_filter_complex_args(args, stage_parent)?
+    defer {
+        if temp_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    proj_rf_run_outcome(prepared.view_of(), total, progress)
+}
+
+/// Runs FFmpeg for callers such as `mux.blood` that only need completion or failure.
+priv fn proj_rf_run(args: [str], total: i64, progress: bool, stage_parent: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let outcome = run_ffmpeg_with_spilled_graph(args, total, stage_parent, progress)?
+    proj_rf_finish_run(outcome, total, progress)?
+}

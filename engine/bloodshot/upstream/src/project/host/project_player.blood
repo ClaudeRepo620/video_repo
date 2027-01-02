@@ -1,0 +1,620 @@
+/// Native playback of a validated project range. The encoder clock is integral; picture
+/// selection stays on the exact project grid, even for a one-frame seek into a retimed clip.
+namespace bloodshot
+
+/// Keep the clock and interval table small. Compile JSON controls once, outside draw.
+priv struct ProjectStyle {
+    ramp: Option<ProjectRamp> = .None
+    pan: Vec<ProjectKnot> = []
+    id: str
+    parent: i32
+    matte_route: i32
+    adjustment: bool
+    isolation: u32
+    generator: Option<ProjectGenerator>
+    gradient: Option<ProjectGradient>
+    particles: Option<ProjectEmitter>
+    path: Option<ProjectPath>
+    glyph: Option<ProjectGlyph>
+    pin: Option<ProjectBinding>
+    before_pin: u64
+    curve_in: u64
+    curve_duration: u64
+    transform: ProjectTransform
+    static_gradient: bool
+    blend: bloodshot.gpu.LayerBlend
+    effects: Vec<CompiledProjectEffect>
+}
+
+priv fn project_style(c: ProjectClip, rect: ui.Rect, rate_num: u64, rate_den: u64, isolation: u32, grid_words: u64)
+    -> ProjectStyle needs { std.sys.Fs, TextHost } fails { Error } {
+    if c.effects.len() > 16 || (c.pin.is_some() && c.effects.len() == 16) {
+        fail err(ErrorKind.Cli, "expected at most 16 effects per clip including pin")
+    }
+    let before_pin = c.effects.len()
+    let pin: Option<ProjectBinding> = match c.pin {
+        .Some(spec) => {
+            if spec.after_effects is .Some(n) {
+                if n > before_pin { fail err(ErrorKind.Cli, "pin.after_effects exceeds effect count") }
+                before_pin = n
+            }
+            .Some(compile_project_binding(spec, rate_num, rate_den, c.duration, grid_words)?)
+        }
+        .None => .None
+    }
+    let effects: Vec<CompiledProjectEffect> = Vec.with_capacity(c.effects.len())
+    for fx in c.effects { effects.push(compile_project_effect(fx)?) }
+    let transform = compile_project_transform(c.curves.clone())?
+    // Decide before half-float packing. Even a held key or nearly opaque stop stays on the normal path.
+    let static_gradient = c.gradient.is_some() && c.parent == -1 && c.pin.is_none() && c.effects.is_empty() &&
+        c.matte_route == 0 && c.blend == "normal"
+    if static_gradient {
+        for curve in c.curves { if curve.keys.len() != 1 { static_gradient = false } }
+    }
+    let glyph: Option<ProjectGlyph> = .None
+    if c.glyph is .Some(spec) {
+        let .Some(g) = c.generator else { fail err(ErrorKind.Cli, "glyph: expected a text generator") }
+        glyph = .Some(compile_project_glyph(spec, g, rect)?)
+    }
+    let particles: Option<ProjectEmitter> = match c.particles {
+        .Some(e) => {
+            if c.generator.is_some() || c.gradient.is_some() || c.image != 0 {
+                fail err(ErrorKind.Cli, "particles: expected a single source per clip")
+            }
+            .Some(compile_project_emitter(e, rect, rate_num, rate_den)?)
+        }
+        .None => .None
+    }
+    let path: Option<ProjectPath> = .None
+    if c.path is .Some(spec) {
+        if c.image != 0u32 || c.generator.is_some() || c.gradient.is_some() || c.glyph.is_some() || c.particles.is_some() {
+            fail err(ErrorKind.Cli, "path: expected only one source per clip")
+        }
+        path = .Some(compile_project_path(spec, rect)?)
+    }
+    ProjectStyle {
+        particles: move particles, path: move path
+        id: c.id.clone(), parent: c.parent, matte_route: c.matte_route, adjustment: c.adjustment
+        isolation: if c.matte_route < 0 { 0u32 } else { isolation }
+        generator: c.generator.clone(), gradient: c.gradient, glyph: move glyph
+        curve_in: c.curve_in, curve_duration: c.curve_duration
+        pin: move pin, before_pin, transform, static_gradient, blend: project_blend(c.blend)?, effects
+    }
+}
+
+priv struct ProjectPlayer {
+    fps: Fps
+    clear: ui.Color
+    groups: ProjectGroups
+    layers: Vec<ProjectLayer>
+    styles: Vec<ProjectStyle>
+    runs: Vec<ProjectRun>
+    ids: Vec<u64>
+    peak_tris: u64
+    plates: Vec<VideoPlate>
+    exr_plates: Vec<VideoPlate> = []
+    exr_rates: Vec<(u64, u64)> = []
+    starts: Vec<Vec<u64>>
+}
+
+@budget(max_heap_allocs: 0)
+priv fn project_active(player: ProjectPlayer, frame: u64) -> [u64] {
+    run_ids(player.runs.view_of(), player.ids.view_of(), frame)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_ids(runs: [ProjectRun], ids: [u64], frame: u64) -> [u64] {
+    let next = runs.partition_point { run: ProjectRun => run.at <= frame }
+    if next == 0 { return ids[0..0] }
+    let end = if next < runs.len { runs[next].offset } else { ids.len }
+    ids[runs[next - 1].offset..end]
+}
+
+// The film shutter holds frame fixed and varies t_ns around its nominal centre.
+// Convert only the signed delta; the project source clock keeps its own exact rate.
+priv fn project_phase(s: Sample, fps: Fps) -> f64 {
+    let center = frame_to_ns(s.frame, fps)
+    let ns = if s.t_ns >= center { (s.t_ns - center).to_f64() } else { -(center - s.t_ns).to_f64() }
+    ns / frame_step_ns(fps).to_f64()
+}
+
+// Interpolate the emitter clock, never the rendered images. Both bounds are
+// guaranteed representable by project_clock, even for a trimmed render window.
+priv fn project_emitter_ns(layer: ProjectLayer, frame: f64) -> u64 {
+    let whole = frame.to_u64()
+    let a = project_source_ns(layer.clock, whole)
+    let frac = frame - whole.to_f64()
+    if !(frac > 0.0) || whole + 1 >= layer.duration { return a }
+    let b = project_source_ns(layer.clock, whole + 1)
+    if b >= a {
+        a + std.num.min<u64>(b - a, ((b - a).to_f64() * frac).to_u64())
+    } else {
+        a - std.num.min<u64>(a - b, ((a - b).to_f64() * frac).to_u64())
+    }
+}
+
+impl Painter for ProjectPlayer {
+    fn draw(player: ProjectPlayer, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        stage.layered_tri_limit = .Some(player.peak_tris)
+        if player.peak_tris > bloodshot.gpu.GPU_MAX_TRIS { stage.tris.reserve(player.peak_tris) }
+        v.stack("project", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            // The replacement quad writes its tint directly, without the UI fill shader's
+            // RGB dither. Gaps default to opaque black unless exporting an alpha master.
+            let canvas = ui.Rect.new(0.0, 0.0, sample.vw_pt, sample.vh_pt)
+            stage.under(ui.engine.quad(canvas, ui.Rect.zero(), ui.engine.QUAD_VIBRANCY, 0u32, 0.0, 0.0,
+                player.clear, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+            let phase = project_phase(sample, player.fps)
+            let frame = sample.frame.to_f64() + phase
+            let current = 0u32
+            let outer = bloodshot.gpu.LayerTransform {}
+            for id in project_active(player, sample.frame) {
+                let layer = player.layers[id]
+                if sample.frame >= layer.end { continue }
+                let style = player.styles[id]
+                // Source time holds at visible edges. Animation holds at the original edges.
+                let whole = sample.frame - layer.at
+                let local = std.f64.min((layer.duration - 1).to_f64(), std.f64.max(0.0, whole.to_f64() + phase))
+                let delta = local - whole.to_f64()
+                // A split live title continues both the source and the rebased transform.
+                if style.glyph is .Some(g) {
+                    if glyph_live_tap(g, whole, layer.duration, phase) {
+                        local = whole.to_f64() + phase
+                        delta = phase
+                    }
+                }
+                let curve = if style.curve_duration == 0 { local } else {
+                    let tap = (style.curve_in + whole).to_f64() + phase
+                    std.f64.min((style.curve_duration - 1).to_f64(), std.f64.max(0.0, tap))
+                }
+                let child = style.transform.sample(curve)
+                if style.adjustment {
+                    let strength = layer.opacity * child.opacity
+                    if strength <= 0.0 { continue }
+                    let index = stage.layers.len()
+                    stage.layer_begin(v, bloodshot.gpu.LayerTransform { opacity: strength, matte_route: style.matte_route })
+                    if index < stage.layers.len() { stage.layers[index].adjustment = .Some(player.clear) }
+                    for fx in style.effects { stage.layer_effect(fx.at_output(curve, sample.frame)) }
+                    stage.layer_end(v)
+                    continue
+                }
+                let clock = layer.clock
+                let ticks = project_ticks(clock, whole).to_f64() + (if clock.reverse { -delta } else { delta }) * clock.step.to_f64()
+                let source = ticks / clock.scale.to_f64()
+                // A hidden matte records coverage in child coordinates, never parent ink.
+                if style.isolation != 0u32 {
+                    if style.isolation != current {
+                        current = style.isolation
+                        outer = player.groups.outer_pose(current, frame)
+                    }
+                    if !(outer.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..outer }).visible() { continue }
+                }
+                let pose = player.groups.pose(style.parent, frame, child)
+                let fade = pose.blended(style.blend).faded(layer.opacity)
+                if !(fade.opacity > 0.0) || !(bloodshot.gpu.LayerTransform { opacity: 1.0, ..fade }).visible() { continue }
+                let warp: Option<bloodshot.gpu.LayerEffect> = .None
+                if style.pin is .Some(pin) {
+                    let src = if layer.crop.w > 0.0 { layer.crop } else { layer.rect }
+                    warp = pin.sample_tap(whole, phase, src)
+                    if warp.is_none() { continue }
+                }
+                // LayerComp culls group opacity <= 0.002, still visible in sRGB over black.
+                // For those last fade steps carry the remainder on the picture instead.
+                let (group, alpha) = if fade.visible() { (fade, 1.0f32) }
+                    else { (bloodshot.gpu.LayerTransform { opacity: 0.01, ..fade }, fade.opacity * 100.0) }
+                // Pre-comp layers rasterize into a canvas-sized buffer before LayerComp applies
+                // `group`. Shift off-canvas rest rects into the buffer and compensate on `group`
+                // so clips translated into view are not clipped before their transform.
+                let can_shift = style.pin.is_none()
+                if can_shift {
+                    for fx in style.effects {
+                        if effect_blocks_rest_shift(fx) {
+                            can_shift = false
+                            break
+                        }
+                    }
+                }
+                let bounds = if layer.crop.w > 0.0 { layer.crop } else { layer.rect }
+                let (dx, dy) = if can_shift { project_rest_shift(bounds, canvas, group) } else { (0.0f32, 0.0f32) }
+                let shifted = dx != 0.0 || dy != 0.0
+                let draw_group = if shifted {
+                    bloodshot.gpu.LayerTransform {
+                        tx: group.tx - dx, ty: group.ty - dy
+                        anchor_x: group.anchor_x + dx, anchor_y: group.anchor_y + dy
+                        ..group
+                    }
+                } else { group }
+                let draw_rect = if shifted {
+                    ui.Rect.new(layer.rect.x + dx, layer.rect.y + dy, layer.rect.w, layer.rect.h)
+                } else { layer.rect }
+                let draw_crop = if shifted && layer.crop.w > 0.0 {
+                    ui.Rect.new(layer.crop.x + dx, layer.crop.y + dy, layer.crop.w, layer.crop.h)
+                } else { layer.crop }
+                let index = stage.layers.len()
+                stage.layer_begin(v, bloodshot.gpu.LayerTransform { matte_route: style.matte_route, ..draw_group })
+                if style.isolation != 0u32 && index < stage.layers.len() {
+                    stage.layers[index].isolation = style.isolation
+                    stage.layers[index].outer = outer
+                }
+                let pan_rect = project_pan_rect(layer, style.pan, whole, phase)
+                let image_rect = if shifted {
+                    ui.Rect.new(pan_rect.x + dx, pan_rect.y + dy, pan_rect.w, pan_rect.h)
+                } else { pan_rect }
+                if style.path is .Some(g) {
+                    g.reserve(mut v)
+                    let pf = path_source_frame(g, layer, whole, phase, source)
+                    if shifted { draw_project_path_shifted(g, pf, alpha, style.id, dx, dy, mut stage, mut v) }
+                    else { g.draw(pf, alpha, style.id, mut stage, mut v) }
+                } else if style.glyph is .Some(g) {
+                    let _ = if shifted { draw_project_glyph_shifted(g, source, alpha, dx, dy, mut stage) }
+                        else { g.draw(source, alpha, mut stage) }
+                } else if style.generator is .Some(g) {
+                    draw_project_generator(g, style.id, draw_rect, alpha, mut stage, mut v)
+                } else if style.gradient is .Some(g) {
+                    if stage.layers.len() == 1 && style.static_gradient && player.clear.a == 1.0
+                        && g.alpha == 1.0 && g.from_alpha == 1.0 && g.to_alpha == 1.0
+                        && layer.rect.x == 0.0 && layer.rect.y == 0.0 && layer.rect.w == canvas.w && layer.rect.h == canvas.h {
+                        stage.shutter_background = true
+                    }
+                    draw_project_gradient(g, style.id, draw_rect, alpha, mut stage, mut v)
+                } else if style.particles is .Some(e) {
+                    let ens = project_emitter_ns(layer, local)
+                    if shifted { draw_project_emitter_shifted(e, ens, source, alpha, dx, dy, mut stage) }
+                    else { draw_project_emitter(e, ens, source, alpha, mut stage) }
+                } else if layer.image != 0u32 {
+                    stage.image_clipped(layer.image, image_rect, draw_crop, alpha, false)
+                } else if layer.comp != 0u32 {
+                    let plate = VideoPlate { handle: 0, orientation: 0u32, comp: layer.comp }
+                    stage.video_clipped(plate, project_source_ns(layer.clock, whole), image_rect, draw_crop, alpha, false)
+                } else if layer.exr_seq != 0u32 {
+                    let si = layer.exr_seq.to_u64() - 1
+                    let sr = player.exr_rates[si]
+                    let pic = if layer.picture_clock { layer.clock.first + whole }
+                        else if style.ramp is .Some(r) { ramp_picture(r, whole) }
+                        else if sr.0 > 0 { sequence_picture_at_ns(project_source_ns(layer.clock, whole), sr.0, sr.1) }
+                        else { project_ticks(layer.clock, whole) / layer.clock.scale }
+                    stage.video_clipped(player.exr_plates[si], pic, image_rect, draw_crop, alpha, false)
+                } else {
+                    // One presentation-time plate per output frame, moved at each tap.
+                    let ns = if layer.picture_clock { player.starts[layer.slot][layer.clock.first + whole] }
+                        else { std.u64.saturating_add(project_plate_ns(layer, style, whole), layer.pts_bias_ns) }
+                    stage.video_clipped(player.plates[layer.slot], ns, image_rect, draw_crop, alpha, false)
+                }
+                for i in 0..style.before_pin {
+                    let fx = shift_layer_effect(style.effects[i].at_output(curve, sample.frame), dx, dy)
+                    if layer.opaque_video && alpha == 1.0 { fx.note_opaque_plate() }
+                    stage.layer_effect(fx)
+                }
+                if warp is .Some(fx) { stage.layer_effect(fx) }
+                for i in style.before_pin..style.effects.len() {
+                    stage.layer_effect(shift_layer_effect(style.effects[i].at_output(curve, sample.frame), dx, dy))
+                }
+                stage.layer_end(v)
+            }
+        }
+    }
+}
+
+/// Keep each linear decoder alive until the CaptureShell has finished with its borrowed
+/// plates, including when a later open, decode, still write or movie encode fails.
+priv fn close_project_sources(move sources: Vec<VideoSource>) needs { Host } {
+    for source in move sources { source.close() }
+}
+
+priv fn project_spec(p: ProjectManifest) -> CanvasSpec fails { Error } {
+    if p.start >= p.end { fail err(ErrorKind.Cli, "expected a nonempty frame range [start, end)") }
+    let deg = p.shutter_deg
+    let count = p.shutter_samples
+    if deg > 360u16 || count < 1u8 || count > 16u8 { fail err(ErrorKind.Cli, "expected shutter_deg 0..360 and shutter_samples 1..16") }
+    let spec = CanvasSpec {
+        width_px: project_dimension(p.width)?, height_px: project_dimension(p.height)?
+        fps: project_fps(p.rate_num, p.rate_den)?, scale: BackingScale.OneX
+        shutter_deg: ShutterDeg(deg), shutter_samples: SubSamples(count), deep: std.os.target_os() == 1u8
+    }
+    if p.end.mul_wide(NS_PER_S).hi >= spec.fps.to_u64() { fail err(ErrorKind.Cli, "end frame exceeds the encoder clock") }
+    spec
+}
+
+/// Compile a revision against the caller's decoder slots. A file keeps its slot even if
+/// layers change order or an edit temporarily hides every clip that uses it.
+priv fn project_scene(
+    p: ProjectManifest, spec: CanvasSpec, mut slots: Vec<u64>, mut sources: Vec<VideoSource>,
+    mut exr_sources: Vec<ExrPlateSource>
+)
+    -> Scene<ProjectPlayer> needs { std.sys.Fs, Host, TextHost } fails { Error } {
+    if p.optical_glow.is_some() { fail err(ErrorKind.Cli, "optical_glow requires linear rendering") }
+    let clear = match p.proof_rgb {
+        .None => if p.transparent { ui.Color.clear() } else { ui.Color.from_rgb(0u32, 1.0) }
+        .Some(rgb) => {
+            if p.transparent || rgb > 0xffffffu32 {
+                fail err(ErrorKind.Cli, "expected an opaque proof color or transparent output")
+            }
+            ui.Color.from_rgb(rgb, 1.0)
+        }
+    }
+    let duration_ns = frame_to_ns(p.end, spec.fps)
+    let layers: Vec<ProjectLayer> = []
+    let styles: Vec<ProjectStyle> = []
+    let groups = compile_project_groups(p.groups)?
+    let fonts: Vec<FontSpec> = []
+    let used: Vec<u64> = []
+    if p.images.len() > 64 { fail err(ErrorKind.Cli, "expected at most 64 image sources") }
+    if p.luts.len() > 4 { fail err(ErrorKind.Cli, "expected at most 4 LUTs") }
+    let images: Vec<ImageSpec> = Vec.with_capacity(p.images.len())
+    for path in p.images { images.push(ImageSpec { slot: (images.len() + 1).to_u32(), path: path.clone() }) }
+    if p.width.to_u64() * p.height.to_u64() > 3840 * 2160 {
+        for group in p.groups {
+            if group.isolate { fail err(ErrorKind.Cli, "isolated canvas exceeds the 4K pixel limit (3840 x 2160)") }
+        }
+    }
+    let matte_tags: Map<i32, u32> = Map.new()
+    let ranges: Set<u32> = Set.new()
+    let current = 0u32
+    for i in 0..p.clips.len() {
+        let c = p.clips[i]
+        let route = c.matte_route
+        if route < -4194303 || route > 16777215 || (route > 0 && route < 4) {
+            fail err(ErrorKind.Cli, "clips[$i].matte_route: invalid route $route")
+        }
+        groups.check_parent(c.parent)?
+        let isolation = groups.isolation(c.parent)
+        // Producers can be packed in a prepass, outside painter order. A trimmed
+        // producer may be absent, but a tag can never straddle two canvases.
+        if route != 0 {
+            let tag = if route < 0 { -route } else { route / 4 }
+            if matte_tags.get_cloned(tag) is .Some(owner) {
+                if route < 0 { fail err(ErrorKind.Cli, "clips[$i].matte_route: duplicate or late producer $route") }
+                if owner != isolation { fail err(ErrorKind.Cli, "clips[$i].matte_route: crosses an isolation boundary") }
+            } else { matte_tags.insert(tag, isolation) }
+        }
+        if route >= 0 && isolation != current {
+            if isolation != 0u32 && !ranges.insert(isolation) {
+                fail err(ErrorKind.Cli, "clips[$i]: isolated group must be contiguous in painter order")
+            }
+            current = isolation
+        }
+        let footage = !c.adjustment && c.image == 0u32 && c.generator.is_none() && c.gradient.is_none() && c.particles.is_none() &&
+            c.path.is_none()
+        let is_exr = c.exr_seq != 0u32
+        if is_exr && (!footage || c.comp != 0u32 || c.file != 0 || c.glyph.is_some() || c.exr_seq.to_u64() > p.exr_sequences.len()) {
+            fail err(ErrorKind.Cli, "clips[$i].exr_seq: invalid EXR sequence source")
+        }
+        if c.comp.to_u64() > p.comps.len() || (c.comp != 0u32 && (!footage || c.glyph.is_some())) {
+            fail err(ErrorKind.Cli, "clips[$i].comp: expected a valid child canvas as the only source")
+        }
+        let video = footage && c.comp == 0u32 && !is_exr
+        if c.picture_clock &&
+            (!(video || is_exr) || c.glyph.is_some() || c.ramp.is_some() || c.reverse || c.speed_num != 1 || c.speed_den != 1) {
+            fail err(ErrorKind.Cli, "clips[$i].picture_clock: expected a 1x movie or EXR sequence without a ramp")
+        }
+        if c.ramp.is_some() && (!(video || is_exr) || c.glyph.is_some() || c.reverse || c.speed_num != 1 || c.speed_den != 1) {
+            fail err(ErrorKind.Cli, "clips[$i].ramp: use a movie or EXR sequence without a scalar speed")
+        }
+        if c.image.to_u64() > p.images.len() { fail err(ErrorKind.Cli, "clips[$i].image: invalid image slot") }
+        for fx in c.effects {
+            if fx.kind == "lut" {
+                let (slot, _) = fx.lut_args()?
+                if slot.to_u64() >= p.luts.len() { fail err(ErrorKind.Cli, "clips[$i].effects: missing luts[$slot]") }
+            }
+        }
+        if video && c.file >= p.files.len() { fail err(ErrorKind.Cli, "clips[$i].file: no files[${c.file}]") }
+        if c.duration == 0 || c.at > std.u64.MAX - c.duration {
+            fail err(ErrorKind.Cli, "clips[$i]: duration must be positive and at + duration must fit u64")
+        }
+        if c.curve_duration > 9_007_199_254_740_991 || c.curve_in > c.curve_duration
+            || (c.curve_duration != 0 && c.duration > c.curve_duration - c.curve_in) {
+            fail err(ErrorKind.Cli, "clips[$i]: curve window must cover the clip within safe frame bounds")
+        }
+        if !(c.opacity >= 0.0 && c.opacity <= 1.0) { fail err(ErrorKind.Cli, "clips[$i].opacity: expected 0..1") }
+        let rect = project_rect(c.rect, i, "rect")?
+        let crop = project_rect(c.crop, i, "crop")?
+        if c.adjustment { check_project_adjustment(c, i, isolation, p, rect, crop)? }
+        let clock = project_clock(p, c, i)?
+        let end = std.num.min<u64>(c.at + c.duration, p.end)
+        // Invalid adjustment stacks must fail preflight even when hidden or outside a slice.
+        let inactive = c.at >= p.end || end <= p.start || c.opacity == 0.0
+        if inactive && !c.adjustment { continue }
+        let slot = std.u64.MAX
+        if video {
+            if slots[c.file] == std.u64.MAX {
+                slots[c.file] = sources.len_linear() + used.len()
+                used.push(c.file)
+            }
+            slot = slots[c.file]
+        }
+        if c.generator is .Some(g) {
+            g.prepare_font(i, if c.glyph.is_some() { 0.0 } else { rect.w }, mut fonts)?
+        }
+        let style = project_style(c, rect, p.rate_num, p.rate_den, isolation, p.surfaces.len())?
+        style.pan = compile_project_pan(c, rect, crop, i)?
+        if inactive { continue }
+        let triangles: u64 = 0
+        if style.glyph is .Some(g) { triangles = g.triangle_count() }
+        if style.gradient is .Some(g) {
+            if g.angle != 90.0 * std.f64.floor(g.angle / 90.0) { triangles += 2 }
+        }
+        let particles = if style.particles is .Some(e) { e.peak } else { ProjectParticleBudget {} }
+        let strokes: u64 = 0
+        let opacity = c.opacity
+        if style.path is .Some(g) {
+            triangles += g.triangle_count()
+            strokes = g.stroke_count()
+            opacity *= g.layer_opacity()
+        }
+        styles.push(move style)
+        layers.push(ProjectLayer { index: i, triangles, strokes, particles, slot, comp: c.comp, image: c.image, exr_seq: c.exr_seq,
+            at: c.at, end, duration: c.duration, clock, picture_clock: c.picture_clock, pts_bias_ns: c.pts_bias_ns, rect, crop, opacity })
+    }
+    let (runs, ids, peak_tris) = project_runs(layers, p.start)?
+    // video_reader_mac.m owns 32 decoder slots. Only files used in this range need one.
+    if sources.len_linear() + used.len() > 32 { fail err(ErrorKind.Cli, "render range uses more than 32 video sources; split the range") }
+    for file in used {
+        let video = VideoSource.open(p.files[file])?
+        sources.push_linear(move video)
+    }
+    let plates: Vec<VideoPlate> = []
+    let starts: Vec<Vec<u64>> = []
+    for source in sources.view_linear() {
+        plates.push(source.oriented_plate()?)
+        starts.push([])
+    }
+    let exr_plates: Vec<VideoPlate> = Vec.with_capacity(p.exr_sequences.len())
+    let exr_rates: Vec<(u64, u64)> = Vec.with_capacity(p.exr_sequences.len())
+    for seq in p.exr_sequences {
+        if (seq.rate_num == 0) != (seq.rate_den == 0)
+            || (seq.rate_den > 0 && seq.rate_den > std.u64.MAX / NS_PER_S) {
+            fail err(ErrorKind.Cli, "exr_sequences: invalid sequence rate")
+        }
+        let src = open_exr_plate_seq(seq.kind, seq.frame_origin, seq.count, seq.spec, seq.layer)?
+        exr_plates.push(exr_video_plate(src))
+        exr_rates.push((seq.rate_num, seq.rate_den))
+        exr_sources.push_linear(move src)
+    }
+    for j in 0..layers.len() {
+        let layer = layers[j]
+        if layer.exr_seq != 0u32 {
+            let si = layer.exr_seq.to_u64() - 1
+            let frames = p.exr_sequences[si].count
+            let sr = exr_rates[si]
+            if layer.picture_clock {
+                if layer.clock.first >= frames || layer.duration > frames - layer.clock.first {
+                    fail err(ErrorKind.Cli, "clips[${layer.index}]: source picture past EXR sequence end")
+                }
+            } else if p.clips[layer.index].ramp is .Some(r) {
+                if sr.0 > 0 {
+                    let sg = project_gcd(sr.0, sr.1)
+                    let pg = project_gcd(p.rate_num, p.rate_den)
+                    if sr.0 / sg != p.rate_num / pg || sr.1 / sg != p.rate_den / pg {
+                        fail err(ErrorKind.Cli, "clips[${layer.index}].ramp: expected matching project-rate sequence")
+                    }
+                }
+                styles[j].ramp = .Some(project_ramp_map(r, layer.index, layer.clock, layer.duration, frames)?)
+            } else if sr.0 > 0 {
+                let latest = if layer.clock.reverse { 0u64 } else { layer.duration - 1 }
+                let ns = project_source_ns(layer.clock, latest)
+                let denom = NS_PER_S * sr.1
+                if ns == std.u64.MAX || (ns + 1).mul_wide(sr.0).hi >= denom
+                    || sequence_picture_at_ns(ns, sr.0, sr.1) >= frames {
+                    fail err(ErrorKind.Cli, "clips[${layer.index}]: source picture past image sequence end")
+                }
+            } else if project_ticks(
+                layer.clock, if layer.clock.reverse { 0u64 } else { layer.duration - 1 }
+            ) / layer.clock.scale >= frames {
+                fail err(ErrorKind.Cli, "clips[${layer.index}]: source picture past EXR sequence end")
+            }
+            continue
+        }
+        if layer.slot == std.u64.MAX { continue }
+        let info = sources.view_linear()[layer.slot].info
+        layers[j].opaque_video = !info.has_alpha
+        if layer.picture_clock {
+            if layer.clock.first >= info.frame_count || layer.duration > info.frame_count - layer.clock.first {
+                fail err(ErrorKind.Cli, "clips[${layer.index}]: picture range exceeds ${info.frame_count} visible pictures")
+            }
+            // Share the opened decoder's actual PTS index across cuts, masks and clone donors.
+            if starts[layer.slot].is_empty() {
+                let times = Vec.filled<u64>(info.frame_count, 0)
+                let dst = times.slice_mut(0, info.frame_count)
+                if Host.video_starts(plates[layer.slot].handle, mut dst) == 0 {
+                    fail err(ErrorKind.Io, host_err_text(HostErrorChannel.Media, "cannot read video picture starts"))
+                }
+                starts[layer.slot] = move times
+            }
+            continue
+        }
+        if p.clips[layer.index].ramp is .Some(r) {
+            styles[j].ramp = .Some(compile_project_ramp(r, layer, info)?)
+        }
+        let limit = info.duration_ns
+        let latest = if layer.clock.reverse { 0u64 } else { layer.end - layer.at - 1 }
+        if project_plate_ns(layer, styles[j], latest) >= limit {
+            fail err(
+                ErrorKind.Cli,
+                "clips[${layer.index}]: requested picture is beyond the source (${limit}ns); reduce source_in, duration or speed"
+            )
+        }
+    }
+    Scene<ProjectPlayer> {
+        title: "Project", spec, duration_ns, images, fonts
+        tl: CompiledTimeline.empty(duration_ns), rig: ProjectPlayer {
+            fps: spec.fps, clear, groups, layers, styles, runs, ids, peak_tris, plates, exr_plates, exr_rates, starts
+        }, audio: []
+    }
+}
+
+/// Resident scene resources for a Metal project pass (render, preview or preflight).
+/// Release via `defer close_project_session(move session)` immediately after `new_project_session` so any
+/// partial load unwinds every acquired resource in reverse acquisition order.
+priv struct ProjectSession {
+    backstep: bool
+    sources: Vec<VideoSource>
+    exr_sources: Vec<ExrPlateSource>
+    slots: Vec<u64>
+    children: ProjectComps
+    lut_count: u64 = 0
+    surfaces_uploaded: bool = false
+}
+
+priv fn new_project_session(file_count: u64, backstep: bool) -> ProjectSession needs { Host } {
+    if backstep { Host.video_backstep_cache(1u32) }
+    ProjectSession {
+        backstep
+        sources: Vec.new_linear<VideoSource>()
+        exr_sources: Vec.new_linear<ExrPlateSource>()
+        slots: Vec.filled<u64>(file_count, std.u64.MAX)
+        children: ProjectComps {}
+    }
+}
+
+priv fn load_project_session(mut s: ProjectSession, p: ProjectManifest, spec: CanvasSpec, out: str, upload_luts: bool)
+    -> Scene<ProjectPlayer> needs { std.sys.Fs, ui.WindowHost, Host, TextHost } fails { Error } {
+    let scene = project_scene(p, spec, mut s.slots, mut s.sources, mut s.exr_sources)?
+    open_comps(mut s.children, p, scene.rig, mut s.sources, mut s.exr_sources, out)?
+    prepare_project_luts(p.luts, upload_luts)?
+    if upload_luts { s.lut_count = p.luts.len() }
+    upload_project_surfaces(p.surfaces)?
+    s.surfaces_uploaded = true
+    scene
+}
+
+priv fn close_project_session(move session: ProjectSession) needs { Host, ui.WindowHost } {
+    let ProjectSession { backstep, sources, exr_sources, slots: _, children, lut_count, surfaces_uploaded } = move session
+    if surfaces_uploaded { close_project_surfaces() }
+    if lut_count > 0 { close_project_luts(lut_count) }
+    close_comps(mut children)
+    close_exr_plate_sources(move exr_sources)
+    close_project_sources(move sources)
+    if backstep { Host.video_backstep_cache(0u32) }
+}
+
+priv fn play_project(p: ProjectManifest, out: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost } fails { Error } {
+    let spec = project_spec(p)?
+    let options = project_encoder(p)?
+    let session = new_project_session(p.files.len(), true)
+    defer close_project_session(move session)
+    let scene = load_project_session(mut session, p, spec, out, true)?
+    let blur = BlurConfig { mode: ShutterMode.Fixed { samples: spec.shutter_samples }, kernel: ShutterKernel.Box, dither: false }
+    match options {
+        .None => {
+            prepare_comps(mut session.children, p.start)?
+            let t_ns = frame_to_ns(p.start, spec.fps)
+            // On Linux and Windows an empty frame still needs the canvas replacement tint.
+            if std.os.target_os() == 0u8 || std.os.target_os() == 2u8 || (spec.shutter_samples > 1u8 && spec.shutter_deg > 0u16) {
+                let full = CropSpec { x: 0, y: 0, width: p.width.to_u64(), height: p.height.to_u64(), t_ns }
+                render_crop(scene, spec, full, 1, out, blur)?
+            } else { render_still(scene, spec, t_ns, out)? }
+        }
+        .Some(opts) => {
+            let _ = render_with_children(scene, spec, out, p.start, p.end, opts, blur, false, mut session.children)?
+        }
+    }
+}
+
+pub fn render_project_manifest(path: str, out: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost, Host, TextHost } fails { Error } {
+    let project = read_project_manifest(path)?
+    if out == path { fail err(ErrorKind.Cli, "provide a distinct output path for the render") }
+    check_project_output(project, out)?
+    if project.high_depth { return linear_project(project, out)? }
+    play_project(project, out)?
+}

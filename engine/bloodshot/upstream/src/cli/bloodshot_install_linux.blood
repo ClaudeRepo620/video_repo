@@ -1,0 +1,413 @@
+/// Bundled Linux shared-library (`lib/*.so*`) and `FFmpeg-LICENSE.txt` refresh for
+/// `bloodshot update`. Mirrors `.github/release/install.sh` so direct installs keep
+/// bundled libraries aligned with `DT_RUNPATH` (`$ORIGIN/lib:$ORIGIN/../lib/bloodshot`)
+/// while staying a no-op for older archives without `lib/`.
+namespace bloodshot.cli
+
+priv const DOC_MODE: u16 = 420u16 // 0o644
+priv const DIR_MODE: u32 = 493u32 // 0o755
+priv const MODE_WORLD_WRITE: u16 = 2u16 // 0o002
+priv const FFMPEG_LICENSE_NAME: str = "FFmpeg-LICENSE.txt"
+priv const MAX_LIB_NAME_BYTES: u64 = 128
+
+priv struct LinuxBundlePlan {
+    priv libs: Vec<str>
+    priv has_license: bool
+}
+
+priv enum BundleListing {
+    Ok { plan: LinuxBundlePlan }
+    Invalid { reason: str }
+}
+
+priv fn empty_linux_bundle_plan() -> LinuxBundlePlan {
+    LinuxBundlePlan { libs: [], has_license: false }
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn is_safe_bundled_lib_name(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_LIB_NAME_BYTES { return false }
+    if !name.starts_with("lib") || !name.contains(".so") { return false }
+    if name.contains("/") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '.' || b == '_' || b == '+' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn contains_str(items: [str], needle: str) -> bool {
+    for item in items {
+        if item == needle { return true }
+    }
+    false
+}
+
+priv fn parse_linux_bundle_listing(listing: str) -> BundleListing {
+    let libs: Vec<str> = []
+    let has_license = false
+    for raw in std.text.lines(listing) {
+        let entry = trim_trailing_newlines(raw)
+        if entry.is_empty() || entry == "lib" || entry == "lib/" { continue }
+        if entry == FFMPEG_LICENSE_NAME {
+            has_license = true
+            continue
+        }
+        if entry.starts_with("lib/") {
+            let name = entry.strip_prefix("lib/") catch {
+                std.NotFound {} => return .Invalid { reason: "unexpected entry '$entry' in Linux release archive" }
+            }
+            if !is_safe_bundled_lib_name(name) {
+                return .Invalid { reason: "unexpected entry '$entry' in Linux release archive" }
+            }
+            if !contains_str(libs, name) {
+                libs.push(name)
+            }
+        }
+    }
+    .Ok { plan: LinuxBundlePlan { libs, has_license } }
+}
+
+priv fn inspect_linux_bundle(tarball: str) -> BundleListing needs { std.sys.Process } {
+    let .Ok { stdout } = run_cmd_in("tar", "", ["-tzf", tarball.clone()]) else {
+        return .Invalid { reason: "failed to list release archive" }
+    }
+    parse_linux_bundle_listing(stdout)
+}
+
+priv fn current_uid_text() -> Option<str> needs { std.sys.Process } {
+    let .Ok { stdout } = run_cmd_in("id", "", ["-u"]) else { return .None }
+    let uid = trim_trailing_newlines(stdout)
+    if is_ascii_digits(uid) { .Some(uid) } else { .None }
+}
+
+priv fn directory_uid_text(path: str) -> Option<str> needs { std.sys.Process } {
+    let .Ok { stdout } = run_cmd_in("stat", "", ["-c", "%u", "--", path.clone()]) else { return .None }
+    let uid = trim_trailing_newlines(stdout)
+    if is_ascii_digits(uid) { .Some(uid) } else { .None }
+}
+
+/// Place bundled Linux shared libraries in `../lib/bloodshot` when `exe_dir` is a `bin/`
+/// directory whose parent is a real directory owned by the current user (keeping `~/.local/bin`
+/// clean); otherwise use `<exe_dir>/lib`. Both match `DT_RUNPATH`.
+priv fn resolve_linux_lib_dir(exe_dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if exe_dir.ends_with("/bin") && exe_dir.len() > 4 {
+        let parent = try { std.path.parent(exe_dir)? } catch {
+            std.NotFound {} => return std.path.join(exe_dir, "lib")
+        }
+        if !parent.is_empty() && parent != "/" {
+            let is_real_dir = try {
+                std.sys.Fs.lstat(parent)?.kind == std.sys.FileKind.Dir
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if is_real_dir {
+                if current_uid_text() is .Some(cur) && directory_uid_text(parent) is .Some(owner) && cur == owner {
+                    return std.path.join(std.path.join(parent, "lib"), "bloodshot")
+                }
+            }
+        }
+    }
+    std.path.join(exe_dir, "lib")
+}
+
+priv fn ensure_safe_user_dir(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let missing = false
+    let existing_ok = try {
+        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                missing = true
+                true
+            } else {
+                return .Some("failed to inspect directory '$path'")
+            }
+        }
+    }
+    if !existing_ok {
+        return .Some("refusing non-directory or symlink '$path'")
+    }
+    if missing {
+        try { std.sys.Fs.create_dir_mode(path, DIR_MODE)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is std.sys.IoKind.Exists) {
+                    return .Some("failed to create directory '$path'")
+                }
+            }
+        }
+    }
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("failed to inspect directory '$path'")
+    }
+    if st.kind != std.sys.FileKind.Dir {
+        return .Some("refusing non-directory or symlink '$path'")
+    }
+    if (st.mode & MODE_WORLD_WRITE) != 0u16 {
+        return .Some("refusing world-writable directory '$path'")
+    }
+    let .Some(cur) = current_uid_text() else {
+        return .Some("failed to determine current user ID")
+    }
+    let .Some(owner) = directory_uid_text(path) else {
+        return .Some("failed to inspect owner of directory '$path'")
+    }
+    if owner != cur {
+        return .Some("refusing directory '$path' not owned by current user")
+    }
+    .None
+}
+
+priv fn require_regular_file(path: str, label: str) -> Option<str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { .. } => return .Some("extracted $label missing")
+    }
+    if st.kind != std.sys.FileKind.File {
+        return .Some("extracted $label is not a regular file")
+    }
+    .None
+}
+
+priv struct SwapEntry {
+    priv dst: str
+    priv backup: Option<str>
+}
+
+priv struct BundleRollback {
+    priv entries: Vec<SwapEntry>
+    priv backup_dirs: Vec<str>
+}
+
+priv enum BundleInstall {
+    Ok { rollback: BundleRollback }
+    Failed { reason: str }
+}
+
+priv fn empty_bundle_rollback() -> BundleRollback {
+    BundleRollback { entries: [], backup_dirs: [] }
+}
+
+priv struct SwapSpec {
+    priv staged: str
+    priv dst: str
+    priv backup: str
+    priv label: str
+}
+
+/// Back up an existing regular file at `spec.dst` to `spec.backup` without moving `spec.dst`.
+/// Prefers a same-filesystem hard link (atomic, zero-copy, preserves exact inode and mode) and
+/// falls back to copying with mode restoration when hard links are unsupported.
+priv fn backup_existing_file(spec: SwapSpec, mode: u16) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let linked = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(spec.dst), std.path.OsPath.from_str(spec.backup))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if linked { return true }
+    let copied = try { let _ = std.sys.Fs.copy_file(spec.dst, spec.backup)?; true } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !copied { return false }
+    if apply_staged_regular_mode(spec.backup, mode & MODE_ALLOWED_MASK).is_some() {
+        let _ = try { std.sys.Fs.remove(spec.backup)?; true } catch { std.sys.IoError { .. } => false }
+        return false
+    }
+    true
+}
+
+/// Atomically replace `spec.dst` with `spec.staged` in a single `rename`, first backing up any
+/// existing regular file to `spec.backup` so `spec.dst` is never absent across a crash and
+/// `rollback_bundle` can restore it on a later failure.
+priv fn swap_file_with_backup(spec: SwapSpec, mut rb: BundleRollback) -> Option<str>
+    needs { std.sys.Fs, std.os.Libc } {
+    let had_old = false
+    let old_mode: u16 = 0u16
+    let is_regular = try {
+        let st = std.sys.Fs.lstat(spec.dst)?
+        had_old = true
+        old_mode = st.mode
+        st.kind == std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is std.sys.IoKind.NotFound {
+                true
+            } else {
+                return .Some("failed to inspect existing ${spec.label}")
+            }
+        }
+    }
+    if !is_regular {
+        return .Some("refusing non-regular file at ${spec.label} destination")
+    }
+    if had_old && !backup_existing_file(spec, old_mode) {
+        return .Some("failed to back up ${spec.label}")
+    }
+    try { std.sys.Fs.rename(spec.staged, spec.dst)? } catch {
+        std.sys.IoError { .. } => {
+            if had_old {
+                let _ = try { std.sys.Fs.remove(spec.backup)?; true } catch {
+                    std.sys.IoError { .. } => false
+                }
+            }
+            return .Some("failed to install ${spec.label}")
+        }
+    }
+    let backup: Option<str> = if had_old { .Some(spec.backup.clone()) } else { .None }
+    rb.entries.push(SwapEntry { dst: spec.dst.clone(), backup })
+    .None
+}
+
+/// Restore swapped files in reverse order and remove newly-added files. Removes backup
+/// directories only when every restore succeeds; otherwise preserves them and returns an error
+/// naming the failed destinations and preserved backup directory paths.
+priv fn rollback_bundle(rb: BundleRollback) -> Option<str> needs { std.sys.Fs } {
+    let failed: Vec<str> = []
+    let i = rb.entries.len()
+    while i > 0 {
+        i -= 1
+        let entry = rb.entries[i]
+        let ok = match entry.backup {
+            .Some(bak) => try { std.sys.Fs.rename(bak, entry.dst)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            .None => try { std.sys.Fs.remove(entry.dst)?; true } catch {
+                std.sys.IoError { kind, .. } => kind is std.sys.IoKind.NotFound
+            }
+        }
+        if !ok {
+            failed.push(entry.dst.clone())
+        }
+    }
+    if !failed.is_empty() {
+        let targets = std.text.join(failed, ", ")
+        if rb.backup_dirs.is_empty() {
+            return .Some("rollback failed for $targets")
+        }
+        let dirs = std.text.join(rb.backup_dirs, ", ")
+        return .Some("rollback failed for $targets; backups preserved in $dirs")
+    }
+    for dir in rb.backup_dirs {
+        remove_tree_quiet(dir)
+    }
+    .None
+}
+
+/// Drop staged backup directories once the binary rename has succeeded.
+priv fn commit_bundle(rb: BundleRollback) needs { std.sys.Fs } {
+    for dir in rb.backup_dirs {
+        remove_tree_quiet(dir)
+    }
+}
+
+priv fn abort_bundle(rb: BundleRollback, reason: str) -> BundleInstall needs { std.sys.Fs } {
+    match rollback_bundle(rb) {
+        .Some(rb_err) => .Failed { reason: "$reason ($rb_err)" }
+        .None => .Failed { reason: reason.clone() }
+    }
+}
+
+/// Validate and atomically install extracted `lib/*.so*` files and `FFmpeg-LICENSE.txt`
+/// (rejecting symlinks to match the Linux release archive contract). Each file is staged
+/// inside its destination directory and swapped with `rename` so inodes mapped by a running
+/// process are never modified in place. Returns a `BundleRollback` that the caller must
+/// finalize with `commit_bundle` after replacing the binary, or `rollback_bundle` on error.
+priv fn install_linux_bundle(
+    stage_dir: str,
+    exe_dir: str,
+    support_dir: str,
+    plan: LinuxBundlePlan,
+) -> BundleInstall needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let rb = empty_bundle_rollback()
+    if !plan.libs.is_empty() {
+        let extracted_lib = std.path.join(stage_dir, "lib")
+        let lib_st = try { std.sys.Fs.lstat(extracted_lib)? } catch {
+            std.sys.IoError { .. } => return .Failed { reason: "extracted lib directory missing" }
+        }
+        if lib_st.kind != std.sys.FileKind.Dir {
+            return .Failed { reason: "extracted lib is not a regular directory" }
+        }
+        for name in plan.libs {
+            if !is_safe_bundled_lib_name(name) {
+                return .Failed { reason: "refusing unsafe bundled library name '$name'" }
+            }
+            let src = std.path.join(extracted_lib, name)
+            if require_regular_file(src, "lib/$name") is .Some(reason) {
+                return .Failed { reason }
+            }
+        }
+        let lib_dir = resolve_linux_lib_dir(exe_dir)
+        if lib_dir.ends_with("/lib/bloodshot") {
+            let lib_parent = try { std.path.parent(lib_dir)? } catch {
+                std.NotFound {} => return .Failed { reason: "failed to resolve parent of '$lib_dir'" }
+            }
+            if ensure_safe_user_dir(lib_parent) is .Some(reason) { return .Failed { reason } }
+        }
+        if ensure_safe_user_dir(lib_dir) is .Some(reason) { return .Failed { reason } }
+        let .Some(lib_stage) = make_temp_dir(lib_dir, ".bloodshot-update") else {
+            return .Failed { reason: "failed to create staging directory in '$lib_dir'" }
+        }
+        rb.backup_dirs.push(lib_stage.clone())
+        for name in plan.libs {
+            let src = std.path.join(extracted_lib, name)
+            let dst = std.path.join(lib_stage, name)
+            try { let _ = std.sys.Fs.copy_file(src, dst)? } catch {
+                std.sys.IoError { .. } => return abort_bundle(rb, "failed to stage bundled library '$name'")
+            }
+            if apply_staged_mode(dst, EXE_MODE) is .Some(reason) {
+                return abort_bundle(rb, reason)
+            }
+        }
+        for name in plan.libs {
+            let spec = SwapSpec {
+                staged: std.path.join(lib_stage, name),
+                dst: std.path.join(lib_dir, name),
+                backup: std.path.join(lib_stage, "${name}.bak"),
+                label: "bundled library '$name'",
+            }
+            if swap_file_with_backup(spec, mut rb) is .Some(reason) {
+                return abort_bundle(rb, reason)
+            }
+        }
+    }
+    if plan.has_license {
+        let src = std.path.join(stage_dir, FFMPEG_LICENSE_NAME)
+        if require_regular_file(src, FFMPEG_LICENSE_NAME) is .Some(reason) {
+            return abort_bundle(rb, reason)
+        }
+        if ensure_safe_user_dir(support_dir) is .Some(reason) { return abort_bundle(rb, reason) }
+        let .Some(doc_stage) = make_temp_dir(support_dir, ".bloodshot-update") else {
+            return abort_bundle(rb, "failed to create staging directory in '$support_dir'")
+        }
+        rb.backup_dirs.push(doc_stage.clone())
+        let staged_doc = std.path.join(doc_stage, FFMPEG_LICENSE_NAME)
+        try { let _ = std.sys.Fs.copy_file(src, staged_doc)? } catch {
+            std.sys.IoError { .. } => return abort_bundle(rb, "failed to stage $FFMPEG_LICENSE_NAME")
+        }
+        if apply_staged_regular_mode(staged_doc, DOC_MODE) is .Some(reason) {
+            return abort_bundle(rb, reason)
+        }
+        let doc_spec = SwapSpec {
+            staged: staged_doc,
+            dst: std.path.join(support_dir, FFMPEG_LICENSE_NAME),
+            backup: std.path.join(doc_stage, "${FFMPEG_LICENSE_NAME}.bak"),
+            label: FFMPEG_LICENSE_NAME.clone(),
+        }
+        if swap_file_with_backup(doc_spec, mut rb) is .Some(reason) {
+            return abort_bundle(rb, reason)
+        }
+    }
+    .Ok { rollback: rb }
+}

@@ -1,0 +1,418 @@
+/// Pure-CPU, deterministic 3D SDF CSG evaluator and watertight 6-tetrahedra
+/// Marching Tetrahedra (MT6 / Kuhn) isosurface mesher.
+///
+/// Negative distances are inside, positive are outside. Adjacent grid cubes
+/// share identical `(0,0,0)-(1,1,1)` Kuhn face diagonals and every tetrahedron
+/// is oriented positively, so closed shapes strictly inside the sampling grid
+/// yield closed, consistently outward-wound (CCW) 2-manifold `Mesh3D` outputs
+/// with zero T-junctions or cracks.
+namespace bloodshot
+
+priv const SDF_STACK_CAP: u64 = 64
+priv const SDF_MAX_CELLS: u64 = 4_194_304
+priv const SDF_EPS_AXIS: f32 = 1.0e-20
+priv const SDF_T_MIN: f32 = 1.0e-5
+priv const SDF_T_MAX: f32 = 0.99999
+
+/// One step in a postfix / stack-based signed distance program.
+/// Primitives push a signed distance (negative inside, positive outside);
+/// booleans pop `(a, b)` (top is `b`) and push the combined distance.
+/// `Round` offsets the top distance by `-r`; `Shell` and `Onion` turn a solid
+/// into a hollow wall `|d| - t`.
+@derive(Copy)
+pub enum SdfOp3D {
+    Sphere { center: V3, radius: f32 }
+    Box { center: V3, half: V3, radius: f32 }
+    Capsule { a: V3, b: V3, radius: f32 }
+    Torus { center: V3, axis: V3, major: f32, minor: f32 }
+    Cylinder { a: V3, b: V3, radius: f32 }
+    Plane { point: V3, normal: V3 }
+    Union
+    Subtract
+    Intersect
+    SmoothUnion { k: f32 }
+    SmoothSubtract { k: f32 }
+    SmoothIntersect { k: f32 }
+    Round { radius: f32 }
+    Shell { thickness: f32 }
+    Onion { thickness: f32 }
+}
+
+/// Uniform Cartesian sampling domain for `sdf_mesh` and `sdf_mesh_samples`.
+/// `nx * ny * nz <= 4_194_304` (for example up to `160^3`) bounds memory safely.
+@derive(Copy)
+pub struct SdfGrid3D {
+    pub min: V3
+    pub max: V3
+    pub nx: u32
+    pub ny: u32
+    pub nz: u32
+    pub iso: f32 = 0.0
+    pub max_tris: u32 = 524_288u32
+}
+
+priv struct SdfGridSpec {
+    nx: u64
+    ny: u64
+    nz: u64
+    sx: u64
+    sy: u64
+    sz: u64
+    step: V3
+    inv_span: V3
+}
+
+priv const SDF_CULL_BRICK: u64 = 4
+priv const SDF_CULL_MAG_MAX: f32 = 1.0e6
+
+@inline priv fn sdf_is_finite(x: f32) -> bool { (x.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32 }
+@inline priv fn sdf_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline priv fn sdf_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline priv fn sdf_nonneg(x: f32) -> bool { sdf_is_finite(x) && x >= 0.0 }
+@inline priv fn sdf_pos(x: f32) -> bool { sdf_is_finite(x) && x > 0.0 }
+
+@inline priv fn sdf_finite_v3(v: V3) -> bool {
+    sdf_is_finite(v.x) && sdf_is_finite(v.y) && sdf_is_finite(v.z)
+}
+
+@inline priv fn sdf_unit(v: V3) -> V3 {
+    let d = v.length()
+    if sdf_is_finite(d) && d > 1.0e-12 { v.mul(1.0 / d) } else { v3(0.0, 1.0, 0.0) }
+}
+
+// C2-continuous cubic polynomial smooth minimum (Inigo Quilez).
+@inline priv fn sdf_smin(a: f32, b: f32, k: f32) -> f32 {
+    let h = sdf_max(k - std.f32.abs(a - b), 0.0) / k
+    sdf_min(a, b) - h * h * h * k * (1.0 / 6.0)
+}
+
+priv fn sdf_push(depth: u64, ok: bool, msg: str) -> u64 fails { Error } {
+    if !ok { fail err(ErrorKind.Verify, msg) }
+    if depth >= SDF_STACK_CAP { fail err(ErrorKind.Verify, "sdf: stack overflow") }
+    depth + 1
+}
+
+priv fn sdf_pop2(depth: u64, ok: bool, msg: str) -> u64 fails { Error } {
+    if !ok { fail err(ErrorKind.Verify, msg) }
+    if depth < 2 { fail err(ErrorKind.Verify, "sdf: stack underflow") }
+    depth - 1
+}
+
+priv const SDF_OP_SPHERE: u8 = 0u8
+priv const SDF_OP_BOX: u8 = 1u8
+priv const SDF_OP_CAPSULE: u8 = 2u8
+priv const SDF_OP_TORUS: u8 = 3u8
+priv const SDF_OP_CYLINDER: u8 = 4u8
+priv const SDF_OP_PLANE: u8 = 5u8
+priv const SDF_OP_UNION: u8 = 6u8
+priv const SDF_OP_SUB: u8 = 7u8
+priv const SDF_OP_INTER: u8 = 8u8
+priv const SDF_OP_SUNION: u8 = 9u8
+priv const SDF_OP_SSUB: u8 = 10u8
+priv const SDF_OP_SINTER: u8 = 11u8
+priv const SDF_OP_ROUND: u8 = 12u8
+priv const SDF_OP_SHELL: u8 = 13u8
+
+@derive(Copy)
+priv struct SdfPrepOp {
+    tag: u8
+    a: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    b: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    p0: f32 = 0.0
+    p1: f32 = 0.0
+}
+
+priv fn sdf_prepare_ops(ops: [SdfOp3D]) -> Vec<SdfPrepOp> fails { Error } {
+    let out = Vec.with_capacity<SdfPrepOp>(ops.len)
+    let depth: u64 = 0
+    for op in ops {
+        match op {
+            .Sphere { center, radius } => {
+                depth = sdf_push(depth, sdf_finite_v3(center) && sdf_nonneg(radius), "sdf: invalid Sphere")?
+                out.push(SdfPrepOp { tag: SDF_OP_SPHERE, a: center, p0: radius })
+            }
+            .Box { center, half, radius } => {
+                let ok = sdf_finite_v3(center) && sdf_nonneg(half.x) && sdf_nonneg(half.y) &&
+                    sdf_nonneg(half.z) && sdf_nonneg(radius)
+                depth = sdf_push(depth, ok, "sdf: invalid Box")?
+                out.push(SdfPrepOp { tag: SDF_OP_BOX, a: center, b: half, p0: radius })
+            }
+            .Capsule { a, b, radius } => {
+                depth = sdf_push(depth, sdf_finite_v3(a) && sdf_finite_v3(b) && sdf_nonneg(radius), "sdf: invalid Capsule")?
+                let ba = b.sub(a)
+                let denom = ba.dot(ba)
+                let inv_d = if denom > SDF_EPS_AXIS { 1.0 / denom } else { 0.0 }
+                out.push(SdfPrepOp { tag: SDF_OP_CAPSULE, a, b: ba, p0: radius, p1: inv_d })
+            }
+            .Torus { center, axis, major, minor } => {
+                let ok = sdf_finite_v3(center) && sdf_finite_v3(axis) && sdf_nonneg(major) &&
+                    sdf_nonneg(minor) && axis.dot(axis) > SDF_EPS_AXIS
+                depth = sdf_push(depth, ok, "sdf: invalid Torus")?
+                let u = axis.mul(1.0 / axis.length())
+                out.push(SdfPrepOp { tag: SDF_OP_TORUS, a: center, b: u, p0: major, p1: minor })
+            }
+            .Cylinder { a, b, radius } => {
+                depth = sdf_push(depth, sdf_finite_v3(a) && sdf_finite_v3(b) && sdf_nonneg(radius), "sdf: invalid Cylinder")?
+                let ba = b.sub(a)
+                let len = ba.length()
+                if len <= 1.0e-10 {
+                    out.push(SdfPrepOp { tag: SDF_OP_SPHERE, a, p0: radius })
+                } else {
+                    let u = ba.mul(1.0 / len)
+                    let half_h = len * 0.5
+                    out.push(SdfPrepOp { tag: SDF_OP_CYLINDER, a: a.add(u.mul(half_h)), b: u, p0: radius, p1: half_h })
+                }
+            }
+            .Plane { point, normal } => {
+                let ok = sdf_finite_v3(point) && sdf_finite_v3(normal) && normal.dot(normal) > SDF_EPS_AXIS
+                depth = sdf_push(depth, ok, "sdf: invalid Plane")?
+                out.push(SdfPrepOp { tag: SDF_OP_PLANE, a: point, b: normal.mul(1.0 / normal.length()) })
+            }
+            .Union => { depth = sdf_pop2(depth, true, "")?; out.push(SdfPrepOp { tag: SDF_OP_UNION }) }
+            .Subtract => { depth = sdf_pop2(depth, true, "")?; out.push(SdfPrepOp { tag: SDF_OP_SUB }) }
+            .Intersect => { depth = sdf_pop2(depth, true, "")?; out.push(SdfPrepOp { tag: SDF_OP_INTER }) }
+            .SmoothUnion { k } => {
+                depth = sdf_pop2(depth, sdf_pos(k), "sdf: smooth k must be finite and > 0")?
+                out.push(SdfPrepOp { tag: SDF_OP_SUNION, p0: k })
+            }
+            .SmoothSubtract { k } => {
+                depth = sdf_pop2(depth, sdf_pos(k), "sdf: smooth k must be finite and > 0")?
+                out.push(SdfPrepOp { tag: SDF_OP_SSUB, p0: k })
+            }
+            .SmoothIntersect { k } => {
+                depth = sdf_pop2(depth, sdf_pos(k), "sdf: smooth k must be finite and > 0")?
+                out.push(SdfPrepOp { tag: SDF_OP_SINTER, p0: k })
+            }
+            .Round { radius } => {
+                if !sdf_nonneg(radius) { fail err(ErrorKind.Verify, "sdf: Round radius must be finite and >= 0") }
+                if depth < 1 { fail err(ErrorKind.Verify, "sdf: stack underflow") }
+                out.push(SdfPrepOp { tag: SDF_OP_ROUND, p0: radius })
+            }
+            .Shell { thickness } | .Onion { thickness } => {
+                if !sdf_nonneg(thickness) { fail err(ErrorKind.Verify, "sdf: wall thickness must be finite and >= 0") }
+                if depth < 1 { fail err(ErrorKind.Verify, "sdf: stack underflow") }
+                out.push(SdfPrepOp { tag: SDF_OP_SHELL, p0: thickness })
+            }
+        }
+    }
+    if depth != 1 { fail err(ErrorKind.Verify, "sdf: program must finish with 1 value on the stack") }
+    out
+}
+
+@inline
+priv fn sdf_eval_raw(ops: [SdfPrepOp], p: V3, mut stack: [f32; 64]) -> f32 {
+    let sp: u64 = 0
+    for op in ops {
+        match op.tag {
+            SDF_OP_SPHERE => { stack[sp] = p.sub(op.a).length() - op.p0; sp += 1 }
+            SDF_OP_BOX => {
+                let d = p.sub(op.a)
+                let qx = std.f32.abs(d.x) - op.b.x
+                let qy = std.f32.abs(d.y) - op.b.y
+                let qz = std.f32.abs(d.z) - op.b.z
+                let ox = sdf_max(qx, 0.0)
+                let oy = sdf_max(qy, 0.0)
+                let oz = sdf_max(qz, 0.0)
+                stack[sp] = std.f32.sqrt(ox * ox + oy * oy + oz * oz) + sdf_min(sdf_max(qx, sdf_max(qy, qz)), 0.0) - op.p0
+                sp += 1
+            }
+            SDF_OP_CAPSULE => {
+                let pa = p.sub(op.a)
+                let h = if op.p1 > 0.0 { std.num.clamp<f32>(pa.dot(op.b) * op.p1, 0.0, 1.0) } else { 0.0 }
+                stack[sp] = pa.sub(op.b.mul(h)).length() - op.p0
+                sp += 1
+            }
+            SDF_OP_TORUS => {
+                let q = p.sub(op.a)
+                let y = q.dot(op.b)
+                let rx = q.sub(op.b.mul(y)).length() - op.p0
+                stack[sp] = std.f32.sqrt(rx * rx + y * y) - op.p1
+                sp += 1
+            }
+            SDF_OP_CYLINDER => {
+                let q = p.sub(op.a)
+                let y = q.dot(op.b)
+                let dx = q.sub(op.b.mul(y)).length() - op.p0
+                let dy = std.f32.abs(y) - op.p1
+                let ox = sdf_max(dx, 0.0)
+                let oy = sdf_max(dy, 0.0)
+                stack[sp] = std.f32.sqrt(ox * ox + oy * oy) + sdf_min(sdf_max(dx, dy), 0.0)
+                sp += 1
+            }
+            SDF_OP_PLANE => { stack[sp] = p.sub(op.a).dot(op.b); sp += 1 }
+            SDF_OP_UNION => { stack[sp - 2] = sdf_min(stack[sp - 2], stack[sp - 1]); sp -= 1 }
+            SDF_OP_SUB => { stack[sp - 2] = sdf_max(stack[sp - 2], -stack[sp - 1]); sp -= 1 }
+            SDF_OP_INTER => { stack[sp - 2] = sdf_max(stack[sp - 2], stack[sp - 1]); sp -= 1 }
+            SDF_OP_SUNION => { stack[sp - 2] = sdf_smin(stack[sp - 2], stack[sp - 1], op.p0); sp -= 1 }
+            SDF_OP_SSUB => { stack[sp - 2] = -sdf_smin(-stack[sp - 2], stack[sp - 1], op.p0); sp -= 1 }
+            SDF_OP_SINTER => { stack[sp - 2] = -sdf_smin(-stack[sp - 2], -stack[sp - 1], op.p0); sp -= 1 }
+            SDF_OP_ROUND => { stack[sp - 1] = stack[sp - 1] - op.p0 }
+            _ => { stack[sp - 1] = std.f32.abs(stack[sp - 1]) - op.p0 }
+        }
+    }
+    stack[0]
+}
+
+priv fn sdf_validate_grid(grid: SdfGrid3D) -> SdfGridSpec fails { Error } {
+    if !sdf_finite_v3(grid.min) || !sdf_finite_v3(grid.max) || !std.f32.is_finite(grid.iso) {
+        fail err(ErrorKind.Verify, "sdf: grid bounds and iso must be finite")
+    }
+    if grid.min.x >= grid.max.x || grid.min.y >= grid.max.y || grid.min.z >= grid.max.z {
+        fail err(ErrorKind.Verify, "sdf: grid min must be strictly less than max")
+    }
+    let span = grid.max.sub(grid.min)
+    if !sdf_pos(span.x) || !sdf_pos(span.y) || !sdf_pos(span.z) {
+        fail err(ErrorKind.Verify, "sdf: grid span must be finite and positive")
+    }
+    let nx = grid.nx.to_u64()
+    let ny = grid.ny.to_u64()
+    let nz = grid.nz.to_u64()
+    if nx == 0 || ny == 0 || nz == 0 {
+        fail err(ErrorKind.Verify, "sdf: grid dimensions must be > 0")
+    }
+    if nx > SDF_MAX_CELLS || ny > SDF_MAX_CELLS || nz > SDF_MAX_CELLS {
+        fail err(ErrorKind.Verify, "sdf: grid cell count exceeds 4194304")
+    }
+    let xy = nx * ny
+    if xy > SDF_MAX_CELLS || xy * nz > SDF_MAX_CELLS {
+        fail err(ErrorKind.Verify, "sdf: grid cell count exceeds 4194304")
+    }
+    SdfGridSpec {
+        nx, ny, nz, sx: nx + 1, sy: ny + 1, sz: nz + 1,
+        step: v3(span.x / nx.to_f32(), span.y / ny.to_f32(), span.z / nz.to_f32()),
+        inv_span: v3(1.0 / span.x, 1.0 / span.y, 1.0 / span.z),
+    }
+}
+
+/// Evaluates a postfix `SdfOp3D` program at world point `p`.
+/// Returns an error if the stack underflows, overflows (cap 64), or does not
+/// end with exactly 1 value, or if any parameter or `p` is non-finite or
+/// negative where disallowed (`radius < 0`, `k <= 0` for smooth ops, zero-length
+/// `Torus.axis` or `Plane.normal`).
+pub fn sdf_eval(ops: [SdfOp3D], p: V3) -> f32 fails { Error } {
+    if !sdf_finite_v3(p) { fail err(ErrorKind.Verify, "sdf: non-finite evaluation point") }
+    let prep = sdf_prepare_ops(ops)?
+    let stack: [f32; 64] = [0.0; 64]
+    let d = sdf_eval_raw(prep.view_of(), p, mut stack)
+    if !std.f32.is_finite(d) { fail err(ErrorKind.Verify, "sdf: evaluation overflowed to non-finite") }
+    d
+}
+
+/// Returns the maximum coordinate/parameter magnitude when 1-Lipschitz brick culling
+/// is safe from `f32` overflow, or `.None` to force dense evaluation.
+priv fn cull_magnitude_bound(ops: [SdfPrepOp], grid: SdfGrid3D) -> Option<f32> {
+    let m = sdf_max(std.f32.abs(grid.iso), sdf_max(
+        sdf_max(std.f32.abs(grid.min.x), sdf_max(std.f32.abs(grid.min.y), std.f32.abs(grid.min.z))),
+        sdf_max(std.f32.abs(grid.max.x), sdf_max(std.f32.abs(grid.max.y), std.f32.abs(grid.max.z))),
+    ))
+    for op in ops {
+        m = sdf_max(m, sdf_max(std.f32.abs(op.a.x), sdf_max(std.f32.abs(op.a.y), std.f32.abs(op.a.z))))
+        m = sdf_max(m, sdf_max(std.f32.abs(op.b.x), sdf_max(std.f32.abs(op.b.y), std.f32.abs(op.b.z))))
+        m = sdf_max(m, std.f32.abs(op.p0))
+        if op.tag == SDF_OP_CAPSULE {
+            if !sdf_is_finite(op.p1) || op.p1 >= 1.0e20 { return .None }
+        } else {
+            m = sdf_max(m, std.f32.abs(op.p1))
+        }
+    }
+    if sdf_is_finite(m) && m < SDF_CULL_MAG_MAX { .Some(m) } else { .None }
+}
+
+/// Meshes a postfix `SdfOp3D` program into a closed, indexed, outward-wound
+/// `Mesh3D` with central-difference gradient smooth normals and dominant-axis
+/// box-projected UVs normalized by the grid extent.
+pub fn sdf_mesh(ops: [SdfOp3D], grid: SdfGrid3D) -> Mesh3D fails { Error } {
+    let prep = sdf_prepare_ops(ops)?
+    let spec = sdf_validate_grid(grid)?
+    let pops = prep.view_of()
+    let stack: [f32; 64] = [0.0; 64]
+    let plane = spec.sx * spec.sy
+    let total = plane * spec.sz
+    let nbx = (spec.nx + SDF_CULL_BRICK - 1) / SDF_CULL_BRICK
+    let nby = (spec.ny + SDF_CULL_BRICK - 1) / SDF_CULL_BRICK
+    let nbz = (spec.nz + SDF_CULL_BRICK - 1) / SDF_CULL_BRICK
+    let active: Vec<bool> = []
+    let values: Vec<f32> = []
+    // Every `SdfOp3D` primitive and combinator (including cubic `sdf_smin`) is 1-Lipschitz;
+    // skip `4^3` bricks strictly away from `grid.iso` while keeping exact `(iz, iy, ix)` order.
+    let mag_opt: Option<f32> = if nbx * nby * nbz >= 8 { cull_magnitude_bound(pops, grid) } else { .None }
+    let ctx = SdfMarchSpec { grid, spec, need_grad: false }
+    if mag_opt is .Some(max_mag) {
+        let nb = nbx * nby * nbz
+        active = Vec.filled(nb, false)
+        let act_s = active.items.slice_mut(0, nb)
+        let any_active = false
+        for bi in 0..nb {
+            let bx = bi % nbx; let bt = bi / nbx; let by = bt % nby; let bz = bt / nby
+            let x0 = bx * SDF_CULL_BRICK; let x1 = std.num.min<u64>(x0 + SDF_CULL_BRICK, ctx.spec.nx)
+            let y0 = by * SDF_CULL_BRICK; let y1 = std.num.min<u64>(y0 + SDF_CULL_BRICK, ctx.spec.ny)
+            let z0 = bz * SDF_CULL_BRICK; let z1 = std.num.min<u64>(z0 + SDF_CULL_BRICK, ctx.spec.nz)
+            let h = v3(0.5 * (x1 - x0).to_f32() * ctx.spec.step.x, 0.5 * (y1 - y0).to_f32() * ctx.spec.step.y, 0.5 * (z1 - z0).to_f32() * ctx.spec.step.z)
+            let c = v3(grid.min.x + 0.5 * (x0 + x1).to_f32() * ctx.spec.step.x, grid.min.y + 0.5 * (y0 + y1).to_f32() * ctx.spec.step.y, grid.min.z + 0.5 * (z0 + z1).to_f32() * ctx.spec.step.z)
+            let dc = sdf_eval_raw(pops, c, mut stack)
+            if !sdf_is_finite(dc) { fail err(ErrorKind.Verify, "sdf: non-finite grid sample") }
+            let margin = 1.01 * h.length() + 1.0e-4 * (1.0 + max_mag + std.f32.abs(dc) + std.f32.abs(grid.iso))
+            if std.f32.abs(dc - grid.iso) <= margin { act_s[bi] = true; any_active = true }
+        }
+        if !any_active { return Mesh3D {} }
+        values = Vec.filled(total, 0.0f32)
+        let val_s = values.items.slice_mut(0, total)
+        let done: Vec<u8> = Vec.filled(total, 0u8)
+        let done_s = done.items.slice_mut(0, total)
+        let act_v = active.view_of()
+        for bi in 0..nb {
+            if !act_v[bi] { continue }
+            let bx = bi % nbx; let bt = bi / nbx; let by = bt % nby; let bz = bt / nby
+            let x0 = bx * SDF_CULL_BRICK; let x1 = std.num.min<u64>(x0 + SDF_CULL_BRICK, ctx.spec.nx)
+            let y0 = by * SDF_CULL_BRICK; let y1 = std.num.min<u64>(y0 + SDF_CULL_BRICK, ctx.spec.ny)
+            let z0 = bz * SDF_CULL_BRICK; let z1 = std.num.min<u64>(z0 + SDF_CULL_BRICK, ctx.spec.nz)
+            for iz in z0..(z1 + 1) {
+                let pz = grid.min.z + iz.to_f32() * ctx.spec.step.z
+                for iy in y0..(y1 + 1) {
+                    let py = grid.min.y + iy.to_f32() * ctx.spec.step.y
+                    let row = iz * plane + iy * ctx.spec.sx
+                    for ix in x0..(x1 + 1) {
+                        if done_s[row + ix] != 0u8 { continue }
+                        let d = sdf_eval_raw(pops, v3(grid.min.x + ix.to_f32() * ctx.spec.step.x, py, pz), mut stack)
+                        if !sdf_is_finite(d) { fail err(ErrorKind.Verify, "sdf: non-finite grid sample") }
+                        val_s[row + ix] = d; done_s[row + ix] = 1u8
+                    }
+                }
+            }
+        }
+    } else {
+        values = Vec.filled(total, 0.0f32)
+        let val_s = values.items.slice_mut(0, total)
+        for iz in 0..ctx.spec.sz {
+            let pz = grid.min.z + iz.to_f32() * ctx.spec.step.z
+            for iy in 0..ctx.spec.sy {
+                let py = grid.min.y + iy.to_f32() * ctx.spec.step.y
+                let row = iz * plane + iy * ctx.spec.sx
+                for ix in 0..ctx.spec.sx {
+                    let d = sdf_eval_raw(pops, v3(grid.min.x + ix.to_f32() * ctx.spec.step.x, py, pz), mut stack)
+                    if !sdf_is_finite(d) { fail err(ErrorKind.Verify, "sdf: non-finite grid sample") }
+                    val_s[row + ix] = d
+                }
+            }
+        }
+    }
+    let step = ctx.spec.step
+    let inv_span = ctx.spec.inv_span
+    let m = march_grid_samples(values.view_of(), ctx, active.view_of(), nbx, nby)?
+    let eps = sdf_max(1.0e-5, 0.25 * sdf_min(step.x, sdf_min(step.y, step.z)))
+    let inv2 = 0.5 / eps
+    let nv = m.positions.len()
+    let pos_v = m.positions.view_of()
+    let nrm_s = m.normals.items.slice_mut(0, nv)
+    let uv_s = m.uvs.items.slice_mut(0, nv)
+    for i in 0..nv {
+        let p = pos_v[i]
+        let gx = (sdf_eval_raw(pops, v3(p.x + eps, p.y, p.z), mut stack) - sdf_eval_raw(pops, v3(p.x - eps, p.y, p.z), mut stack)) * inv2
+        let gy = (sdf_eval_raw(pops, v3(p.x, p.y + eps, p.z), mut stack) - sdf_eval_raw(pops, v3(p.x, p.y - eps, p.z), mut stack)) * inv2
+        let gz = (sdf_eval_raw(pops, v3(p.x, p.y, p.z + eps), mut stack) - sdf_eval_raw(pops, v3(p.x, p.y, p.z - eps), mut stack)) * inv2
+        let n = sdf_unit(v3(gx, gy, gz))
+        nrm_s[i] = n
+        uv_s[i] = sdf_uv(p, n, grid.min, inv_span)
+    }
+    m
+}

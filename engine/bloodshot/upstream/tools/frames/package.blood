@@ -1,0 +1,31 @@
+/// Independent of the renderer, GPU and synced engine packages.
+Package {
+    name: "frames"
+    entry: "frames.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["bloodshot_frames_*"]
+        common: Link {
+            c_flags: ["-Wall", "-Wextra", "-Werror"]
+        }
+        macos: Link {
+            c_sources: ["movie_mac.m", "movie_audio_mac.m", "image_mac.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            frameworks: [
+                "AVFoundation",
+                "CoreMedia",
+                "CoreVideo",
+                "CoreGraphics",
+                "CoreText",
+                "ImageIO",
+                "Foundation",
+                "UniformTypeIdentifiers",
+            ]
+        }
+        linux: Link {
+            c_sources: ["movie.c", "image.c"]
+            c_flags: ["-std=c17", "-I/usr/include/freetype2"]
+            ld_flags: ["-L/usr/local/lib"]
+            libs: ["avformat", "avcodec", "avutil", "avfilter", "freetype"]
+        }
+    } }
+}

@@ -1,0 +1,405 @@
+/// Public data types, configuration, particles, colliders, impulses, telemetry,
+/// `LiquidWorld` storage, and grid-indexing/scratch helpers for the deterministic
+/// 3D narrow-band APIC liquid solver. Constructor, emitters, and queries live in
+/// `world.blood`. All quantities use SI units in right-handed Y-up space
+/// (metres, kg, seconds, Pa, N/m, radians).
+namespace bloodshot
+
+/// Open/closed flags for the six axis-aligned faces of the simulation domain.
+/// Defaults to an open-top tank (`pos_y = false`, all other faces closed).
+@derive(Copy, Eq)
+pub struct LiquidWalls {
+    pub neg_x: bool = true
+    pub pos_x: bool = true
+    pub neg_y: bool = true
+    pub pos_y: bool = false
+    pub neg_z: bool = true
+    pub pos_z: bool = true
+}
+
+/// Long-lived configuration for `LiquidWorld`.
+pub struct LiquidConfig {
+    /// World-space minimum corner of the MAC grid (m).
+    pub origin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Cell counts along X, Y, Z (each clamped to `>= 2`).
+    pub nx: u32 = 32
+    pub ny: u32 = 32
+    pub nz: u32 = 32
+    /// Uniform cell width (m, clamped to `>= 1e-5`).
+    pub dx: f32 = 0.01
+    /// Body acceleration (m/s^2).
+    pub gravity: V3 = V3 { x: 0.0, y: -9.81, z: 0.0 }
+    /// Liquid mass density (kg/m^3; water is ~1000).
+    pub density: f32 = 1000.0
+    /// Surface tension coefficient (N/m; water is 0.0728, 0 disables).
+    pub surface_tension: f32 = 0.0728
+    /// Dynamic viscosity (Pa*s; 0 disables when `viscosity_model` is `.Newtonian`).
+    pub viscosity: f32 = 0.0
+    /// Rheology model for the Batty & Bridson (2008) implicit viscosity solve.
+    pub viscosity_model: ViscosityModel = .Newtonian
+    /// Tangential wall stickiness in `[0, 1]` for viscous solves (`1` = no-slip, `0` = free-slip).
+    pub wall_no_slip: f32 = 1.0
+    /// Relative residual tolerance for the implicit viscosity Jacobi-PCG solve.
+    pub viscosity_tol: f32 = 1.0e-5
+    /// Maximum Jacobi-PCG iterations per substep for the implicit viscosity solve.
+    pub max_viscosity_iters: u32 = 200
+    /// Enable Schroeder et al. (2012) semi-implicit surface tension (stable past capillary CFL).
+    pub implicit_tension: bool = false
+    /// Equilibrium liquid-solid contact angle (rad; `pi/2` = 90 deg neutral, `< pi/2` hydrophilic).
+    pub contact_angle_rad: f32 = 1.5707963
+    /// Wall adhesion acceleration strength (m/s^2; `0` disables).
+    pub adhesion: f32 = 0.0
+    /// Optional FLIP delta blend in `[0, 1]` (`0` = pure APIC).
+    pub flip_blend: f32 = 0.0
+    /// Enable affine velocity-derivative transfer `C_p` (`false` = plain PIC).
+    pub use_apic: bool = true
+    /// Ferstl (2016) narrow-band thickness in cells (`0` = full-particle mode).
+    pub narrow_band_cells: f32 = 3.0
+    /// Seeded particles per cell axis (`1..=3`; `2` gives 8 particles/cell).
+    pub particles_per_axis: u32 = 2
+    /// Hard cap on live particles (including thin-sheet splits and reseeding).
+    pub max_particles: u64 = 500_000
+    /// Target CFL number for adaptive substepping.
+    pub cfl: f32 = 1.0
+    /// Maximum substeps taken inside a single `LiquidWorld.step` call.
+    pub max_substeps: u32 = 16
+    /// Target maximum post-projection divergence tolerance (1/s).
+    pub pressure_tol: f32 = 1.0e-5
+    /// Maximum MIC(0)-PCG iterations per substep.
+    pub max_pressure_iters: u32 = 200
+    /// Velocity extrapolation layers into air and solid cells.
+    pub extrapolate_layers: u32 = 4
+    /// Enable Ando & Tsuruno (2011) thin-sheet split and merge.
+    pub preserve_sheets: bool = true
+    /// Minimum neighbor gap (in `dx`) to insert a thin-sheet bridge particle.
+    pub sheet_split_dist: f32 = 0.75
+    /// Maximum pair distance (in `dx`) to merge overcrowded particles.
+    pub sheet_merge_dist: f32 = 0.20
+    /// Enable gentle interior hole reseeding in full-particle mode.
+    pub reseed_density: bool = true
+    /// Domain boundary wall flags.
+    pub walls: LiquidWalls = LiquidWalls {}
+    /// Deterministic PRNG seed (zero wall-clock entropy).
+    pub seed: u64 = 0x517c_c1b7_2722_0a95
+}
+
+/// One APIC Lagrangian particle (64 bytes, `Copy`).
+/// `c_x`, `c_y`, `c_z` are the rows of the 3x3 affine velocity-gradient matrix
+/// `C_p` (1/s) for the `u`, `v`, and `w` velocity components.
+@derive(Copy)
+pub struct ApicParticle {
+    pub position: V3
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_x: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_y: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub c_z: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Relative particle mass (`1.0` nominal; conserved across sheet splits/merges).
+    pub mass: f32 = 1.0
+}
+
+/// Analytic or user-sampled solid shape in a `LiquidCollider`'s local frame.
+/// Signed distance is negative inside the solid and positive in the fluid.
+@derive(Copy)
+pub enum LiquidShape {
+    /// Oriented box centered at local origin with positive half-extents (m).
+    Box { half: V3 }
+    /// Sphere centered at local origin (m).
+    Sphere { radius: f32 }
+    /// Closed cylinder along local `+Y`, centered at origin (m).
+    Cylinder { radius: f32, half_height: f32 }
+    /// Open-top cup/glass along local `+Y`: outer bottom at `y = 0`, inner floor
+    /// at `y = floor_thickness`, rim at `y = height`, outer radius `inner_radius + wall`.
+    HollowCylinder { inner_radius: f32, wall: f32, height: f32, floor_thickness: f32 }
+    /// Half-space whose fluid side satisfies `dot(normal, p_local) >= offset`.
+    Plane { normal: V3, offset: f32 }
+    /// Custom pure signed-distance function in local space (`< 0` inside solid).
+    Sdf { sample: fn(V3) -> f32 }
+}
+
+/// Static or moving rigid obstacle coupled via Batty (2007) variational cut-cells.
+pub struct LiquidCollider {
+    /// Caller-chosen identifier reported back in `LiquidImpulse.collider_id`.
+    pub id: u32 = 0
+    pub shape: LiquidShape = .Sphere { radius: 0.05 }
+    pub position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Tangential velocity damping in `[0, 1]` on particle contact (`0` = free-slip).
+    pub friction: f32 = 0.0
+}
+
+/// Two-way pressure impulse exerted by the liquid on one `LiquidCollider`
+/// over the most recent `LiquidWorld.step` call.
+@derive(Copy)
+pub struct LiquidImpulse {
+    pub collider_id: u32
+    /// Integrated pressure force `sum p * (1 - w_f) * A * dt * n` (N*s).
+    pub linear_impulse: V3
+    /// Integrated torque about `collider.position` (N*m*s).
+    pub angular_impulse: V3
+}
+
+/// Circular pouring-stream emitter descriptor for `LiquidWorld.emit_jet`.
+@derive(Copy)
+pub struct LiquidJet {
+    pub origin: V3
+    pub direction: V3 = V3 { x: 0.0, y: -1.0, z: 0.0 }
+    pub radius: f32 = 0.01
+    pub speed: f32 = 1.0
+    /// Deterministic jitter as a fraction of sub-cell spacing (`0..=0.45`).
+    pub jitter: f32 = 0.15
+}
+
+/// Per-step solver diagnostics returned by `LiquidWorld.step` (64 bytes, `Copy`).
+@derive(Copy)
+pub struct LiquidStats {
+    pub particle_count: u64 = 0
+    pub liquid_cells: u64 = 0
+    pub substeps: u32 = 0
+    /// Peak PCG iterations taken in any substep of this step.
+    pub pressure_iters: u32 = 0
+    /// Peak implicit-viscosity Jacobi-PCG iterations in any substep of this step.
+    pub viscosity_iters: u32 = 0
+    pub sheet_splits: u32 = 0
+    pub sheet_merges: u32 = 0
+    pub band_seeded: u32 = 0
+    pub band_pruned: u32 = 0
+    /// Estimated sub-cell liquid volume (m^3) from `phi_liquid` and `phi_solid`.
+    pub liquid_volume: f32 = 0.0
+    /// Peak post-projection `|div u|` across active liquid cells (1/s).
+    pub max_div: f32 = 0.0
+    /// Peak particle speed at the end of the step (m/s).
+    pub max_speed: f32 = 0.0
+    /// Accumulated simulation time (s).
+    pub time: f32 = 0.0
+    /// True if any substep fell back from MIC(0) to Jacobi preconditioning.
+    pub used_jacobi_fallback: bool = false
+}
+
+/// Deterministic 3D narrow-band APIC liquid solver on a staggered MAC grid.
+pub struct LiquidWorld {
+    priv cfg: LiquidConfig
+    priv nx: u64
+    priv ny: u64
+    priv nz: u64
+    priv dx: f32
+    priv inv_dx: f32
+    priv time: f32
+    priv rng: u64
+    priv has_grid_state: bool
+    priv parts: Vec<ApicParticle>
+    priv colliders: Vec<LiquidCollider>
+    priv prev_colliders: Vec<LiquidCollider> = []
+    priv target_colliders: Vec<LiquidCollider> = []
+    priv impulse_log: Vec<LiquidImpulse>
+    // Staggered MAC face velocities and weights.
+    priv u: Vec<f32>
+    priv u_prev: Vec<f32>
+    priv u_weight: Vec<f32>
+    priv u_area: Vec<f32>
+    priv u_solid: Vec<f32>
+    priv u_valid: Vec<u8>
+    priv u_owner: Vec<u32>
+    priv v: Vec<f32>
+    priv v_prev: Vec<f32>
+    priv v_weight: Vec<f32>
+    priv v_area: Vec<f32>
+    priv v_solid: Vec<f32>
+    priv v_valid: Vec<u8>
+    priv v_owner: Vec<u32>
+    priv w: Vec<f32>
+    priv w_prev: Vec<f32>
+    priv w_weight: Vec<f32>
+    priv w_area: Vec<f32>
+    priv w_solid: Vec<f32>
+    priv w_valid: Vec<u8>
+    priv w_owner: Vec<u32>
+    // Cell-centered pressure (Pa), liquid SDF (m), and solid SDF (m).
+    priv p: Vec<f32>
+    priv phi_liquid: Vec<f32>
+    priv phi_solid: Vec<f32>
+    priv phi_solid_cell: Vec<f32>
+    // Reusable f64 scratch buffers for the 7-point SPD MIC(0)-PCG solve.
+    priv a_diag: Vec<f64>
+    priv a_px: Vec<f64>
+    priv a_py: Vec<f64>
+    priv a_pz: Vec<f64>
+    priv rhs: Vec<f64>
+    priv pcg_x: Vec<f64>
+    priv pcg_r: Vec<f64>
+    priv pcg_z: Vec<f64>
+    priv pcg_s: Vec<f64>
+    priv pcg_q: Vec<f64>
+    priv precon: Vec<f64>
+    // Lazily sized scratch buffers reused across substeps (zero steady-state allocs).
+    priv scratch: LiquidScratch = LiquidScratch {}
+}
+
+/// Reusable per-substep scratch buffers for `LiquidWorld`.
+priv struct LiquidScratch {
+    priv phi_adv: Vec<f32> = []
+    priv u_adv: Vec<f32> = []
+    priv v_adv: Vec<f32> = []
+    priv w_adv: Vec<f32> = []
+    priv s0: Vec<f32> = []
+    priv s1: Vec<f32> = []
+    priv kappa: Vec<f32> = []
+    priv frozen: Vec<u8> = []
+    priv neg: Vec<u8> = []
+    priv counts: Vec<u32> = []
+    priv parts: Vec<ApicParticle> = []
+    priv normals: Vec<V3> = []
+    priv f_refs: Vec<ViscFaceRef> = []
+    priv f_delta: Vec<f64> = []
+    priv f_norm: Vec<V3> = []
+    priv tension_sys: ViscSystem = ViscSystem { n_dof: 0, base_diag: [], diag: [], rhs: [], x0: [], pairs: [], quads: [] }
+    priv visc_fl: Vec<f64> = []
+    priv visc_mu: Vec<f64> = []
+    priv visc_u_ref: Vec<ViscFaceRef> = []
+    priv visc_v_ref: Vec<ViscFaceRef> = []
+    priv visc_w_ref: Vec<ViscFaceRef> = []
+    priv visc_sys: ViscSystem = ViscSystem { n_dof: 0, base_diag: [], diag: [], rhs: [], x0: [], pairs: [], quads: [] }
+}
+
+priv fn liquid_ensure_f32(mut buf: Vec<f32>, len: u64) {
+    if buf.len() < len { buf = Vec.filled<f32>(len, 0.0) }
+}
+
+priv fn liquid_fill_f32(mut buf: Vec<f32>, len: u64, val: f32) {
+    if buf.len() < len {
+        buf = Vec.filled<f32>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
+}
+
+priv fn liquid_ensure_u8(mut buf: Vec<u8>, len: u64) {
+    if buf.len() < len { buf = Vec.filled<u8>(len, 0) }
+}
+
+priv fn liquid_fill_u8(mut buf: Vec<u8>, len: u64, val: u8) {
+    if buf.len() < len {
+        buf = Vec.filled<u8>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
+}
+
+priv fn liquid_fill_u32(mut buf: Vec<u32>, len: u64, val: u32) {
+    if buf.len() < len {
+        buf = Vec.filled<u32>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
+}
+
+@inline
+priv fn liquid_cell_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_node_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * (world.ny + 1) + j) * (world.nx + 1) + i
+}
+
+@inline
+priv fn liquid_u_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * (world.nx + 1) + i
+}
+
+@inline
+priv fn liquid_v_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * (world.ny + 1) + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_w_idx(world: LiquidWorld, i: u64, j: u64, k: u64) -> u64 {
+    (k * world.ny + j) * world.nx + i
+}
+
+@inline
+priv fn liquid_cell_center(world: LiquidWorld, i: u64, j: u64, k: u64) -> V3 {
+    let dx = world.dx
+    v3(
+        world.cfg.origin.x + (i.to_f32() + 0.5) * dx,
+        world.cfg.origin.y + (j.to_f32() + 0.5) * dx,
+        world.cfg.origin.z + (k.to_f32() + 0.5) * dx,
+    )
+}
+
+@inline
+priv fn liquid_domain_max(world: LiquidWorld) -> V3 {
+    let dx = world.dx
+    v3(
+        world.cfg.origin.x + world.nx.to_f32() * dx,
+        world.cfg.origin.y + world.ny.to_f32() * dx,
+        world.cfg.origin.z + world.nz.to_f32() * dx,
+    )
+}
+
+@inline
+priv fn liquid_radius_cells(ppa: u32) -> f32 {
+    if ppa <= 1 {
+        0.58
+    } else if ppa == 2 {
+        // Matches theta ~ 0.50 on a flat 2x2x2-per-cell resting surface.
+        0.63
+    } else {
+        0.52
+    }
+}
+
+@inline
+priv fn liquid_particle_radius(world: LiquidWorld) -> f32 {
+    liquid_radius_cells(world.cfg.particles_per_axis) * world.dx
+}
+
+/// Deterministic SplitMix64 step.
+@overflow(wrap)
+@inline
+priv fn liquid_next_u64(mut world: LiquidWorld) -> u64 {
+    world.rng = world.rng + 0x9e37_79b9_7f4a_7c15u64
+    let z = world.rng
+    z = (z ^ (z >> 30u64)) * 0xbf58_476d_1ce4_e5b9u64
+    z = (z ^ (z >> 27u64)) * 0x94d0_49bb_1331_11ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic uniform float in `[0, 1)`.
+@inline
+priv fn liquid_next_f32(mut world: LiquidWorld) -> f32 {
+    let bits = (liquid_next_u64(mut world) >> 40u64).to_u32()
+    bits.to_f32() * (1.0 / 16777216.0)
+}
+
+@inline
+priv fn liquid_max_phi(world: LiquidWorld) -> f32 {
+    let band = if world.cfg.narrow_band_cells > 0.0 { world.cfg.narrow_band_cells } else { 0.0 }
+    std.num.max<f32>(4.0, band + 3.0) * world.dx
+}
+
+/// Copy physical constants (`density`, `viscosity`, `surface_tension`,
+/// `contact_angle_rad`) from a `LiquidPreset`. Presets with
+/// `viscosity > viscosity_inf` (such as `LiquidPreset.blood()`) automatically
+/// select a Carreau-Yasuda shear-thinning `ViscosityModel`.
+pub fn LiquidConfig.with_preset(config: LiquidConfig, preset: LiquidPreset) -> LiquidConfig {
+    let out = config.clone()
+    out.density = preset.density
+    out.viscosity = preset.viscosity
+    out.surface_tension = preset.surface_tension
+    out.contact_angle_rad = preset.contact_angle_rad
+    if preset.viscosity > preset.viscosity_inf * 1.01 && preset.viscosity_inf >= 0.0 {
+        out.viscosity_model = .CarreauYasuda {
+            mu_zero: preset.viscosity,
+            mu_inf: preset.viscosity_inf,
+            lambda_s: 3.313,
+            n: 0.3568,
+            a: 2.0,
+        }
+    } else {
+        out.viscosity_model = .Newtonian
+    }
+    out
+}

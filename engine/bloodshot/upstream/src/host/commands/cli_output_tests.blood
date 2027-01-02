@@ -1,0 +1,190 @@
+/// Hermetic regression tests for CLI frame-bounds checks and output path handling.
+namespace bloodshot
+
+@derive(Copy)
+priv struct OutputTestCard {}
+
+impl Painter for OutputTestCard {
+    fn draw(_r: OutputTestCard, _s: Sample, mut _st: Stage, mut v: ui.View<PreviewMsg>) {
+        let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1e3a5fu32, 1.0)) })
+        let root = v.open_stack("output-test-card", ui.Box { style: st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+    }
+}
+
+priv fn build_output_test_scene(frames: u64) -> Scene<OutputTestCard> {
+    let spec = CanvasSpec {
+        width_px: EvenPx(64u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(frames, spec.fps)
+    Scene<OutputTestCard> {
+        title: "OutputTestCard"
+        spec
+        duration_ns: dur
+        rig: OutputTestCard {}
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+    }
+}
+
+test "bloodshot.cli: --still, --crop, and single --dump-layout reject out-of-range frames" {
+    let fps = Fps(10u32)
+    let first = parse_layout_times("f0", fps, 10)?
+    assert !first.multi && first.times_ns == [0u64]
+    let last = parse_layout_times("f9", fps, 10)?
+    assert !last.multi && last.times_ns == [frame_to_ns(9, fps)]
+    let sub_last = parse_layout_times("999ms", fps, 10)?
+    assert !sub_last.multi && sub_last.times_ns == [ms(999)]
+
+    for raw in ["f10", "f11", "1s", "1000ms", "2.5s"] {
+        let rejected = try { let _ = parse_layout_times(raw, fps, 10)?; false } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("outside this 10-frame film")
+            e => fail e
+        }
+        assert rejected
+    }
+    let zero_rejected = try { let _ = parse_layout_times("f0", fps, 0)?; false } catch {
+        Error { kind: ErrorKind.Cli, detail } => detail.contains("outside this 0-frame film")
+        e => fail e
+    }
+    assert zero_rejected
+    let zero_bound = try { require_frame_in_bounds(0, 0)?; false } catch {
+        Error { kind: ErrorKind.Cli, detail } => detail.contains("outside this 0-frame film")
+        e => fail e
+    }
+    assert zero_bound
+
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("cli-bounds")
+        let out_png = "target/cli-bounds-${pid}-${nonce}.png"
+        defer { std.sys.Fs.remove(out_png) ?? () }
+
+        let sc = build_output_test_scene(10)
+        let .Ok(ok_dl) = parse_request(["--dump-layout", "f9", "--json"]) else { assert false; return }
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_scene_cli(sc, move ok_dl) == 0u8
+
+        let bad_cases: Vec<Vec<str>> = [
+            ["--still", out_png.clone(), "--at", "f10"],
+            ["--still", out_png.clone(), "--at", "1s"],
+            ["--still", out_png.clone(), "--at", "f10", "--match-render"],
+            ["--crop", "0,0,16,16", "--at", "f10", "--out", out_png.clone()],
+            ["--crop", "0,0,16,16@1s", "--out", out_png.clone()],
+            ["--dump-layout", "f10", "--json"],
+            ["--dump-layout", "1s"],
+        ]
+        for args in bad_cases {
+            let .Ok(req) = parse_request(args) else { assert false; return }
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = run_scene_cli(sc, move req)
+            let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert rc == 1u8 && err_txt.contains("outside this 10-frame film")
+            assert !(std.sys.Fs.exists(out_png) ?? true)
+        }
+
+        // total_frames_for(0, fps) is 1, so f0 is the only valid frame on a 0-ns scene.
+        let empty_sc = build_output_test_scene(0)
+        let empty_cases: Vec<Vec<str>> = [
+            ["--still", out_png.clone(), "--at", "f1"],
+            ["--crop", "0,0,16,16", "--at", "f1", "--out", out_png.clone()],
+            ["--dump-layout", "f1", "--json"],
+        ]
+        for args in empty_cases {
+            let .Ok(req) = parse_request(args) else { assert false; return }
+            std.sys.Stdio.Capture.clear_stderr()
+            let rc = run_scene_cli(empty_sc, move req)
+            let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert rc == 1u8 && err_txt.contains("outside this 1-frame film")
+            assert !(std.sys.Fs.exists(out_png) ?? true)
+        }
+    }
+}
+
+test "bloodshot.cli: stills_frame_path_in preserves Windows verbatim and POSIX separators" {
+    let win = std.path.PathFlavor.Windows
+    assert stills_frame_path_in(win, "\\\\?\\C:\\out", 0, "png") == "\\\\?\\C:\\out\\f0.png"
+    assert stills_frame_path_in(win, "\\\\?\\C:\\out\\", 12, "png") == "\\\\?\\C:\\out\\f12.png"
+    assert stills_frame_path_in(win, "\\\\?\\C:\\out", 3, "exr") == "\\\\?\\C:\\out\\f3.exr"
+    assert stills_frame_path_in(win, "\\\\?\\UNC\\srv\\share\\out", 7, "png") == "\\\\?\\UNC\\srv\\share\\out\\f7.png"
+    assert stills_frame_path_in(win, "\\\\?\\UNC\\srv\\share\\out\\", 7, "exr") == "\\\\?\\UNC\\srv\\share\\out\\f7.exr"
+    assert stills_frame_path_in(win, "\\\\.\\C:\\out", 1, "png") == "\\\\.\\C:\\out\\f1.png"
+    assert stills_frame_path_in(win, "C:\\out", 2, "png") == "C:\\out\\f2.png"
+    assert stills_frame_path_in(win, "C:\\out\\", 2, "exr") == "C:\\out\\f2.exr"
+
+    let posix = std.path.PathFlavor.Posix
+    assert stills_frame_path_in(posix, "/tmp/out", 0, "png") == "/tmp/out/f0.png"
+    assert stills_frame_path_in(posix, "/tmp/out/", 4, "exr") == "/tmp/out/f4.exr"
+    assert stills_frame_path_in(posix, "out", 9, "png") == "out/f9.png"
+}
+
+test "bloodshot.cli: validate_windows_output_path rejects reserved devices and ADS" {
+    let reserved = [
+        "CON", "con", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+        "nul.png", "COM1.wav", "com9.png", "LPT1", "LPT9.glb",
+        "COM¹.png", "COM².png", "COM³.png", "LPT¹.wav", "LPT².wav", "LPT³.glb",
+        "AUX .png", "CON .png", "CON . .png", "NUL   ", "PRN..", "NUL.tar.gz",
+        "C:\\dir\\PRN.txt", "C:/dir/nul.png", "C:NUL.png",
+        "\\\\?\\C:\\dir\\NUL.png", "//?/C:/dir/NUL.png", "C:\\dir\\NUL\\",
+        "\\\\?\\UNC\\host\\share\\COM1.png", "//?/UNC/host/share/LPT1.png",
+    ]
+    for path in reserved {
+        let rejected = try { validate_windows_output_path(path)?; false } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("reserved Windows device name")
+            e => fail e
+        }
+        assert rejected
+    }
+
+    let ads = [
+        "foo.png:ads", "foo.png:stream:$$DATA", ".\\C:ads",
+        "C:\\dir\\foo.png:ads", "C:/dir/foo.wav:ads", "C:out.png:ads",
+        "\\\\?\\C:\\dir\\foo.png:ads", "\\\\.\\C:\\dir\\foo.glb:ads",
+        "//?/C:/dir/foo.png:ads", "//./C:/dir/foo.png:ads",
+        "\\\\?\\UNC\\host\\share\\foo.png:ads", "C:\\dir:ads\\out.png",
+    ]
+    for path in ads {
+        let rejected = try { validate_windows_output_path(path)?; false } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("alternate data stream")
+            e => fail e
+        }
+        assert rejected
+    }
+
+    let allowed = [
+        "", "out.png", "console.png", "null.wav", "auxiliary.glb", "printer.png",
+        "com0.png", "com10.png", "lpt0.png", "lpt10.glb", "conin.png", "conout.png",
+        "C:\\dir\\console.png", "C:\\dir\\com10.png", "C:/dir/out.png", "C:out.png",
+        "\\\\?\\C:\\dir\\out.png", "//?/C:/dir/out.png",
+        "\\\\.\\C:\\dir\\out.png", "//./C:/dir/out.png",
+        "\\\\?\\UNC\\host\\share\\out.png", "//?/UNC/host/share/out.png",
+        "C:\\", "\\\\?\\C:\\", "//?/C:/",
+    ]
+    for path in allowed {
+        validate_windows_output_path(path)?
+    }
+
+    let device_ns = [
+        "\\\\.\\NUL", "\\\\.\\PhysicalDrive0", "\\\\.\\pipe\\foo",
+        "//./PhysicalDrive0", "//./pipe/foo",
+        "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\out.png",
+        "//?/GLOBALROOT/Device/HarddiskVolume1/out.png",
+        "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}\\out.png",
+        "\\\\?\\C:stream",
+    ]
+    for path in device_ns {
+        let rejected = try { validate_windows_output_path(path)?; false } catch {
+            Error { kind: ErrorKind.Cli, detail } => detail.contains("Windows device namespace")
+            e => fail e
+        }
+        assert rejected
+    }
+}

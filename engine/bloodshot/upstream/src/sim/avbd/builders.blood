@@ -1,0 +1,393 @@
+/// Cloth body construction (`AvbdWorld.push_cloth`), border-band hem weighting,
+/// and deterministic CSR incidence / 2-ring adjacency builders for `AvbdWorld`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct AvbdEdgeRec {
+    priv a: u32
+    priv b: u32
+    priv opp: u32
+    priv area: f64
+    priv paired: bool
+}
+
+/// Insert a cloth body described by `spec` and return its handle.
+pub fn AvbdWorld.push_cloth(mut w: AvbdWorld, spec: AvbdClothSpec) -> XpbdBody {
+    let body = match spec.shape {
+        .Grid { spec: gs } => {
+            let (mesh, diag_edges) = AvbdWorld.build_grid_mesh(gs)
+            w.insert_cloth_mesh(mesh, gs.velocity, spec, diag_edges)
+        }
+        .Isotropic { spec: gs } => {
+            w.insert_cloth_mesh(isotropic_cloth_mesh(gs), gs.velocity, spec, Set.new<u64>())
+        }
+        .Mesh { mesh, vel } => {
+            w.insert_cloth_mesh(mesh, vel, spec, Set.new<u64>())
+        }
+    }
+    if spec.hem is .Some(hem) {
+        w.apply_hem(body, hem)
+    }
+    rebuild_avbd_topology(mut w)
+    if !w.mesh_colliders.is_empty() { avbdmc_reserve_scratch(mut w) }
+    body
+}
+
+priv fn AvbdWorld.build_grid_mesh(spec: ClothGridSpec) -> (Mesh3D, Set<u64>) {
+    let cols = std.num.max<u32>(spec.cols, 1u32).to_u64()
+    let rows = std.num.max<u32>(spec.rows, 1u32).to_u64()
+    let width = std.num.max<f32>(spec.width, 1.0e-4)
+    let depth = std.num.max<f32>(spec.depth, 1.0e-4)
+    let stride = cols + 1
+    let rot = spec.rotation.normalized()
+    let up = rot.rotate(v3(0.0, 1.0, 0.0))
+    let mesh = Mesh3D {}
+    for iz in 0..=rows {
+        let vf = iz.to_f32() / rows.to_f32()
+        let lz = (vf - 0.5) * depth
+        for ix in 0..=cols {
+            let uf = ix.to_f32() / cols.to_f32()
+            let lx = (uf - 0.5) * width
+            let pos = spec.center.add(rot.rotate(v3(lx, 0.0, lz)))
+            mesh.vertex(pos, up, uf, 1.0 - vf)
+        }
+    }
+    let diags = Set.new<u64>()
+    for iz in 0..rows {
+        for ix in 0..cols {
+            let i00 = iz * stride + ix
+            let i10 = i00 + 1
+            let i01 = i00 + stride
+            let i11 = i01 + 1
+            if (ix + iz) % 2 == 0 {
+                mesh.triangle(i00, i01, i11)
+                mesh.triangle(i00, i11, i10)
+                let _ = diags.insert(xpbd_edge_key(i00.to_u32(), i11.to_u32()))
+            } else {
+                mesh.triangle(i00, i01, i10)
+                mesh.triangle(i10, i01, i11)
+                let _ = diags.insert(xpbd_edge_key(i10.to_u32(), i01.to_u32()))
+            }
+        }
+    }
+    (mesh, diags)
+}
+
+priv fn AvbdWorld.push_hinge(
+    mut w: AvbdWorld, rec: AvbdEdgeRec, eopp: u32, area1: f64,
+    bend_c: f64, bend_d: f64, bend_hb: f64, yield_rad: f64, creep: f64,
+) {
+    let ra = w.pos[rec.a.to_u64()]
+    let rb = w.pos[rec.b.to_u64()]
+    let rc = w.pos[rec.opp.to_u64()]
+    let rd = w.pos[eopp.to_u64()]
+    let e2 = f64vec_len2(rb.sub(ra))
+    if !(e2 > 1.0e-14) { return }
+    let rest_angle = dihedral_angle_f64(ra, rb, rc, rd) ?? 0.0
+    let a_sum = rec.area + area1
+    let stiffness = if bend_c > 1.0e-12 && a_sum > 1.0e-14 { 3.0 * e2 / (bend_c * a_sum) } else { 0.0 }
+    let hysteresis = if bend_hb > 0.0 { bend_hb * std.f64.sqrt(e2) } else { 0.0 }
+    w.bends.push(AvbdBend {
+        a: rec.a, b: rec.b, c: rec.opp, d: eopp,
+        stiffness, damping: bend_d, hysteresis, yield_rad, creep,
+    })
+    w.bend_state.push(AvbdBendState { rest_angle, hyst_angle: rest_angle })
+}
+
+priv fn AvbdWorld.insert_cloth_mesh(
+    mut w: AvbdWorld, mesh: Mesh3D, vel: V3, spec: AvbdClothSpec, diag_edges: Set<u64>,
+) -> XpbdBody {
+    let mat = spec.material
+    let body_id = w.bodies.len().to_u32()
+    let first_v = w.pos.len().to_u32()
+    let nv = mesh.positions.len()
+    let density = std.f64.max(mat.density.to_f64(), 1.0e-4)
+    let rad = std.f64.max(mat.thickness.to_f64() * 0.5, 0.0)
+    let fric = std.f64.max(mat.friction.to_f64(), 0.0)
+    let init_vel = if vector_finite(vel) { f64vec_from_v3(vel) } else { f64vec_zero() }
+
+    let eu = if mat.stretch_compliance > 1.0e-9 { 1.0 / mat.stretch_compliance.to_f64() } else { 1.0e9 }
+    let wr = if spec.weft_ratio > 1.0e-4 && std.f32.is_finite(spec.weft_ratio) { spec.weft_ratio.to_f64() } else { 1.0 }
+    let ev = std.f64.clamp(eu * wr, 1.0e-3, 1.0e9)
+    let nu_raw = if std.f32.is_finite(spec.poisson) { std.f64.clamp(spec.poisson.to_f64(), 0.0, 0.49) } else { 0.25 }
+    let nu_uv = std.f64.min(nu_raw, std.f64.sqrt(0.85 * eu / ev))
+    let nu_vu = nu_uv * ev / eu
+    let denom = std.f64.max(1.0 - nu_uv * nu_vu, 0.1)
+    let (c11, c22, c12) = (eu / denom, ev / denom, nu_uv * ev / denom)
+    let shear_g = if mat.shear_compliance > 1.0e-9 { 1.0 / mat.shear_compliance.to_f64() } else { 1.0e6 }
+    let lock_rad = if std.f32.is_finite(spec.shear_lock_rad) { std.f64.clamp(spec.shear_lock_rad.to_f64(), 0.05, 1.45) } else { 0.65 }
+    let lock_k = if std.f32.is_finite(spec.shear_lock_stiffness) { std.f64.max(spec.shear_lock_stiffness.to_f64(), 0.0) } else { 0.0 }
+    let comp_r = if std.f32.is_finite(spec.compression_ratio) { std.f64.clamp(spec.compression_ratio.to_f64(), 0.01, 1.0) } else { 0.25 }
+    let bend_c = std.f64.max(mat.bend_compliance.to_f64(), 0.0)
+    let bend_d = std.f64.max(mat.bend_damping.to_f64(), 0.0)
+    let bend_hb = 0.5 * std.f64.max(mat.bend_hysteresis.to_f64(), 0.0)
+    let yield_rad = std.f64.max(mat.plastic_yield_rad.to_f64(), 0.0)
+    let creep = std.f64.max(mat.plastic_creep.to_f64(), 0.0)
+
+    let masses = Vec.filled<f64>(nv, 0.0)
+    let n_tri = mesh.indices.len() / 3
+    for ti in 0..n_tri {
+        let (la, lb, lc) = (mesh.indices[ti * 3].to_u64(), mesh.indices[ti * 3 + 1].to_u64(), mesh.indices[ti * 3 + 2].to_u64())
+        if la >= nv || lb >= nv || lc >= nv || la == lb || lb == lc || lc == la { continue }
+        let pa = f64vec_from_v3(mesh.positions[la])
+        let pb = f64vec_from_v3(mesh.positions[lb])
+        let pc = f64vec_from_v3(mesh.positions[lc])
+        let area = 0.5 * f64vec_len(pb.sub(pa).cross(pc.sub(pa)))
+        if area > 1.0e-12 && std.f64.is_finite(area) {
+            let m = area * density / 3.0
+            masses[la] += m; masses[lb] += m; masses[lc] += m
+        }
+    }
+
+    let nc = w.colliders.len()
+    let nm = w.mesh_colliders.len()
+    for i in 0..nv {
+        let p = if vector_finite(mesh.positions[i]) { f64vec_from_v3(mesh.positions[i]) } else { f64vec_zero() }
+        let uvi = if i < mesh.uvs.len() { mesh.uvs[i] } else { UV3D { u: 0.0, v: 0.0 } }
+        let m = if masses[i] > 1.0e-15 { masses[i] } else { 0.0 }
+        w.pos.push(p); w.vel.push(init_vel); w.prev_vel.push(init_vel)
+        w.uv.push(uvi); w.mass.push(m); w.rest_mass.push(m)
+        w.radius.push(rad); w.friction.push(fric); w.vert_body.push(body_id)
+        for _ in 0..nc { w.solid_duals.push(empty_solid_dual()) }
+        for _ in 0..nm { w.mesh_duals.push(empty_solid_dual()) }
+    }
+
+    let k_init_u = std.f64.min(c11, AVBD_K_MIN)
+    let k_init_v = std.f64.min(c22, AVBD_K_MIN)
+    let edge_map = Map.new<u64, u32>()
+    let edge_recs: Vec<AvbdEdgeRec> = []
+    for ti in 0..n_tri {
+        let (la, lb, lc) = (mesh.indices[ti * 3], mesh.indices[ti * 3 + 1], mesh.indices[ti * 3 + 2])
+        if la.to_u64() >= nv || lb.to_u64() >= nv || lc.to_u64() >= nv { continue }
+        if la == lb || lb == lc || lc == la { continue }
+        let (ga, gb, gc) = (first_v + la, first_v + lb, first_v + lc)
+        let .Some(tri) = build_cst_tri(
+            ga, gb, gc, body_id,
+            w.pos[ga.to_u64()], w.pos[gb.to_u64()], w.pos[gc.to_u64()],
+            w.uv[ga.to_u64()], w.uv[gb.to_u64()], w.uv[gc.to_u64()],
+        ) else { continue }
+        w.tris.push(tri)
+        w.tri_duals.push(AvbdTriDual { k_u: k_init_u, lam_u: 0.0, k_v: k_init_v, lam_v: 0.0 })
+        let es: [(u32, u32, u32, u32, u32); 3] = [
+            (ga, gb, gc, la, lb), (gb, gc, ga, lb, lc), (gc, ga, gb, lc, la),
+        ]
+        for (eu_i, ev_i, eopp, lu, lv) in es {
+            let key = xpbd_edge_key(eu_i, ev_i)
+            match edge_map.lookup(key) {
+                .None => {
+                    let rest = f64vec_len(w.pos[eu_i.to_u64()].sub(w.pos[ev_i.to_u64()]))
+                    if rest > 1.0e-9 && std.f64.is_finite(rest) {
+                        w.edges.push(AvbdEdge { a: eu_i, b: ev_i, rest_len: rest })
+                        w.edge_is_yarn.push(!diag_edges.contains(xpbd_edge_key(lu, lv)))
+                    }
+                    let idx = edge_recs.len().to_u32()
+                    edge_recs.push(AvbdEdgeRec { a: eu_i, b: ev_i, opp: eopp, area: tri.area, paired: false })
+                    edge_map.insert(key, idx)
+                }
+                .Some(idx) => {
+                    let ri = idx.to_u64()
+                    let rec = edge_recs[ri]
+                    if !rec.paired && rec.opp != eopp {
+                        edge_recs[ri].paired = true
+                        w.push_hinge(rec, eopp, tri.area, bend_c, bend_d, bend_hb, yield_rad, creep)
+                    }
+                }
+            }
+        }
+    }
+
+    let gravity_mag = f64vec_len(f64vec_from_v3(w.cfg.gravity))
+    w.membranes.push(AvbdMembrane {
+        c11, c22, c12, shear_g,
+        shear_lock_rad: lock_rad, shear_lock_k: lock_k,
+        comp_ratio: comp_r,
+        stretch_damp: std.f64.max(mat.stretch_damping.to_f64(), 0.0),
+    })
+    w.crimps.push(build_avbd_crimp(spec, c11, c22, bend_c, density, gravity_mag))
+    w.bodies.push(AvbdBodyMeta {
+        first_vertex: first_v, vertex_count: nv.to_u32(),
+        shear_damp: std.f64.max(mat.shear_damping.to_f64(), 0.0),
+        drag: std.f64.max(mat.drag.to_f64(), 0.0),
+        lift: std.f64.max(mat.lift.to_f64(), 0.0),
+    })
+    w.topo_dirty = true
+    XpbdBody { id: body_id, first_vertex: first_v, vertex_count: nv.to_u32() }
+}
+
+/// Deterministic shortest edge-path distance from open boundary vertices, pruned at `max_d`.
+priv fn AvbdWorld.boundary_distances(w: AvbdWorld, body: XpbdBody, max_d: f64) -> Vec<f64> {
+    let first = body.first_vertex.to_u64()
+    let nv = body.vertex_count.to_u64()
+    let dist = Vec.filled<f64>(nv, max_d + 1.0)
+    let directed = Set.new<u64>()
+    let deg = Vec.filled<u64>(nv, 0)
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        if t.body != body.id { continue }
+        let (a, b, c) = (t.a - body.first_vertex, t.b - body.first_vertex, t.c - body.first_vertex)
+        let _ = directed.insert((a.to_u64() << 32) | b.to_u64())
+        let _ = directed.insert((b.to_u64() << 32) | c.to_u64())
+        let _ = directed.insert((c.to_u64() << 32) | a.to_u64())
+        deg[a.to_u64()] += 2; deg[b.to_u64()] += 2; deg[c.to_u64()] += 2
+    }
+    let off = Vec.filled<u64>(nv + 1, 0)
+    for i in 0..nv { off[i + 1] = off[i] + deg[i] }
+    let cur = off.clone()
+    let nbr = Vec.filled<u32>(off[nv], 0u32)
+    let is_bnd = Vec.filled<bool>(nv, false)
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        if t.body != body.id { continue }
+        let (a, b, c) = (t.a - body.first_vertex, t.b - body.first_vertex, t.c - body.first_vertex)
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if !directed.contains((v.to_u64() << 32) | u.to_u64()) {
+                is_bnd[u.to_u64()] = true; is_bnd[v.to_u64()] = true
+            }
+            nbr[cur[u.to_u64()]] = v; cur[u.to_u64()] += 1
+            nbr[cur[v.to_u64()]] = u; cur[v.to_u64()] += 1
+        }
+    }
+    let queue: Vec<u32> = []
+    let in_q = Vec.filled<bool>(nv, false)
+    for i in 0..nv {
+        if is_bnd[i] { dist[i] = 0.0; in_q[i] = true; queue.push(i.to_u32()) }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head].to_u64()
+        head += 1
+        in_q[u] = false
+        let du = dist[u]
+        if du >= max_d { continue }
+        let pu = w.pos[first + u]
+        for k in off[u]..off[u + 1] {
+            let v = nbr[k].to_u64()
+            let nd = du + f64vec_len(w.pos[first + v].sub(pu))
+            if nd <= max_d && nd + 1.0e-12 < dist[v] {
+                dist[v] = nd
+                if !in_q[v] { in_q[v] = true; queue.push(v.to_u32()) }
+            }
+        }
+    }
+    dist
+}
+
+priv fn AvbdWorld.apply_hem(mut w: AvbdWorld, body: XpbdBody, spec: ClothHemSpec) {
+    if !std.f32.is_finite(spec.width) || !(spec.width > 0.0) { return }
+    let valid_mass = std.f32.is_finite(spec.mass_scale) && spec.mass_scale > 0.0
+    let valid_bend = std.f32.is_finite(spec.bend_scale) && spec.bend_scale > 0.0
+    if !valid_mass && !valid_bend { return }
+    let first = body.first_vertex.to_u64()
+    let nv = body.vertex_count.to_u64()
+    if nv == 0 || first + nv > w.pos.len() { return }
+    let max_d = spec.width.to_f64()
+    let dist = w.boundary_distances(body, max_d)
+    if valid_mass {
+        let ms = spec.mass_scale.to_f64()
+        for li in 0..nv {
+            if dist[li] > max_d { continue }
+            let gi = first + li
+            w.rest_mass[gi] *= ms
+            if w.mass[gi] > 0.0 { w.mass[gi] *= ms }
+        }
+    }
+    if valid_bend {
+        let inv_bs = 1.0 / spec.bend_scale.to_f64()
+        let hi = first + nv
+        for bi in 0..w.bends.len() {
+            let b = w.bends[bi]
+            let (ia, ib) = (b.a.to_u64(), b.b.to_u64())
+            if ia < first || ia >= hi || ib < first || ib >= hi { continue }
+            if dist[ia - first] <= max_d && dist[ib - first] <= max_d {
+                w.bends[bi].stiffness = b.stiffness * inv_bs
+            }
+        }
+    }
+}
+
+/// Rebuild deterministic vertex->triangle, vertex->bend, and 2-ring adjacency CSRs.
+priv fn rebuild_avbd_topology(mut w: AvbdWorld) {
+    let (np, nt, nb) = (w.pos.len(), w.tris.len(), w.bends.len())
+    let vt_off = Vec.filled<u32>(np + 1, 0u32)
+    for ti in 0..nt {
+        let t = w.tris[ti]
+        vt_off[t.a.to_u64() + 1] += 1u32
+        vt_off[t.b.to_u64() + 1] += 1u32
+        vt_off[t.c.to_u64() + 1] += 1u32
+    }
+    for i in 0..np { vt_off[i + 1] += vt_off[i] }
+    let vt_cur = vt_off.clone()
+    let vt_items = Vec.filled<AvbdInc>(nt * 3, AvbdInc { elem: 0u32, slot: 0u32 })
+    for ti in 0..nt {
+        let t = w.tris[ti]
+        let tu = ti.to_u32()
+        for (vi, sl) in [(t.a.to_u64(), 0u32), (t.b.to_u64(), 1u32), (t.c.to_u64(), 2u32)] {
+            vt_items[vt_cur[vi].to_u64()] = AvbdInc { elem: tu, slot: sl }
+            vt_cur[vi] += 1u32
+        }
+    }
+    w.vtri_offsets = move vt_off
+    w.vtri_items = move vt_items
+
+    let vb_off = Vec.filled<u32>(np + 1, 0u32)
+    for bi in 0..nb {
+        let b = w.bends[bi]
+        vb_off[b.a.to_u64() + 1] += 1u32; vb_off[b.b.to_u64() + 1] += 1u32
+        vb_off[b.c.to_u64() + 1] += 1u32; vb_off[b.d.to_u64() + 1] += 1u32
+    }
+    for i in 0..np { vb_off[i + 1] += vb_off[i] }
+    let vb_cur = vb_off.clone()
+    let vb_items = Vec.filled<AvbdInc>(nb * 4, AvbdInc { elem: 0u32, slot: 0u32 })
+    for bi in 0..nb {
+        let b = w.bends[bi]
+        let bu = bi.to_u32()
+        for (vi, sl) in [(b.a.to_u64(), 0u32), (b.b.to_u64(), 1u32), (b.c.to_u64(), 2u32), (b.d.to_u64(), 3u32)] {
+            vb_items[vb_cur[vi].to_u64()] = AvbdInc { elem: bu, slot: sl }
+            vb_cur[vi] += 1u32
+        }
+    }
+    w.vbend_offsets = move vb_off
+    w.vbend_items = move vb_items
+
+    if w.cfg.self_collision && np > 0 {
+        let r1_off = Vec.filled<u32>(np + 1, 0u32)
+        for ei in 0..w.edges.len() {
+            let e = w.edges[ei]
+            r1_off[e.a.to_u64() + 1] += 1u32; r1_off[e.b.to_u64() + 1] += 1u32
+        }
+        for i in 0..np { r1_off[i + 1] += r1_off[i] }
+        let r1_cur = r1_off.clone()
+        let r1 = Vec.filled<u32>(w.edges.len() * 2, 0u32)
+        for ei in 0..w.edges.len() {
+            let e = w.edges[ei]
+            let (ia, ib) = (e.a.to_u64(), e.b.to_u64())
+            r1[r1_cur[ia].to_u64()] = e.b; r1_cur[ia] += 1u32
+            r1[r1_cur[ib].to_u64()] = e.a; r1_cur[ib] += 1u32
+        }
+        let stamp = Vec.filled<u32>(np, 0u32)
+        let adj_off = Vec.filled<u32>(np + 1, 0u32)
+        let adj: Vec<u32> = []
+        for i in 0..np {
+            let tag = (i + 1).to_u32()
+            stamp[i] = tag
+            for k1 in r1_off[i].to_u64()..r1_off[i + 1].to_u64() {
+                let n1 = r1[k1].to_u64()
+                if stamp[n1] != tag { stamp[n1] = tag; adj.push(n1.to_u32()) }
+                for k2 in r1_off[n1].to_u64()..r1_off[n1 + 1].to_u64() {
+                    let n2 = r1[k2].to_u64()
+                    if stamp[n2] != tag { stamp[n2] = tag; adj.push(n2.to_u32()) }
+                }
+            }
+            adj_off[i + 1] = adj.len().to_u32()
+        }
+        w.adj_offsets = move adj_off
+        w.adj_items = move adj
+        if w.self_duals.is_empty() {
+            w.self_duals = Vec.with_capacity<AvbdTriSolidEntry>(np * 4)
+        }
+    } else {
+        w.adj_offsets = []
+        w.adj_items = []
+    }
+    w.topo_dirty = false
+}

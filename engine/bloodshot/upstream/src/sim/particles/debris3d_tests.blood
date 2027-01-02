@@ -1,0 +1,396 @@
+/// Hermetic unit tests for `src/sim/particles/debris3d.blood`.
+namespace bloodshot
+
+priv fn check_debris_mesh(m: Mesh3D) {
+    let nv = m.positions.len()
+    assert nv > 0 && m.normals.len() == nv && m.uvs.len() == nv
+    assert m.indices.len() > 0 && m.indices.len() % 3 == 0
+    for i in 0..nv {
+        let p = m.positions[i]; let n = m.normals[i]
+        assert std.f32.is_finite(p.x) && std.f32.is_finite(p.y) && std.f32.is_finite(p.z)
+        let nl = n.length()
+        assert std.f32.is_finite(nl) && std.f32.abs(nl - 1.0) < 1.0e-3
+    }
+    for ix in m.indices.view_of() { assert ix.to_u64() < nv }
+}
+
+test "bloodshot.particles: 10k DebrisCloud3D keeps fixed topology, power-law sizes and determinism" {
+    let em = [
+        DebrisEmitter {
+            shape: .GlassFlake, count: 6000, origin: v3(0.0, 1.4, 0.0),
+            box_half: v3(0.3, 0.05, 0.1), direction: v3(0.4, 0.6, 0.7),
+            spread_rad: 1.1, speed_min: 1.5, speed_max: 11.0,
+            born_t: 0.1, life_min: 1.5, life_max: 3.0,
+            size_min: 0.001, size_max: 0.020, size_power: 3.5,
+            spin_max: 45.0, drag_quad: 0.4, flutter: 0.3, seed: 11,
+        },
+        DebrisEmitter {
+            shape: .GlassCube, count: 2000, origin: v3(0.0, 1.2, 0.0),
+            born_t: 0.1, speed_min: 1.0, speed_max: 6.0, seed: 22,
+        },
+        DebrisEmitter {
+            shape: .DirtClod, count: 2000, origin: v3(0.0, 0.4, 0.0),
+            born_t: 0.1, emit_duration: 0.25, speed_min: 2.0, speed_max: 7.0, seed: 33,
+        },
+    ]
+    let cloud = DebrisCloud3D.new(em, DebrisWorld {
+        ground_y: .Some(0.0), wind: v3(1.5, 0.0, 0.0), curl_strength: 0.8,
+        restitution: 0.3, friction: 0.5,
+    })
+    assert cloud.count == 10_000
+    // Power-law check on the 6,000 GlassFlake particles: most are tiny (< 4 mm).
+    let tiny: u64 = 0
+    let large: u64 = 0
+    for i in 0u64..6000u64 {
+        let st = cloud.sample_state(i, 0.0)
+        assert !st.alive
+        if st.size < 0.004 { tiny += 1 }
+        if st.size > 0.012 { large += 1 }
+    }
+    assert tiny > 3000 && large > 50 && tiny > large * 3
+
+    let opts = DebrisBakeOptions { max_shutter_spin_rad: 0.45 }
+    let unborn = cloud.bake_shutter(0.0, 0.008, opts)
+    let alive_a = cloud.bake_shutter(0.35, 0.358, opts)
+    let alive_b = cloud.bake_shutter(0.35, 0.358, opts)
+    let pose = cloud.bake_pose(0.35, opts)
+    // 6000*18 + 2000*24 + 2000*24 = 204,000 verts <= 524,288 refit cap -> 1 batch.
+    assert unborn.len() == 1 && alive_a.len() == 1 && pose.len() == 1
+    assert unborn[0].alive_count == 0 && alive_a[0].alive_count > 9000
+    assert unborn[0].open.positions.len() == 204_000
+    assert alive_a[0].open.positions.len() == 204_000
+    assert alive_a[0].close.positions.len() == 204_000
+    assert pose[0].positions.len() == 204_000
+    assert unborn[0].open.indices.len() == alive_a[0].open.indices.len()
+    check_debris_mesh(alive_a[0].open)
+    check_debris_mesh(alive_a[0].close)
+    // Bit-exact determinism.
+    for i in 0u64..204_000u64 {
+        assert alive_a[0].open.positions[i].x.to_bits() == alive_b[0].open.positions[i].x.to_bits()
+        assert alive_a[0].close.positions[i].y.to_bits() == alive_b[0].close.positions[i].y.to_bits()
+    }
+}
+
+test "bloodshot.particles: debris bounces and settles on ground, heightfield and OBB deflector" {
+    // Sloped heightfield: y = 0.5 + 0.1 * x on [-5, 5] x [-5, 5].
+    let hf = DebrisHeightfield {
+        origin_x: -5.0, origin_z: -5.0, size_x: 10.0, size_z: 10.0,
+        nx: 2u32, nz: 2u32, heights: [0.0, 1.0, 0.0, 1.0], fallback_y: 0.0,
+    }
+    let em = [DebrisEmitter {
+        shape: .GlassCube, count: 40, origin: v3(0.0, 1.6, 0.0),
+        direction: v3(0.0, -1.0, 0.0), spread_rad: 0.4, speed_min: 1.0, speed_max: 2.5,
+        born_t: 0.0, life_min: 1.0, life_max: 1.2, size_min: 0.006, size_max: 0.01,
+        stay_settled: true, seed: 55,
+    }]
+    let cloud = DebrisCloud3D.new(em, DebrisWorld {
+        heightfield: .Some(move hf), restitution: 0.25, friction: 0.65, settle_speed: 0.25,
+    })
+    let settled: u64 = 0
+    for i in 0u64..40u64 {
+        let st = cloud.sample_state(i, 3.5)
+        let expected_y = 0.5 + 0.1 * std.num.clamp<f32>(st.position.x, -5.0, 5.0)
+        assert st.position.y >= expected_y - 1.0e-4
+        if st.settled {
+            settled += 1
+            // stay_settled keeps grounded glass visible past life_max (1.2 s).
+            assert st.alive && st.velocity.length() == 0.0
+        }
+    }
+    assert settled >= 35
+
+    // OBB deflector (e.g. cruiser roof at y = 1.0, half.y = 0.1 -> top at 1.1).
+    let roof = DebrisBox { pose: Transform3D.at(v3(0.0, 1.0, 0.0)), half: v3(2.0, 0.1, 2.0), restitution: 0.5 }
+    let drop = DebrisCloud3D.new([DebrisEmitter {
+        shape: .GlassFlake, count: 8, origin: v3(0.0, 1.5, 0.0),
+        direction: v3(0.0, -1.0, 0.0), spread_rad: 0.05, speed_min: 2.0, speed_max: 2.0,
+        flutter: 0.0, drag_quad: 0.0, seed: 9,
+    }], DebrisWorld { ground_y: .Some(0.0), deflectors: [roof], step_s: 0.008 })
+    for i in 0u64..8u64 {
+        let st = drop.sample_state(i, 0.35)
+        assert st.position.y >= 1.09
+    }
+}
+
+test "bloodshot.particles: SparkStreak aligns with velocity, min_angular_rad, chunking and DynamicMesh3D" {
+    let sparks = DebrisCloud3D.new([DebrisEmitter {
+        shape: .SparkStreak, count: 1, origin: v3(0.0, 2.0, 0.0),
+        direction: v3(1.0, 0.0, 0.0), spread_rad: 0.0, speed_min: 20.0, speed_max: 20.0,
+        size_min: 0.002, size_max: 0.002, drag_quad: 0.0, flutter: 0.0,
+        streak_time: 0.02, stay_settled: false, seed: 3,
+    }], DebrisWorld { gravity: v3(0.0, 0.0, 0.0), ground_y: .None })
+    let m = sparks.bake_pose(0.05, DebrisBakeOptions {})
+    assert m.len() == 1 && m[0].positions.len() == 6
+    let head = m[0].positions[0]
+    let tail = m[0].positions[1]
+    let axis = head.sub(tail)
+    assert std.f32.abs(axis.length() - 0.4) < 1.0e-3
+    assert axis.unit().x > 0.9999
+
+    // Camera-aware minimum angular size expands tiny 1 mm spark width at 10 m.
+    let wide = sparks.bake_pose(0.05, DebrisBakeOptions {
+        camera_pos: .Some(v3(1.0, 2.0, 10.0)), min_angular_rad: 0.002,
+    })
+    let w_raw = m[0].positions[2].sub(m[0].positions[4]).length()
+    let w_cam = wide[0].positions[2].sub(wide[0].positions[4]).length()
+    assert w_cam > w_raw * 5.0
+
+    // Auto-chunking + DynamicMesh3D 2-pose PatchSource integration.
+    let small = DebrisCloud3D.new([DebrisEmitter {
+        shape: .GlassFlake, count: 10, origin: v3(0.0, 1.0, 0.0), seed: 7,
+    }], DebrisWorld {})
+    let chunks = small.bake_shutter(0.05, 0.058, DebrisBakeOptions { max_verts: 72, max_tris: 24 })
+    // 10 flakes * 18 verts = 180 verts; 72 verts/chunk = 4 flakes -> [4, 4, 2] = 3 chunks.
+    assert chunks.len() == 3
+    assert chunks[0].particle_count == 4 && chunks[1].particle_count == 4 && chunks[2].particle_count == 2
+    let g = Geometry3D {}
+    let dyn = g.add_dynamic_mesh(chunks[0].open.clone(), true)?
+    let sc = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 1.0, 4.0), target: v3(0.0, 1.0, 0.0), focus_distance: 4.0, fov_y_deg: 40.0 }
+    sc.begin(cam, Trace3D {})
+    sc.dynamic_shutter_instance(
+        dyn, chunks[0],
+        DynamicShutterSpec { open_ns: chunks[0].t_open_ns, close_ns: chunks[0].t_close_ns },
+        Material3D {},
+    )
+    sc.seal_patch(g)
+    sc.patch.check()?
+
+    // Spin-delta clamping prevents fast-spinning flakes from inverting at shutter midpoint.
+    let spinner = DebrisCloud3D.new([DebrisEmitter {
+        shape: .GlassFlake, count: 1, origin: v3(0.0, 2.0, 0.0),
+        speed_min: 0.0, speed_max: 0.0, size_min: 0.02, size_max: 0.02,
+        spin_max: 400.0, drag_quad: 0.0, flutter: 0.0, seed: 19,
+    }], DebrisWorld { gravity: v3(0.0, 0.0, 0.0), ground_y: .None })
+    let sb = spinner.bake_shutter(0.0, 0.02, DebrisBakeOptions { max_shutter_spin_rad: 0.45 })
+    let p_open = sb[0].open.positions[1].sub(v3(0.0, 2.0, 0.0))
+    let p_close = sb[0].close.positions[1].sub(v3(0.0, 2.0, 0.0))
+    let cos_ang = p_open.unit().dot(p_close.unit())
+    assert cos_ang >= std.f32.cos(0.46)
+}
+
+test "bloodshot.debris: MetalScrap emits bent, thick, flat-creased fixed-topology shards" {
+    let cloud = DebrisCloud3D.new([DebrisEmitter {
+        shape: .MetalScrap, count: 6, origin: v3(0.0, 2.0, 0.0),
+        speed_min: 1.0, speed_max: 3.0, size_min: 0.08, size_max: 0.16,
+        born_t: 0.1, life_min: 2.0, life_max: 2.0, seed: 42,
+    }], DebrisWorld { gravity: v3(0.0, 0.0, 0.0), ground_y: .None })
+    // Unborn (collapsed) and live poses share identical 40-vert / 20-tri topology per shard.
+    let pre = cloud.bake_pose(0.0, DebrisBakeOptions {})
+    let live = cloud.bake_pose(0.2, DebrisBakeOptions {})
+    assert pre.len() == 1 && live.len() == 1
+    assert pre[0].positions.len() == 240 && pre[0].indices.len() == 360
+    assert live[0].positions.len() == 240 && live[0].indices.len() == 360
+    for i in 0..pre[0].indices.len() { assert pre[0].indices[i] == live[0].indices[i] }
+    for n in live[0].normals.view_of() {
+        assert std.f32.abs(n.length() - 1.0) < 1.0e-4
+    }
+    // First shard's two top wings (quads 0 and 1) have a real crease angle, and
+    // top/bottom wings (quads 0 and 2) face opposite directions.
+    let n_top_l = live[0].normals[0]
+    let n_top_r = live[0].normals[4]
+    let n_bot_l = live[0].normals[8]
+    assert n_top_l.dot(n_top_r) < 0.96
+    assert n_top_l.dot(n_bot_l) < -0.95
+    // Minimum chunk clamp fits at least one MetalScrap shard cleanly.
+    let tiny = cloud.bake_shutter(0.2, 0.21, DebrisBakeOptions { max_verts: 1, max_tris: 1 })
+    assert tiny.len() == 6
+    for ch in tiny.view_of() { assert ch.open.positions.len() == 40 && ch.open.indices.len() == 60 }
+}
+
+test "bloodshot.debris: exclude_boxes suppresses particles and spark streaks inside a cabin" {
+    let cabin = DebrisBox { pose: Transform3D.at(v3(0.0, 1.0, 0.0)), half: v3(0.8, 0.6, 1.2) }
+    let collapse = v3(0.0, -50.0, 0.0)
+    let cloud = DebrisCloud3D.new([
+        DebrisEmitter {
+            shape: .GlassCube, count: 1, origin: v3(0.0, 1.0, 0.0),
+            speed_min: 0.0, speed_max: 0.0, size_min: 0.02, size_max: 0.02, seed: 1,
+        },
+        DebrisEmitter {
+            shape: .GlassCube, count: 1, origin: v3(3.0, 1.0, 0.0),
+            speed_min: 0.0, speed_max: 0.0, size_min: 0.02, size_max: 0.02, seed: 2,
+        },
+        // Fast spark whose center is just outside the cabin (+X = 0.95) while its tail reaches inside.
+        DebrisEmitter {
+            shape: .SparkStreak, count: 1, origin: v3(0.95, 1.0, 0.0),
+            direction: v3(1.0, 0.0, 0.0), spread_rad: 0.0, speed_min: 20.0, speed_max: 20.0,
+            size_min: 0.004, size_max: 0.004, streak_time: 0.03, drag_quad: 0.0, flutter: 0.0, seed: 3,
+        },
+    ], DebrisWorld { gravity: v3(0.0, 0.0, 0.0), ground_y: .None, exclude_boxes: [cabin] })
+    assert !cloud.sample_state(0, 0.0).alive
+    assert cloud.sample_state(1, 0.0).alive
+    assert !cloud.sample_state(2, 0.0).alive
+    let batches = cloud.bake_shutter(0.0, 0.005, DebrisBakeOptions { collapse_at: collapse })
+    assert batches.len() == 1 && batches[0].alive_count == 1
+    // First particle (verts 0..24) is collapsed to collapse_at; second (24..48) stays near x = 3.
+    for i in 0u64..24u64 {
+        assert batches[0].open.positions[i].sub(collapse).length() < 1.0e-5
+    }
+    assert std.f32.abs(batches[0].open.positions[24].x - 3.0) < 0.1
+}
+
+test "bloodshot.particles: bake_shutter open and close match bake_pose on 0-anchored step_s grid" {
+    let cloud = DebrisCloud3D.new([
+        DebrisEmitter {
+            shape: .GlassFlake, count: 64, origin: v3(0.0, 0.6, 0.0),
+            direction: v3(0.3, -0.5, 0.4), spread_rad: 1.2,
+            speed_min: 1.0, speed_max: 8.0, born_t: 0.0, emit_duration: 0.05,
+            life_min: 2.0, life_max: 3.0, size_min: 0.005, size_max: 0.02,
+            spin_max: 6.0, drag_quad: 0.6, flutter: 0.5, seed: 77,
+        },
+    ], DebrisWorld {
+        ground_y: .Some(0.0), wind: v3(2.0, 0.0, -0.5), curl_strength: 1.2,
+        restitution: 0.4, friction: 0.5, step_s: 0.01,
+    })
+    // Pick t0 and t1 strictly off the 0.01 s step grid, spanning multiple grid boundaries.
+    let t0 = 0.213f32
+    let t1 = 0.237f32
+    let opts = DebrisBakeOptions { max_shutter_spin_rad: 10.0 }
+    let sh = cloud.bake_shutter(t0, t1, opts)
+    let p0 = cloud.bake_pose(t0, opts)
+    let p1 = cloud.bake_pose(t1, opts)
+    assert sh.len() == 1 && p0.len() == 1 && p1.len() == 1
+    let nv = sh[0].close.positions.len()
+    assert nv == p0[0].positions.len() && nv == p1[0].positions.len()
+    for i in 0..nv {
+        assert sh[0].open.positions[i].x.to_bits() == p0[0].positions[i].x.to_bits()
+        assert sh[0].open.positions[i].y.to_bits() == p0[0].positions[i].y.to_bits()
+        assert sh[0].open.positions[i].z.to_bits() == p0[0].positions[i].z.to_bits()
+        assert sh[0].close.positions[i].x.to_bits() == p1[0].positions[i].x.to_bits()
+        assert sh[0].close.positions[i].y.to_bits() == p1[0].positions[i].y.to_bits()
+        assert sh[0].close.positions[i].z.to_bits() == p1[0].positions[i].z.to_bits()
+    }
+}
+
+priv fn assert_debris_state_bits(a: DebrisState, b: DebrisState) {
+    assert a.position.x.to_bits() == b.position.x.to_bits()
+    assert a.position.y.to_bits() == b.position.y.to_bits()
+    assert a.position.z.to_bits() == b.position.z.to_bits()
+    assert a.velocity.x.to_bits() == b.velocity.x.to_bits()
+    assert a.velocity.y.to_bits() == b.velocity.y.to_bits()
+    assert a.velocity.z.to_bits() == b.velocity.z.to_bits()
+    assert a.size.to_bits() == b.size.to_bits()
+    assert a.alive == b.alive && a.settled == b.settled
+}
+
+priv fn checkpoint_test_cloud() -> DebrisCloud3D {
+    let hf = DebrisHeightfield {
+        origin_x: -6.0, origin_z: -6.0, size_x: 12.0, size_z: 12.0,
+        nx: 2u32, nz: 2u32, heights: [0.0, 0.6, 0.2, 0.8], fallback_y: 0.0,
+    }
+    let box = DebrisBox { pose: Transform3D.at(v3(0.4, 1.0, 0.2)), half: v3(0.3, 0.3, 0.3), restitution: 0.45 }
+    DebrisCloud3D.new([
+        DebrisEmitter {
+            shape: .GlassFlake, count: 24, origin: v3(0.0, 2.2, 0.0),
+            direction: v3(0.3, 0.7, 0.4), spread_rad: 1.1,
+            speed_min: 1.5, speed_max: 9.0, born_t: 0.0, emit_duration: 0.0,
+            life_min: 1.5, life_max: 3.5, spin_max: 12.0, drag_quad: 0.5, flutter: 0.4, seed: 91,
+        },
+        DebrisEmitter {
+            shape: .SparkStreak, count: 16, origin: v3(-0.2, 1.8, 0.1),
+            direction: v3(-0.2, 0.6, 0.5), spread_rad: 0.9,
+            speed_min: 2.0, speed_max: 10.0, born_t: 0.07, emit_duration: 0.6,
+            life_min: 1.0, life_max: 3.0, spin_max: 8.0, drag_quad: 0.25, flutter: 0.0, seed: 92,
+        },
+    ], DebrisWorld {
+        heightfield: .Some(move hf), deflectors: [box],
+        wind: v3(1.8, 0.0, -0.7), curl_strength: 1.4, curl_freq: 1.6,
+        restitution: 0.38, friction: 0.48, step_s: 0.016666668, max_duration_s: 4.0,
+    })
+}
+
+test "bloodshot.particles: DebrisCloud3D checkpoints are 0-bit identical across sequential, reverse, cold-seek and t=0" {
+    let cloud = checkpoint_test_cloud()
+    assert cloud.ckpt.slots > 0 && cloud.ckpt.stride >= DEBRIS_CKPT_BASE_STRIDE
+    assert cloud.ckpt.bodies.len() == cloud.count * cloud.ckpt.slots
+    assert cloud.ckpt.bodies.len() <= DEBRIS_CKPT_MAX_BODIES
+
+    // 40 sample times covering pre-birth, exact checkpoint multiples, off-grid tails, and past-horizon clamp.
+    let times: Vec<f32> = []
+    for f in 0u64..36u64 {
+        times.push(f.to_f32() * 0.113f32)
+    }
+    times.push(0.016666668f32 * 8.0f32)
+    times.push(0.016666668f32 * 16.0f32)
+    times.push(4.0f32)
+    times.push(5.5f32)
+
+    let nt = times.len()
+    let seq: Vec<DebrisState> = Vec.with_capacity(nt * cloud.count)
+    for ti in 0..nt {
+        let t = times[ti]
+        for i in 0..cloud.count {
+            let st = cloud.sample_state(i, t)
+            let direct = debris_sample_from_zero(cloud, i, t)
+            assert_debris_state_bits(st, direct)
+            seq.push(st)
+        }
+    }
+
+    // Reverse sweep on the same cloud.
+    for rev in 0..nt {
+        let ti = nt - 1 - rev
+        let t = times[ti]
+        for i in 0..cloud.count {
+            assert_debris_state_bits(cloud.sample_state(i, t), seq[ti * cloud.count + i])
+        }
+    }
+
+    // Cold-seek on a freshly constructed cloud at non-monotonic indices.
+    let cold = checkpoint_test_cloud()
+    let picks = [39u64, 17u64, 0u64, 37u64, 29u64, 3u64, 36u64, 38u64]
+    for ti in picks {
+        let t = times[ti]
+        for i in 0..cold.count {
+            assert_debris_state_bits(cold.sample_state(i, t), seq[ti * cloud.count + i])
+        }
+    }
+
+    // Wide shutter spanning >2 checkpoint strides while all particles are alive
+    // (born <= 0.67 s, earliest expiry >= 1.07 s) matches standalone bake_pose bit-for-bit.
+    let opts = DebrisBakeOptions { max_shutter_spin_rad: 100.0 }
+    let t0 = 0.703f32
+    let t1 = 1.053f32
+    let sh = cold.bake_shutter(t0, t1, opts)
+    let p0 = cloud.bake_pose(t0, opts)
+    let p1 = cloud.bake_pose(t1, opts)
+    assert sh.len() == 1 && p0.len() == 1 && p1.len() == 1
+    for i in 0..sh[0].open.positions.len() {
+        assert sh[0].open.positions[i].x.to_bits() == p0[0].positions[i].x.to_bits()
+        assert sh[0].open.positions[i].y.to_bits() == p0[0].positions[i].y.to_bits()
+        assert sh[0].open.positions[i].z.to_bits() == p0[0].positions[i].z.to_bits()
+        assert sh[0].close.positions[i].x.to_bits() == p1[0].positions[i].x.to_bits()
+        assert sh[0].close.positions[i].y.to_bits() == p1[0].positions[i].y.to_bits()
+        assert sh[0].close.positions[i].z.to_bits() == p1[0].positions[i].z.to_bits()
+    }
+
+    // Huge and zero max_duration_s stay bounded without overflowing checkpoint slots.
+    let huge = DebrisCloud3D.new(
+        [DebrisEmitter { count: 2, seed: 7 }],
+        DebrisWorld { step_s: 0.002, max_duration_s: 1.0e6 },
+    )
+    assert huge.ckpt.slots <= DEBRIS_CKPT_MAX_SLOTS
+    assert huge.ckpt.slots * huge.ckpt.stride <= DEBRIS_CKPT_MAX_STEPS
+    let zero = DebrisCloud3D.new(
+        [DebrisEmitter { count: 2, seed: 8 }],
+        DebrisWorld { max_duration_s: 0.0 },
+    )
+    assert zero.ckpt.slots == 0 && zero.ckpt.bodies.is_empty()
+}
+
+test "bloodshot.particles: debris_quat_clamp_delta preserves 180-degree boundary axis" {
+    // Near a 180-degree shutter delta, the grouped dot product `a.w * b.w - a.v.dot(b.v)`
+    // rounds to -1.4901161e-8 (whereas successive subtractions in RigidQuat.mul round to
+    // +2.9802322e-8), keeping the `dq.w < 0` hemisphere flip and clamped rotation direction.
+    let q_open = RigidQuat { x: 0.5, y: 0.5, z: 0.5, w: 0.5 }
+    let a = -0.6966035962104797f32
+    let b = 0.12142249941825867f32
+    let q_close = RigidQuat { x: a, y: b, z: -a, w: -b }
+    let clamped = debris_quat_clamp_delta(q_open, q_close, 0.45)
+    let delta = clamped.mul(q_open.conjugate()).normalized()
+    let sign = if delta.w < 0.0 { -1.0f32 } else { 1.0f32 }
+    assert std.f32.abs(delta.x) < 1.0e-5
+    assert delta.y * sign > 0.12 && delta.y * sign < 0.14
+    assert delta.z * sign < -0.17 && delta.z * sign > -0.19
+    assert std.f32.abs(delta.w * sign - std.f32.cos(0.225)) < 1.0e-5
+}

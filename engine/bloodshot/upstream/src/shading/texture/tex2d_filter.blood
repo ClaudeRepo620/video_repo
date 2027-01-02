@@ -1,0 +1,621 @@
+/// Pure-Blood, deterministic 2D image filters for `Field2D` and `Color2D`:
+/// separable and pyramid-accelerated Gaussian blur, 2D convolution +
+/// directional `line_kernel`, resampling (`Nearest`,
+/// `Bilinear`, `Bicubic`, exact separable `Area`), `unsharp_ratio`, height-to-
+/// slope/normal conversion, and multiscale pull-push `inpaint_pyramid`.
+///
+/// For `sigma <= 8.0`, `blur_gaussian` runs an exact separable 1D kernel
+/// (`radius = ceil(3 * sigma)`, at most 49 taps). For `sigma > 8.0`, it
+/// downsamples via exact `Area` averaging (2x/4x/8x/...) until the effective
+/// coarse sigma is `<= 8.0` (or the axis reaches 1 px), compensates for the
+/// box/bilinear variance, runs the separable blur, and bilinearly upsamples
+/// with `wrap` preserved — keeping large blurs (e.g. `sigma = 46` at
+/// `2048 x 3072`) fast, non-negative, and energy-conserving.
+namespace bloodshot
+
+priv const TEX2D_GAUSS_DIRECT_MAX: f32 = 8.0f32
+priv const TEX2D_BILATERAL_MAX_R: u64 = 16u64
+
+// ── Resizing ─────────────────────────────────────────────────────────────────
+
+/// Exact 1D box-overlap resampling along X (from `sw` to `dw`, `h` rows).
+/// Precomputes the horizontal tap plan once and streams row-major so `src` and
+/// `out` stay contiguous in cache while keeping the exact `k` summation order.
+@overflow(wrap)
+priv fn tex2d_area_x(src: [f32], sw: u64, h: u64, dw: u64, wrap: Wrap2D) -> Vec<f32> {
+    if sw == dw { return tex2d_copy_plane(src, sw * h) }
+    let span_end = Vec.with_capacity<u64>(dw)
+    let tap_sx = Vec.with_capacity<u64>(sw + dw)
+    let tap_wt = Vec.with_capacity<f32>(sw + dw)
+    let scale = sw.to_f64() / dw.to_f64()
+    let inv_scale = dw.to_f64() / sw.to_f64()
+    for dx in 0u64..dw {
+        let s0 = dx.to_f64() * scale
+        let s1 = (dx + 1u64).to_f64() * scale
+        let i0 = std.f64.floor(s0).to_i64()
+        let i1 = std.f64.ceil(s1).to_i64()
+        let k = i0
+        while k < i1 {
+            let lo = if k.to_f64() > s0 { k.to_f64() } else { s0 }
+            let hi = if (k + 1i64).to_f64() < s1 { (k + 1i64).to_f64() } else { s1 }
+            let wt = ((hi - lo) * inv_scale).to_f32()
+            if wt > 0.0f32 {
+                tap_sx.push(tex2d_wrap_idx(k, sw, wrap))
+                tap_wt.push(wt)
+            }
+            k += 1i64
+        }
+        span_end.push(tap_wt.len())
+    }
+    let out = Vec.filled<f32>(dw * h, 0.0f32)
+    let ends = span_end.view_of()
+    let sxv = tap_sx.view_of()
+    let wtv = tap_wt.view_of()
+    for y in 0u64..h {
+        let so = y * sw
+        let srow = src[so..(so + sw)]
+        let doff = y * dw
+        let drow = out.items.slice_mut(doff, doff + dw)
+        let start = 0u64
+        for dx in 0u64..dw {
+            let end = ends[dx]
+            let acc = 0.0f32
+            for t in start..end {
+                acc += srow[sxv[t]] * wtv[t]
+            }
+            drow[dx] = acc
+            start = end
+        }
+    }
+    out
+}
+
+/// Exact 1D box-overlap resampling along Y (from `sh` to `dh`, `w` cols).
+@overflow(wrap)
+priv fn tex2d_area_y(src: [f32], w: u64, sh: u64, dh: u64, wrap: Wrap2D) -> Vec<f32> {
+    if sh == dh { return tex2d_copy_plane(src, w * sh) }
+    let out = Vec.filled<f32>(w * dh, 0.0f32)
+    let scale = sh.to_f64() / dh.to_f64()
+    let inv_scale = dh.to_f64() / sh.to_f64()
+    for dy in 0u64..dh {
+        let s0 = dy.to_f64() * scale
+        let s1 = (dy + 1u64).to_f64() * scale
+        let i0 = std.f64.floor(s0).to_i64()
+        let i1 = std.f64.ceil(s1).to_i64()
+        let doff = dy * w
+        let drow = out.items.slice_mut(doff, doff + w)
+        let k = i0
+        while k < i1 {
+            let lo = if k.to_f64() > s0 { k.to_f64() } else { s0 }
+            let hi = if (k + 1i64).to_f64() < s1 { (k + 1i64).to_f64() } else { s1 }
+            let wt = ((hi - lo) * inv_scale).to_f32()
+            if wt > 0.0f32 {
+                let so = tex2d_wrap_idx(k, sh, wrap) * w
+                let srow = src[so..(so + w)]
+                for x in 0u64..w {
+                    drow[x] += srow[x] * wt
+                }
+            }
+            k += 1i64
+        }
+    }
+    out
+}
+
+/// Bit-exact bilinear resize matching `tex2d_sample_plane`, hoisting per-column
+/// and per-row coordinate wrapping out of the inner pixel loop.
+@overflow(wrap)
+priv fn resize_bilinear_plane(src: [f32], s: Tex2dResizeSpec) -> Vec<f32> {
+    let sw = s.sw; let sh = s.sh; let dw = s.dw; let dh = s.dh
+    let inv_w = 1.0f32 / dw.to_f32()
+    let inv_h = 1.0f32 / dh.to_f32()
+    let swf = sw.to_f32()
+    let shf = sh.to_f32()
+    let x0s = Vec.with_capacity<u64>(dw)
+    let x1s = Vec.with_capacity<u64>(dw)
+    let txs = Vec.with_capacity<f32>(dw)
+    for x in 0u64..dw {
+        let u = (x.to_f32() + 0.5f32) * inv_w
+        let fx = tex2d_coord_safe(tex2d_coord_safe(u) * swf - 0.5f32)
+        let x0f = std.f32.floor(fx)
+        let ix = x0f.to_i64()
+        x0s.push(tex2d_wrap_idx(ix, sw, s.wrap))
+        x1s.push(tex2d_wrap_idx(ix + 1i64, sw, s.wrap))
+        txs.push(fx - x0f)
+    }
+    let out = Vec.filled<f32>(dw * dh, 0.0f32)
+    let x0v = x0s.view_of(); let x1v = x1s.view_of(); let txv = txs.view_of()
+    for y in 0u64..dh {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        let fy = tex2d_coord_safe(tex2d_coord_safe(v) * shf - 0.5f32)
+        let y0f = std.f32.floor(fy)
+        let ty = fy - y0f
+        let iy = y0f.to_i64()
+        let r0 = tex2d_wrap_idx(iy, sh, s.wrap) * sw
+        let r1 = tex2d_wrap_idx(iy + 1i64, sh, s.wrap) * sw
+        let sr0 = src[r0..(r0 + sw)]
+        let sr1 = src[r1..(r1 + sw)]
+        let doff = y * dw
+        let drow = out.items.slice_mut(doff, doff + dw)
+        for x in 0u64..dw {
+            let x0 = x0v[x]; let x1 = x1v[x]; let tx = txv[x]
+            let a = sr0[x0] + (sr0[x1] - sr0[x0]) * tx
+            let b = sr1[x0] + (sr1[x1] - sr1[x0]) * tx
+            drow[x] = a + (b - a) * ty
+        }
+    }
+    out
+}
+
+/// Fast 2x2 box downsample when both dimensions are even (common pyramid case).
+priv fn tex2d_down2_even(src: [f32], sw: u64, sh: u64) -> Vec<f32> {
+    let dw = sw / 2u64
+    let dh = sh / 2u64
+    let out = Vec.with_capacity<f32>(dw * dh)
+    for y in 0u64..dh {
+        let r0 = (y * 2u64) * sw
+        let r1 = r0 + sw
+        for x in 0u64..dw {
+            let x0 = x * 2u64
+            out.push((src[r0 + x0] + src[r0 + x0 + 1u64] + src[r1 + x0] + src[r1 + x0 + 1u64]) * 0.25f32)
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Tex2dResizeSpec { sw: u64, sh: u64, dw: u64, dh: u64, filter: Filter2D, wrap: Wrap2D }
+
+@derive(Copy)
+priv struct Tex2dConvSpec { w: u64, h: u64, kw: u64, kh: u64, wrap: Wrap2D }
+
+priv fn tex2d_resize_plane(src: [f32], s: Tex2dResizeSpec) -> Vec<f32> {
+    let sw = s.sw; let sh = s.sh
+    let dw = s.dw; let dh = s.dh
+    let filter = s.filter; let wrap = s.wrap
+    if dw == 0u64 || dh == 0u64 { return [] }
+    if sw == 0u64 || sh == 0u64 || src.len < sw * sh {
+        return Vec.filled<f32>(dw * dh, 0.0f32)
+    }
+    if sw == dw && sh == dh { return tex2d_copy_plane(src, sw * sh) }
+    if filter == Filter2D.Area {
+        if sw == dw * 2u64 && sh == dh * 2u64 {
+            return tex2d_down2_even(src, sw, sh)
+        }
+        let tmp = tex2d_area_x(src, sw, sh, dw, wrap)
+        return tex2d_area_y(tmp.view_of(), dw, sh, dh, wrap)
+    }
+    if filter == Filter2D.Bilinear {
+        return resize_bilinear_plane(src, s)
+    }
+    let out = Vec.with_capacity<f32>(dw * dh)
+    let inv_w = 1.0f32 / dw.to_f32()
+    let inv_h = 1.0f32 / dh.to_f32()
+    let sp = Tex2dSampleSpec { w: sw, h: sh, wrap, filter }
+    for y in 0u64..dh {
+        let v = (y.to_f32() + 0.5f32) * inv_h
+        for x in 0u64..dw {
+            let u = (x.to_f32() + 0.5f32) * inv_w
+            out.push(tex2d_sample_plane(src, sp, u, v))
+        }
+    }
+    out
+}
+
+/// Resize a `Field2D` to `new_w x new_h`. Use `Wrap2D.Repeat` for tileable maps.
+pub fn Field2D.resize(f: Field2D, new_w: u32, new_h: u32, filter: Filter2D, wrap: Wrap2D) -> Field2D {
+    Field2D {
+        w: new_w, h: new_h,
+        data: tex2d_resize_plane(f.data.view_of(), Tex2dResizeSpec {
+            sw: f.w.to_u64(), sh: f.h.to_u64(), dw: new_w.to_u64(), dh: new_h.to_u64(), filter, wrap,
+        }),
+    }
+}
+
+/// Resize a `Color2D` to `new_w x new_h`. Use `Wrap2D.Repeat` for tileable maps.
+pub fn Color2D.resize(c: Color2D, new_w: u32, new_h: u32, filter: Filter2D, wrap: Wrap2D) -> Color2D {
+    let s = Tex2dResizeSpec { sw: c.w.to_u64(), sh: c.h.to_u64(), dw: new_w.to_u64(), dh: new_h.to_u64(), filter, wrap }
+    Color2D {
+        w: new_w, h: new_h,
+        r: tex2d_resize_plane(c.r.view_of(), s),
+        g: tex2d_resize_plane(c.g.view_of(), s),
+        b: tex2d_resize_plane(c.b.view_of(), s),
+        a: tex2d_resize_plane(c.a.view_of(), s),
+    }
+}
+
+// ── Gaussian blur (separable + downsample pyramid) ───────────────────────────
+
+/// Normalized symmetric 1D Gaussian half-kernel `[w0, w1, ..., wr]` where
+/// `w0 + 2 * (w1 + ... + wr) == 1.0`.
+priv fn tex2d_gauss_half(sigma: f32) -> Vec<f32> {
+    let r_f = std.f32.ceil(3.0f32 * sigma)
+    let r = if r_f < 1.0f32 { 1u64 } else { r_f.to_u64() }
+    let s6 = sigma.to_f64()
+    let inv2s2 = 0.5f64 / (s6 * s6)
+    let raw = Vec.with_capacity<f64>(r + 1u64)
+    raw.push(1.0f64)
+    let sum = 1.0f64
+    for k in 1u64..=r {
+        let d = k.to_f64()
+        let w = std.f64.exp(-(d * d) * inv2s2)
+        raw.push(w)
+        sum += 2.0f64 * w
+    }
+    let inv = 1.0f64 / sum
+    let out = Vec.with_capacity<f32>(r + 1u64)
+    for k in 0u64..=r { out.push((raw[k] * inv).to_f32()) }
+    out
+}
+
+@inline
+priv fn blur_x_border(src_row: [f32], x: u64, w: u64, kv: [f32], r: u64, wrap: Wrap2D) -> f32 {
+    let acc = src_row[x] * kv[0]
+    let xi = x.to_i64()
+    for k in 1u64..=r {
+        let ki = k.to_i64()
+        let xl = tex2d_wrap_idx(xi - ki, w, wrap)
+        let xr = tex2d_wrap_idx(xi + ki, w, wrap)
+        acc += (src_row[xl] + src_row[xr]) * kv[k]
+    }
+    acc
+}
+
+priv fn tex2d_blur_x(src: [f32], w: u64, h: u64, sigma: f32, wrap: Wrap2D) -> Vec<f32> {
+    if w <= 1u64 || !(sigma > 0.0f32) || !std.f32.is_finite(sigma) {
+        return tex2d_copy_plane(src, w * h)
+    }
+    let hk = tex2d_gauss_half(sigma)
+    let kv = hk.view_of()
+    let r = kv.len - 1u64
+    let w0 = kv[0]
+    let out = Vec.filled<f32>(w * h, 0.0f32)
+    let has_inner = w > 2u64 * r
+    let inner_w = if has_inner { w - 2u64 * r } else { 0u64 }
+    for y in 0u64..h {
+        let row = y * w
+        let srow = src[row..(row + w)]
+        if has_inner {
+            let drow = out.items.slice_mut(row, row + w)
+            for x in 0u64..r { drow[x] = blur_x_border(srow, x, w, kv, r, wrap) }
+            // Tap-outer over [r, w - r) preserves the exact k = 0..=r summation
+            // order per pixel while streaming contiguous slices for SIMD.
+            let mid = out.items.slice_mut(row + r, row + r + inner_w)
+            let sc = srow[r..(r + inner_w)]
+            for j in 0u64..inner_w { mid[j] = sc[j] * w0 }
+            for k in 1u64..=r {
+                let wk = kv[k]
+                let sl = srow[(r - k)..(r - k + inner_w)]
+                let sr = srow[(r + k)..(r + k + inner_w)]
+                for j in 0u64..inner_w { mid[j] += (sl[j] + sr[j]) * wk }
+            }
+            let dtail = out.items.slice_mut(row, row + w)
+            for x in (w - r)..w { dtail[x] = blur_x_border(srow, x, w, kv, r, wrap) }
+        } else {
+            let drow = out.items.slice_mut(row, row + w)
+            for x in 0u64..w { drow[x] = blur_x_border(srow, x, w, kv, r, wrap) }
+        }
+    }
+    out
+}
+
+/// Cache-friendly vertical pass: streams contiguous rows for each tap offset.
+priv fn tex2d_blur_y(src: [f32], w: u64, h: u64, sigma: f32, wrap: Wrap2D) -> Vec<f32> {
+    if h <= 1u64 || !(sigma > 0.0f32) || !std.f32.is_finite(sigma) {
+        return tex2d_copy_plane(src, w * h)
+    }
+    let hk = tex2d_gauss_half(sigma)
+    let kv = hk.view_of()
+    let r = kv.len - 1u64
+    let w0 = kv[0]
+    let out = Vec.filled<f32>(w * h, 0.0f32)
+    let dst = out.view_of_mut()
+    for y in 0u64..h {
+        let drow = y * w
+        for x in 0u64..w { dst[drow + x] = src[drow + x] * w0 }
+        let yi = y.to_i64()
+        for k in 1u64..=r {
+            let wk = kv[k]
+            let ki = k.to_i64()
+            let ru = tex2d_wrap_idx(yi - ki, h, wrap) * w
+            let rd = tex2d_wrap_idx(yi + ki, h, wrap) * w
+            for x in 0u64..w {
+                dst[drow + x] += (src[ru + x] + src[rd + x]) * wk
+            }
+        }
+    }
+    out
+}
+
+priv fn tex2d_blur_plane(src: [f32], w: u64, h: u64, sigma: f32, wrap: Wrap2D) -> Vec<f32> {
+    let n = w * h
+    if n == 0u64 || src.len < n { return Vec.filled<f32>(n, 0.0f32) }
+    if !(sigma > 0.0f32) || !std.f32.is_finite(sigma) {
+        return tex2d_copy_plane(src, n)
+    }
+    if sigma <= TEX2D_GAUSS_DIRECT_MAX {
+        let tmp = tex2d_blur_x(src, w, h, sigma, wrap)
+        return tex2d_blur_y(tmp.view_of(), w, h, sigma, wrap)
+    }
+    // Downsample pyramid: halve until coarse sigma <= 8.0 or both axes reach 1.
+    if w == 1u64 && h == 1u64 { return tex2d_copy_plane(src, n) }
+    let cw = w
+    let ch = h
+    let cur: Vec<f32> = []
+    let first = true
+    while cw > 1u64 || ch > 1u64 {
+        let sx = w.to_f32() / cw.to_f32()
+        let sy = h.to_f32() / ch.to_f32()
+        let need_x = cw > 1u64 && (sigma / sx) > TEX2D_GAUSS_DIRECT_MAX
+        let need_y = ch > 1u64 && (sigma / sy) > TEX2D_GAUSS_DIRECT_MAX
+        if !need_x && !need_y { break }
+        let nw = if need_x { cw / 2u64 } else { cw }
+        let nh = if need_y { ch / 2u64 } else { ch }
+        let nw_s = if nw < 1u64 { 1u64 } else { nw }
+        let nh_s = if nh < 1u64 { 1u64 } else { nh }
+        let ds = Tex2dResizeSpec { sw: cw, sh: ch, dw: nw_s, dh: nh_s, filter: Filter2D.Area, wrap }
+        cur = if first {
+            first = false
+            tex2d_resize_plane(src, ds)
+        } else {
+            tex2d_resize_plane(cur.view_of(), ds)
+        }
+        cw = nw_s
+        ch = nh_s
+    }
+    let sx = w.to_f32() / cw.to_f32()
+    let sy = h.to_f32() / ch.to_f32()
+    // Subtract approximate box-downsample + bilinear-upsample variance so the
+    // total output standard deviation matches `sigma`.
+    let vx = sigma * sigma - (sx * sx - 1.0f32) / 12.0f32 - (sx * sx) / 6.0f32
+    let vy = sigma * sigma - (sy * sy - 1.0f32) / 12.0f32 - (sy * sy) / 6.0f32
+    let sig_x = if cw <= 1u64 || vx <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(vx) / sx }
+    let sig_y = if ch <= 1u64 || vy <= 0.0f32 { 0.0f32 } else { std.f32.sqrt(vy) / sy }
+    let tmp = tex2d_blur_x(cur.view_of(), cw, ch, sig_x, wrap)
+    let blurred = tex2d_blur_y(tmp.view_of(), cw, ch, sig_y, wrap)
+    tex2d_resize_plane(blurred.view_of(), Tex2dResizeSpec { sw: cw, sh: ch, dw: w, dh: h, filter: Filter2D.Bilinear, wrap })
+}
+
+/// Gaussian blur (`sigma` in pixels). Exact separable for `sigma <= 8.0`;
+/// downsample pyramid for `sigma > 8.0`.
+pub fn Field2D.blur_gaussian(f: Field2D, sigma: f32, wrap: Wrap2D) -> Field2D {
+    Field2D {
+        w: f.w, h: f.h,
+        data: tex2d_blur_plane(f.data.view_of(), f.w.to_u64(), f.h.to_u64(), sigma, wrap),
+    }
+}
+
+/// Gaussian blur of all four linear channels (`sigma` in pixels).
+pub fn Color2D.blur_gaussian(c: Color2D, sigma: f32, wrap: Wrap2D) -> Color2D {
+    let w = c.w.to_u64(); let h = c.h.to_u64()
+    Color2D {
+        w: c.w, h: c.h,
+        r: tex2d_blur_plane(c.r.view_of(), w, h, sigma, wrap),
+        g: tex2d_blur_plane(c.g.view_of(), w, h, sigma, wrap),
+        b: tex2d_blur_plane(c.b.view_of(), w, h, sigma, wrap),
+        a: tex2d_blur_plane(c.a.view_of(), w, h, sigma, wrap),
+    }
+}
+
+// ── 2D convolution & directional line kernel ─────────────────────────────────
+
+/// Normalized `size x size` anti-aliased directional line kernel (e.g. for
+/// brushed metal or hair/fabric strands). `angle_rad = 0` is horizontal (`+x`).
+pub fn line_kernel(size: u32, angle_rad: f32) -> Vec<f32> {
+    if size == 0u32 { return [] }
+    if size == 1u32 { return [1.0f32] }
+    let n = size.to_u64()
+    let half = (size - 1u32).to_f32() * 0.5f32
+    let ang = tex2d_finite_or(angle_rad, 0.0f32)
+    let ca = std.f32.cos(ang)
+    let sa = std.f32.sin(ang)
+    let out = Vec.with_capacity<f32>(n * n)
+    let sum = 0.0f32
+    for y in 0u64..n {
+        let dy = y.to_f32() - half
+        for x in 0u64..n {
+            let dx = x.to_f32() - half
+            let along = std.f32.abs(dx * ca + dy * sa)
+            let perp = std.f32.abs(-dx * sa + dy * ca)
+            let wp = if perp < 1.0f32 { 1.0f32 - perp } else { 0.0f32 }
+            let wa = if along <= half { 1.0f32 }
+                     else if along < half + 1.0f32 { half + 1.0f32 - along }
+                     else { 0.0f32 }
+            let w = wp * wa
+            out.push(w)
+            sum += w
+        }
+    }
+    if sum > 0.0f32 {
+        let inv = 1.0f32 / sum
+        for i in 0u64..(n * n) { out[i] = out[i] * inv }
+    }
+    out
+}
+
+@inline
+priv fn convolve_border_px(src: [f32], kernel: [f32], s: Tex2dConvSpec, x: u64, yi: i64) -> f32 {
+    let hx = (s.kw / 2u64).to_i64()
+    let hy = (s.kh / 2u64).to_i64()
+    let xi = x.to_i64()
+    let acc = 0.0f32
+    for ky in 0u64..s.kh {
+        let srow = tex2d_wrap_idx(yi + ky.to_i64() - hy, s.h, s.wrap) * s.w
+        let krow = ky * s.kw
+        for kx in 0u64..s.kw {
+            let sx = tex2d_wrap_idx(xi + kx.to_i64() - hx, s.w, s.wrap)
+            acc += src[srow + sx] * kernel[krow + kx]
+        }
+    }
+    acc
+}
+
+priv fn tex2d_convolve_plane(src: [f32], kernel: [f32], s: Tex2dConvSpec) -> Vec<f32> {
+    let w = s.w; let h = s.h
+    let kw = s.kw; let kh = s.kh
+    let wrap = s.wrap
+    let n = w * h
+    if n == 0u64 { return [] }
+    let hxu = kw / 2u64
+    let hy = (kh / 2u64).to_i64()
+    let has_inner = kw > 0u64 && w >= kw
+    let inner_w = if has_inner { w - (kw - 1u64) } else { 0u64 }
+    // Under IEEE-754 round-to-nearest-even, starting from +0.0, adding finite * 0.0
+    // is bit-identical to a no-op; only skip zero taps when every source sample is finite.
+    let has_zero = false
+    if has_inner {
+        for i in 0u64..(kw * kh) {
+            if kernel[i] == 0.0f32 { has_zero = true; break }
+        }
+    }
+    let skip_zero = false
+    if has_zero {
+        skip_zero = true
+        for i in 0u64..n {
+            if !std.f32.is_finite(src[i]) { skip_zero = false; break }
+        }
+    }
+    let out = Vec.filled<f32>(n, 0.0f32)
+    for y in 0u64..h {
+        let yi = y.to_i64()
+        let row = y * w
+        if has_inner {
+            let dhead = out.items.slice_mut(row, row + w)
+            for x in 0u64..hxu { dhead[x] = convolve_border_px(src, kernel, s, x, yi) }
+            // Tap-outer over [hxu, hxu + inner_w) keeps the exact (ky, kx) summation
+            // order per pixel while streaming contiguous slices for SIMD.
+            let mid = out.items.slice_mut(row + hxu, row + hxu + inner_w)
+            for ky in 0u64..kh {
+                let srow = tex2d_wrap_idx(yi + ky.to_i64() - hy, h, wrap) * w
+                let krow = ky * kw
+                for kx in 0u64..kw {
+                    let wk = kernel[krow + kx]
+                    if skip_zero && wk == 0.0f32 { continue }
+                    let ss = src[(srow + kx)..(srow + kx + inner_w)]
+                    for j in 0u64..inner_w { mid[j] += ss[j] * wk }
+                }
+            }
+            let dtail = out.items.slice_mut(row, row + w)
+            for x in (hxu + inner_w)..w { dtail[x] = convolve_border_px(src, kernel, s, x, yi) }
+        } else {
+            let drow = out.items.slice_mut(row, row + w)
+            for x in 0u64..w { drow[x] = convolve_border_px(src, kernel, s, x, yi) }
+        }
+    }
+    out
+}
+
+/// 2D correlation/convolution with a row-major `kw x kh` kernel anchored at `(kw/2, kh/2)`.
+pub fn Field2D.convolve_2d(
+    f: Field2D, kernel: [f32], kw: u32, kh: u32, wrap: Wrap2D,
+) -> Field2D fails { Error } {
+    let kwu = kw.to_u64(); let khu = kh.to_u64()
+    if kwu == 0u64 || khu == 0u64 || kernel.len != kwu * khu {
+        fail err(ErrorKind.Verify, "tex2d.convolve_2d: invalid kernel dimensions")
+    }
+    Field2D {
+        w: f.w, h: f.h,
+        data: tex2d_convolve_plane(f.data.view_of(), kernel, Tex2dConvSpec { w: f.w.to_u64(), h: f.h.to_u64(), kw: kwu, kh: khu, wrap }),
+    }
+}
+
+/// 2D convolution across all four channels of `Color2D`.
+pub fn Color2D.convolve_2d(
+    c: Color2D, kernel: [f32], kw: u32, kh: u32, wrap: Wrap2D,
+) -> Color2D fails { Error } {
+    let kwu = kw.to_u64(); let khu = kh.to_u64()
+    if kwu == 0u64 || khu == 0u64 || kernel.len != kwu * khu {
+        fail err(ErrorKind.Verify, "tex2d.convolve_2d: invalid kernel dimensions")
+    }
+    let s = Tex2dConvSpec { w: c.w.to_u64(), h: c.h.to_u64(), kw: kwu, kh: khu, wrap }
+    Color2D {
+        w: c.w, h: c.h,
+        r: tex2d_convolve_plane(c.r.view_of(), kernel, s),
+        g: tex2d_convolve_plane(c.g.view_of(), kernel, s),
+        b: tex2d_convolve_plane(c.b.view_of(), kernel, s),
+        a: tex2d_convolve_plane(c.a.view_of(), kernel, s),
+    }
+}
+
+// ── Unsharp ratio & height -> slope / normal ─────────────────────────────────
+
+/// Blur radii, clamp bounds, and edge policy for `Field2D.unsharp_ratio`.
+@derive(Copy)
+pub struct UnsharpRatioOptions {
+    pub sigma_fine: f32 = 1.0f32
+    pub sigma_coarse: f32 = 4.0f32
+    pub low: f32 = 0.5f32
+    pub high: f32 = 1.5f32
+    pub wrap: Wrap2D = Wrap2D.Repeat
+}
+
+/// Multiplicative local-detail ratio `clamp(blur(sigma_fine) / blur(sigma_coarse), low, high)`.
+/// A flat field yields `clamp(1.0, low, high)`.
+pub fn Field2D.unsharp_ratio(f: Field2D, options: UnsharpRatioOptions) -> Field2D {
+    let lo = options.low
+    let hi = options.high
+    let fine = if options.sigma_fine > 0.0f32 { f.blur_gaussian(options.sigma_fine, options.wrap) }
+               else { Field2D { w: f.w, h: f.h, data: f.data.clone() } }
+    let coarse = f.blur_gaussian(options.sigma_coarse, options.wrap)
+    let n = tex2d_count(f.w, f.h)
+    let out = Vec.with_capacity<f32>(n)
+    let fv = fine.data.view_of()
+    let cv = coarse.data.view_of()
+    let eps = 1.0e-6f32
+    for i in 0u64..n {
+        let a = fv[i]
+        let b = cv[i]
+        let r = if !std.f32.is_finite(a) || !std.f32.is_finite(b) { 1.0f32 }
+                else if std.f32.abs(b) <= eps {
+                    if std.f32.abs(a) <= eps { 1.0f32 } else if a > 0.0f32 { hi } else { lo }
+                } else { a / b }
+        let clamped = if !(r >= lo) { lo } else if r > hi { hi } else { r }
+        out.push(clamped)
+    }
+    Field2D { w: f.w, h: f.h, data: out }
+}
+
+/// Central-difference height derivatives `(dx, dy)` scaled by `strength`.
+/// Matches `swatch3d.blood` / `pbr_swatch3d.blood`: `dx = 0.5 * strength * (h[x+1] - h[x-1])`,
+/// `dy = 0.5 * strength * (h[y+1] - h[y-1])`.
+@overflow(wrap)
+pub fn Field2D.to_slope(f: Field2D, strength: f32, wrap: Wrap2D) -> Slope2D {
+    let w = f.w.to_u64(); let h = f.h.to_u64(); let n = w * h
+    if n == 0u64 { return Slope2D.zeros(f.w, f.h) }
+    let k = 0.5f32 * tex2d_finite_or(strength, 0.0f32)
+    let src = f.data.view_of()
+    let dx = Vec.filled<f32>(n, 0.0f32)
+    let dy = Vec.filled<f32>(n, 0.0f32)
+    let xl0 = tex2d_wrap_idx(-1i64, w, wrap)
+    let xr0 = tex2d_wrap_idx(1i64, w, wrap)
+    let last = w - 1u64
+    let xl_last = tex2d_wrap_idx(last.to_i64() - 1i64, w, wrap)
+    let xr_last = tex2d_wrap_idx(w.to_i64(), w, wrap)
+    for y in 0u64..h {
+        let yi = y.to_i64()
+        let row = y * w
+        let ru = tex2d_wrap_idx(yi - 1i64, h, wrap) * w
+        let rd = tex2d_wrap_idx(yi + 1i64, h, wrap) * w
+        let sr = src[row..(row + w)]
+        let su = src[ru..(ru + w)]
+        let sd = src[rd..(rd + w)]
+        let dxr = dx.items.slice_mut(row, row + w)
+        let dyr = dy.items.slice_mut(row, row + w)
+        dxr[0] = (sr[xr0] - sr[xl0]) * k
+        if w > 1u64 { dxr[last] = (sr[xr_last] - sr[xl_last]) * k }
+        if w > 2u64 {
+            let sl = sr[0..(w - 2u64)]
+            let srr = sr[2u64..w]
+            let dm = dx.items.slice_mut(row + 1u64, row + last)
+            for j in 0u64..(w - 2u64) { dm[j] = (srr[j] - sl[j]) * k }
+        }
+        for x in 0u64..w { dyr[x] = (sd[x] - su[x]) * k }
+    }
+    Slope2D { width: f.w, height: f.h, dx, dy }
+}
+
+/// Central-difference unit tangent-space normal map in `[-1, 1]` (`A = 1.0`).
+/// A flat field produces `(0, 0, 1, 1)`.
+pub fn Field2D.to_normal(f: Field2D, strength: f32, wrap: Wrap2D) -> Color2D {
+    f.to_slope(strength, wrap).to_normal()
+}

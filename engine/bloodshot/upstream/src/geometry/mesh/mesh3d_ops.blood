@@ -1,0 +1,580 @@
+/// Pure-Blood `Mesh3D` composition, transforms, normal/winding utilities, and
+/// procedural builders (grid, torus, fluted arc-length lathe, loft, and Loop
+/// subdivision). Kept beside `src/gpu/mesh3d.blood` to stay within the file
+/// size budget.
+namespace bloodshot
+
+priv const SUBDIV_MAX_TRIS: u64 = 4_000_000
+
+@inline
+priv fn mops_unit_or(v: V3, fallback: V3) -> V3 {
+    let d = std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+    if d > 1.0e-12f32 && (d.to_bits() & 0x7F80_0000u32) != 0x7F80_0000u32 {
+        let inv = 1.0f32 / d
+        V3 { x: v.x * inv, y: v.y * inv, z: v.z * inv }
+    } else { fallback }
+}
+
+priv fn mops_clone(m: Mesh3D) -> Mesh3D {
+    Mesh3D {
+        positions: m.positions.clone()
+        normals: m.normals.clone()
+        uvs: m.uvs.clone()
+        indices: m.indices.clone()
+    }
+}
+
+priv fn mops_edge_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+/// Rotation `Transform3D` around `axis` by `rad` radians (right-handed, origin at zero).
+pub fn transform_axis_angle(axis: V3, rad: f32) -> Transform3D {
+    let id = Transform3D {}
+    id.rotated_about(axis, rad)
+}
+
+/// Append `src` into `dst`, offsetting `src`'s triangle indices by `dst`'s vertex count.
+/// No-op when `src` is empty or has mismatched attribute lengths.
+pub fn mesh_append(mut dst: Mesh3D, src: Mesh3D) {
+    let nv = src.positions.len()
+    if nv == 0 || src.normals.len() != nv || src.uvs.len() != nv { return }
+    let base_u64 = dst.positions.len()
+    if base_u64 > 0xFFFF_FFFFu64 - nv { return }
+    let base = base_u64.to_u32()
+    dst.positions.reserve(nv)
+    dst.normals.reserve(nv)
+    dst.uvs.reserve(nv)
+    for i in 0..nv {
+        dst.positions.push(src.positions[i])
+        dst.normals.push(src.normals[i])
+        dst.uvs.push(src.uvs[i])
+    }
+    let ni = src.indices.len()
+    dst.indices.reserve(ni)
+    for i in 0..ni {
+        dst.indices.push(src.indices[i] + base)
+    }
+}
+
+/// Join a slice of meshes into one `Mesh3D` with a single upfront reservation.
+pub fn mesh_join(meshes: [Mesh3D]) -> Mesh3D {
+    let total_v = 0u64
+    let total_i = 0u64
+    for k in 0..meshes.len {
+        let nv = meshes[k].positions.len()
+        if meshes[k].normals.len() == nv && meshes[k].uvs.len() == nv {
+            total_v += nv
+            total_i += meshes[k].indices.len()
+        }
+    }
+    let out = Mesh3D {}
+    out.positions.reserve(total_v)
+    out.normals.reserve(total_v)
+    out.uvs.reserve(total_v)
+    out.indices.reserve(total_i)
+    for k in 0..meshes.len { mesh_append(mut out, meshes[k]) }
+    out
+}
+
+/// Transform `m` in place by affine `xf`. Normals are transformed by the inverse
+/// transpose (via the cofactor matrix) and renormalized; a negative determinant
+/// also flips triangle winding so faces stay outward-facing CCW.
+pub fn mesh_transform(mut m: Mesh3D, xf: Transform3D) {
+    let cx = xf.y.cross(xf.z)
+    let cy = xf.z.cross(xf.x)
+    let cz = xf.x.cross(xf.y)
+    let det = xf.x.dot(cx)
+    let invertible = std.f32.abs(det) > 1.0e-18f32 && std.f32.is_finite(det)
+    let sign = if det < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    for p in mut m.positions {
+        p = xf.point(p)
+    }
+    for n in mut m.normals {
+        let raw = if invertible {
+            cx.mul(n.x).add(cy.mul(n.y)).add(cz.mul(n.z)).mul(sign)
+        } else {
+            xf.vector(n)
+        }
+        n = mops_unit_or(raw, n)
+    }
+    if invertible && det < 0.0f32 {
+        let tris = m.indices.len() / 3
+        for t in 0..tris { m.indices.swap(3 * t + 1, 3 * t + 2) }
+    }
+}
+
+/// Recompute area-weighted smooth vertex normals from `m`'s triangles.
+/// Degenerate or unreferenced vertices retain their prior finite normal (or `(0, 1, 0)`).
+pub fn mesh_recompute_normals(mut m: Mesh3D) {
+    let nv = m.positions.len()
+    let ax = Vec.filled<f64>(nv, 0.0)
+    let ay = Vec.filled<f64>(nv, 0.0)
+    let az = Vec.filled<f64>(nv, 0.0)
+    let exp_mask = 0x7FF0_0000_0000_0000u64
+    let tris = m.indices.len() / 3
+    let idx = m.indices.view_of()
+    let pos = m.positions.view_of()
+    for t in 0..tris {
+        let i0 = idx[3 * t].to_u64()
+        let i1 = idx[3 * t + 1].to_u64()
+        let i2 = idx[3 * t + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { continue }
+        let p0 = pos[i0]; let p1 = pos[i1]; let p2 = pos[i2]
+        let e1x = p1.x.to_f64() - p0.x.to_f64()
+        let e1y = p1.y.to_f64() - p0.y.to_f64()
+        let e1z = p1.z.to_f64() - p0.z.to_f64()
+        let e2x = p2.x.to_f64() - p0.x.to_f64()
+        let e2y = p2.y.to_f64() - p0.y.to_f64()
+        let e2z = p2.z.to_f64() - p0.z.to_f64()
+        let nx = e1y * e2z - e1z * e2y
+        let ny = e1z * e2x - e1x * e2z
+        let nz = e1x * e2y - e1y * e2x
+        if (nx.to_bits() & exp_mask) == exp_mask || (ny.to_bits() & exp_mask) == exp_mask || (nz.to_bits() & exp_mask) == exp_mask { continue }
+        ax[i0] += nx; ay[i0] += ny; az[i0] += nz
+        ax[i1] += nx; ay[i1] += ny; az[i1] += nz
+        ax[i2] += nx; ay[i2] += ny; az[i2] += nz
+    }
+    let had_n = m.normals.len() == nv
+    let out = Vec.with_capacity<V3>(nv)
+    for i in 0..nv {
+        let x = ax[i]; let y = ay[i]; let z = az[i]
+        let len = std.f64.sqrt(x * x + y * y + z * z)
+        if len > 1.0e-20 && (len.to_bits() & exp_mask) != exp_mask {
+            out.push(v3((x / len).to_f32(), (y / len).to_f32(), (z / len).to_f32()))
+        } else if had_n {
+            out.push(mops_unit_or(m.normals[i], v3(0.0, 1.0, 0.0)))
+        } else {
+            out.push(v3(0.0, 1.0, 0.0))
+        }
+    }
+    m.normals = move out
+}
+
+/// Reverse triangle winding and negate all vertex normals in place.
+pub fn mesh_flip_winding(mut m: Mesh3D) {
+    let tris = m.indices.len() / 3
+    for t in 0..tris { m.indices.swap(3 * t + 1, 3 * t + 2) }
+    for n in mut m.normals { n = n.mul(-1.0f32) }
+}
+
+/// Axis-aligned bounding box `(min, max)` of `m.positions` (zeros when empty).
+pub fn mesh_bounds(m: Mesh3D) -> (V3, V3) {
+    let n = m.positions.len()
+    if n == 0 { return (v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0)) }
+    let lo = m.positions[0]
+    let hi = m.positions[0]
+    for i in 1..n {
+        let p = m.positions[i]
+        if p.x < lo.x { lo.x = p.x }
+        if p.y < lo.y { lo.y = p.y }
+        if p.z < lo.z { lo.z = p.z }
+        if p.x > hi.x { hi.x = p.x }
+        if p.y > hi.y { hi.y = p.y }
+        if p.z > hi.z { hi.z = p.z }
+    }
+    (lo, hi)
+}
+
+/// Subdivided `nx` by `ny` quad grid of size `w x h` centered at the origin in
+/// the XY plane, facing `+Z` (matching `Mesh3D.panel`).
+pub fn mesh_grid(nx: u64, ny: u64, w: f32, h: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    if nx == 0 || ny == 0 { return m }
+    let cols = nx + 1
+    let rows = ny + 1
+    m.positions.reserve(cols * rows); m.normals.reserve(cols * rows); m.uvs.reserve(cols * rows)
+    m.indices.reserve(nx * ny * 6)
+    let nm = v3(0.0, 0.0, 1.0)
+    for j in 0..rows {
+        let v = j.to_f32() / ny.to_f32()
+        let y = (v - 0.5f32) * h
+        for i in 0..cols {
+            let u = i.to_f32() / nx.to_f32()
+            let x = (u - 0.5f32) * w
+            m.vertex(v3(x, y, 0.0), nm, u, v)
+            if i < nx && j < ny {
+                let a = j * cols + i
+                m.triangle(a, a + 1, a + cols)
+                m.triangle(a + cols, a + 1, a + cols + 1)
+            }
+        }
+    }
+    m
+}
+
+/// Torus revolved around Y (lying in the XZ plane), centered at the origin, with
+/// `u` in `[0, 1]` around the major ring and `v` in `[0, 1]` around the minor tube.
+pub fn mesh_torus(major_r: f32, minor_r: f32, seg_u: u64, seg_v: u64) -> Mesh3D {
+    let m = Mesh3D {}
+    if seg_u < 3 || seg_v < 3 || !(major_r > 0.0f32) || !(minor_r > 0.0f32) ||
+       !std.f32.is_finite(major_r) || !std.f32.is_finite(minor_r) { return m }
+    let stride = seg_v + 1
+    let nv = (seg_u + 1) * stride
+    m.positions.reserve(nv); m.normals.reserve(nv); m.uvs.reserve(nv)
+    m.indices.reserve(seg_u * seg_v * 6)
+    for i in 0..(seg_u + 1) {
+        let theta = (i % seg_u).to_f32() * std.f32.TAU / seg_u.to_f32()
+        let ct = std.f32.cos(theta)
+        let st = -std.f32.sin(theta)
+        let u = i.to_f32() / seg_u.to_f32()
+        for j in 0..stride {
+            let phi = (j % seg_v).to_f32() * std.f32.TAU / seg_v.to_f32()
+            let cp = std.f32.cos(phi)
+            let sp = std.f32.sin(phi)
+            let r = major_r + minor_r * cp
+            let p = v3(r * ct, minor_r * sp, r * st)
+            let n = v3(cp * ct, sp, cp * st)
+            m.vertex(p, n, u, j.to_f32() / seg_v.to_f32())
+            if i < seg_u && j < seg_v {
+                let a = i * stride + j
+                m.triangle(a, a + stride, a + 1)
+                m.triangle(a + 1, a + stride, a + stride + 1)
+            }
+        }
+    }
+    m
+}
+
+/// Revolve `profile` around Y with `segs` sides, optional fractional radial
+/// fluting `r = max(0, p.radius * (1 + flute_amp * cos(flutes * theta)))`,
+/// normalized **arc-length** UV `v` in `[0, 1]`, and seam-welded smooth normals.
+/// Matches `Mesh3D.lathe` winding (walk outward from the bottom axis up the outside).
+pub fn mesh_lathe_fluted(profile: [Profile3D], segs: u64, flutes: u32, flute_amp: f32) -> Mesh3D {
+    let m = Mesh3D {}
+    if profile.len < 2 || segs < 3 { return m }
+    let np = profile.len
+    let last = np - 1
+    let stride = segs + 1
+    let amp = if flutes > 0u32 && std.f32.is_finite(flute_amp) { flute_amp } else { 0.0f32 }
+    let ff = flutes.to_f32()
+    // Cumulative profile arc length in f64.
+    let arc = Vec.with_capacity<f64>(np)
+    let total = 0.0f64
+    for i in 0..np {
+        if i > 0 {
+            let dr = profile[i].radius.to_f64() - profile[i - 1].radius.to_f64()
+            let dy = profile[i].height.to_f64() - profile[i - 1].height.to_f64()
+            total += std.f64.sqrt(dr * dr + dy * dy)
+        }
+        arc.push(total)
+    }
+    let valid_arc = std.f64.is_finite(total) && total > 0.0
+    m.positions.reserve(np * stride); m.normals.reserve(np * stride); m.uvs.reserve(np * stride)
+    m.indices.reserve(last * segs * 6)
+    let cs = Vec.with_capacity<f32>(stride)
+    let sn = Vec.with_capacity<f32>(stride)
+    let fl = Vec.with_capacity<f32>(stride)
+    for j in 0..stride {
+        let a = (j % segs).to_f32() * std.f32.TAU / segs.to_f32()
+        cs.push(std.f32.cos(a))
+        sn.push(-std.f32.sin(a))
+        fl.push(if amp != 0.0f32 { 1.0f32 + amp * std.f32.cos(ff * a) } else { 1.0f32 })
+    }
+    for i in 0..np {
+        let p = profile[i]
+        let v = if valid_arc { (arc[i] / total).to_f32() } else { 0.0f32 }
+        for j in 0..stride {
+            let r = if p.radius <= 0.0f32 { 0.0f32 } else { std.num.max<f32>(0.0f32, p.radius * fl[j]) }
+            m.vertex(v3(cs[j] * r, p.height, sn[j] * r), v3(0.0, 1.0, 0.0), j.to_f32() / segs.to_f32(), v)
+            if i > 0 && j < segs {
+                let k = (i - 1) * stride + j
+                if profile[i - 1].radius > 0.0f32 { m.triangle(k, k + 1, k + stride) }
+                if p.radius > 0.0f32 { m.triangle(k + stride, k + 1, k + stride + 1) }
+            }
+        }
+    }
+    mesh_recompute_normals(mut m)
+    // Weld shading normals across the j = 0 / j = segs UV seam and align axis poles.
+    for i in 0..np {
+        let row = i * stride
+        if profile[i].radius <= 0.0f32 {
+            let sy = 0.0f32
+            for j in 0..segs { sy += m.normals[row + j].y }
+            let pn = v3(0.0, if sy >= 0.0f32 { 1.0f32 } else { -1.0f32 }, 0.0)
+            for j in 0..stride { m.normals[row + j] = pn }
+        } else {
+            let avg = mops_unit_or(m.normals[row].add(m.normals[row + segs]), m.normals[row])
+            m.normals[row] = avg
+            m.normals[row + segs] = avg
+        }
+    }
+    m
+}
+
+priv fn mops_ring_centroid(ring: [V3]) -> V3 {
+    let sx = 0.0f64; let sy = 0.0f64; let sz = 0.0f64
+    for i in 0..ring.len {
+        sx += ring[i].x.to_f64(); sy += ring[i].y.to_f64(); sz += ring[i].z.to_f64()
+    }
+    let inv = 1.0 / ring.len.to_f64()
+    v3((sx * inv).to_f32(), (sy * inv).to_f32(), (sz * inv).to_f32())
+}
+
+/// Closure and capping options for `mesh_loft`.
+@derive(Copy)
+pub struct LoftSpec {
+    /// Wrap each ring from its last vertex back to its first.
+    pub closed_u: bool = true
+    /// Connect the last ring back to the first ring.
+    pub closed_v: bool = false
+    /// Add flat centroid fan caps at both ends when `closed_u && !closed_v`.
+    pub cap: bool = false
+}
+
+/// Loft a surface across ordered `rings` of equal vertex count according to `spec`.
+pub fn mesh_loft(rings: [Vec<V3>], spec: LoftSpec) -> Mesh3D {
+    let closed_u = spec.closed_u
+    let closed_v = spec.closed_v
+    let cap = spec.cap
+    let m = Mesh3D {}
+    let nr = rings.len
+    if nr < 2 { return m }
+    let nu = rings[0].len()
+    if nu < 2 || (closed_u && nu < 3) || (closed_v && nr < 3) { return m }
+    for i in 1..nr {
+        if rings[i].len() != nu { return m }
+    }
+    let cols = if closed_u { nu + 1 } else { nu }
+    let rows = if closed_v { nr + 1 } else { nr }
+    // Arc-length v along ring centroids (fallback to uniform index).
+    let centers = Vec.with_capacity<V3>(nr)
+    for i in 0..nr { centers.push(mops_ring_centroid(rings[i])) }
+    let arc = Vec.with_capacity<f64>(rows)
+    let total = 0.0f64
+    for i in 0..rows {
+        if i > 0 {
+            let a = centers[(i - 1) % nr]
+            let b = centers[i % nr]
+            let d = b.sub(a)
+            total += std.f64.sqrt(d.x.to_f64() * d.x.to_f64() + d.y.to_f64() * d.y.to_f64() + d.z.to_f64() * d.z.to_f64())
+        }
+        arc.push(total)
+    }
+    let use_arc = std.f64.is_finite(total) && total > 1.0e-9
+    let do_cap = cap && closed_u && !closed_v
+    let cap_v = if do_cap { 2 * (nu + 1) } else { 0u64 }
+    let cap_i = if do_cap { 2 * nu * 3 } else { 0u64 }
+    m.positions.reserve(rows * cols + cap_v); m.normals.reserve(rows * cols + cap_v)
+    m.uvs.reserve(rows * cols + cap_v)
+    m.indices.reserve((rows - 1) * (cols - 1) * 6 + cap_i)
+    for i in 0..rows {
+        let ri = i % nr
+        let v = if use_arc { (arc[i] / total).to_f32() } else { i.to_f32() / (rows - 1).to_f32() }
+        for j in 0..cols {
+            let p = rings[ri][j % nu]
+            let u = j.to_f32() / (cols - 1).to_f32()
+            m.vertex(p, v3(0.0, 1.0, 0.0), u, v)
+            if i + 1 < rows && j + 1 < cols {
+                let a = i * cols + j
+                m.triangle(a, a + 1, a + cols)
+                m.triangle(a + cols, a + 1, a + cols + 1)
+            }
+        }
+    }
+    mesh_recompute_normals(mut m)
+    if closed_u {
+        for i in 0..rows {
+            let a = i * cols
+            let b = a + nu
+            let avg = mops_unit_or(m.normals[a].add(m.normals[b]), m.normals[a])
+            m.normals[a] = avg; m.normals[b] = avg
+        }
+    }
+    if closed_v {
+        let last = nr * cols
+        for j in 0..cols {
+            let avg = mops_unit_or(m.normals[j].add(m.normals[last + j]), m.normals[j])
+            m.normals[j] = avg; m.normals[last + j] = avg
+        }
+    }
+    if do_cap {
+        // Start cap (ring 0): reversed winding relative to ring progression.
+        let c0 = centers[0]
+        let n0_acc = v3(0.0, 0.0, 0.0)
+        for j in 0..nu {
+            let p0 = rings[0][j]; let p1 = rings[0][(j + 1) % nu]
+            n0_acc = n0_acc.add(p1.sub(c0).cross(p0.sub(c0)))
+        }
+        let n0 = mops_unit_or(n0_acc, v3(0.0, -1.0, 0.0))
+        let b0 = m.positions.len()
+        m.vertex(c0, n0, 0.5, 0.5)
+        for j in 0..nu { m.vertex(rings[0][j], n0, j.to_f32() / nu.to_f32(), 0.0) }
+        for j in 0..nu { m.triangle(b0, b0 + 1 + (j + 1) % nu, b0 + 1 + j) }
+
+        // End cap (ring nr - 1).
+        let c1 = centers[nr - 1]
+        let n1_acc = v3(0.0, 0.0, 0.0)
+        for j in 0..nu {
+            let p0 = rings[nr - 1][j]; let p1 = rings[nr - 1][(j + 1) % nu]
+            n1_acc = n1_acc.add(p0.sub(c1).cross(p1.sub(c1)))
+        }
+        let n1 = mops_unit_or(n1_acc, v3(0.0, 1.0, 0.0))
+        let b1 = m.positions.len()
+        m.vertex(c1, n1, 0.5, 0.5)
+        for j in 0..nu { m.vertex(rings[nr - 1][j], n1, j.to_f32() / nu.to_f32(), 1.0) }
+        for j in 0..nu { m.triangle(b1, b1 + 1 + j, b1 + 1 + (j + 1) % nu) }
+    }
+    m
+}
+
+@derive(Copy)
+priv struct LoopEdge {
+    priv a: u32, priv b: u32, priv o0: u32, priv o1: u32, priv cnt: u32, priv next: Option<u32>,
+}
+
+priv fn mops_loop_once(m: Mesh3D) -> Mesh3D {
+    let nv = m.positions.len()
+    let tris = m.indices.len() / 3
+    let est_e = tris + tris / 2 + 4
+    let want = if nv > (1u64 << 27u64) { 1u64 << 28u64 } else { nv * 2 }
+    let cap: u64 = 16
+    while cap < want { cap = cap << 1u64 }
+    let mask = cap - 1
+    let head: Vec<Option<u32>> = Vec.filled(cap, .None)
+    let edges = Vec.with_capacity<LoopEdge>(est_e)
+    let pos = m.positions.view_of()
+    let nrm = m.normals.view_of()
+    let uvs = m.uvs.view_of()
+    let idx = m.indices.view_of()
+    let tri_e = Vec.with_capacity<u32>(tris * 3)
+    for t in 0..tris {
+        let i0 = idx[3 * t]; let i1 = idx[3 * t + 1]; let i2 = idx[3 * t + 2]
+        let triples: [(u32, u32, u32); 3] = [(i0, i1, i2), (i1, i2, i0), (i2, i0, i1)]
+        for k in 0..3u64 {
+            let (a, b, opp) = triples[k]
+            let lo = if a < b { a.to_u64() } else { b.to_u64() }
+            let hi = if a < b { b.to_u64() } else { a.to_u64() }
+            let slot = ((lo << 1u64) + hi) & mask
+            let cur = head[slot]
+            let found: Option<u32> = .None
+            while cur is .Some(id) {
+                let iu = id.to_u64()
+                let ed = edges[iu]
+                if (ed.a == a && ed.b == b) || (ed.a == b && ed.b == a) {
+                    let o1 = if ed.cnt == 1u32 { opp } else { ed.o1 }
+                    edges[iu] = LoopEdge { o1, cnt: ed.cnt + 1u32, ..ed }
+                    found = .Some(id)
+                    break
+                }
+                cur = ed.next
+            }
+            let eid = match found {
+                .Some(id) => id
+                .None => {
+                    let id = edges.len().to_u32()
+                    let prev = head[slot]
+                    head[slot] = .Some(id)
+                    edges.push(LoopEdge { a, b, o0: opp, o1: opp, cnt: 1u32, next: prev })
+                    id
+                }
+            }
+            tri_e.push(eid)
+        }
+    }
+
+    let zero = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    let deg = Vec.filled<u32>(nv, 0u32)
+    let bdeg = Vec.filled<u32>(nv, 0u32)
+    let nsum = Vec.filled<V3>(nv, zero)
+    let bsum = Vec.filled<V3>(nv, zero)
+    let ne = edges.len()
+    for e in 0..ne {
+        let ed = edges[e]
+        let a = ed.a.to_u64(); let b = ed.b.to_u64()
+        let pa = pos[a]; let pb = pos[b]
+        deg[a] += 1u32; deg[b] += 1u32
+        let na = nsum[a]; let nb = nsum[b]
+        nsum[a] = V3 { x: na.x + pb.x, y: na.y + pb.y, z: na.z + pb.z }
+        nsum[b] = V3 { x: nb.x + pa.x, y: nb.y + pa.y, z: nb.z + pa.z }
+        if ed.cnt == 1u32 {
+            bdeg[a] += 1u32; bdeg[b] += 1u32
+            let ba = bsum[a]; let bb = bsum[b]
+            bsum[a] = V3 { x: ba.x + pb.x, y: ba.y + pb.y, z: ba.z + pb.z }
+            bsum[b] = V3 { x: bb.x + pa.x, y: bb.y + pa.y, z: bb.z + pa.z }
+        }
+    }
+
+    let out = Mesh3D {}
+    out.positions.reserve(nv + ne); out.normals.reserve(nv + ne); out.uvs.reserve(nv + ne)
+    out.indices.reserve(tris * 12)
+    // Even (original) vertices using Warren's Loop weights and boundary crease rule.
+    for i in 0..nv {
+        let p = pos[i]
+        let np = if bdeg[i] == 2u32 {
+            let bs = bsum[i]
+            V3 { x: p.x * 0.75f32 + bs.x * 0.125f32, y: p.y * 0.75f32 + bs.y * 0.125f32, z: p.z * 0.75f32 + bs.z * 0.125f32 }
+        } else if bdeg[i] > 0u32 || deg[i] < 3u32 {
+            p
+        } else {
+            let k = deg[i].to_f32()
+            let beta = if deg[i] == 3u32 { 3.0f32 / 16.0f32 } else { 3.0f32 / (8.0f32 * k) }
+            let w = 1.0f32 - k * beta
+            let ns = nsum[i]
+            V3 { x: p.x * w + ns.x * beta, y: p.y * w + ns.y * beta, z: p.z * w + ns.z * beta }
+        }
+        out.positions.push(np); out.normals.push(nrm[i]); out.uvs.push(uvs[i])
+    }
+    // Odd (edge) vertices.
+    for e in 0..ne {
+        let ed = edges[e]
+        let a = ed.a.to_u64(); let b = ed.b.to_u64()
+        let pa = pos[a]; let pb = pos[b]
+        let np = if ed.cnt == 2u32 {
+            let po0 = pos[ed.o0.to_u64()]; let po1 = pos[ed.o1.to_u64()]
+            V3 {
+                x: (pa.x + pb.x) * 0.375f32 + (po0.x + po1.x) * 0.125f32,
+                y: (pa.y + pb.y) * 0.375f32 + (po0.y + po1.y) * 0.125f32,
+                z: (pa.z + pb.z) * 0.375f32 + (po0.z + po1.z) * 0.125f32,
+            }
+        } else {
+            V3 { x: (pa.x + pb.x) * 0.5f32, y: (pa.y + pb.y) * 0.5f32, z: (pa.z + pb.z) * 0.5f32 }
+        }
+        let ua = uvs[a]; let ub = uvs[b]
+        let na = nrm[a]; let nb = nrm[b]
+        let nn = mops_unit_or(V3 { x: na.x + nb.x, y: na.y + nb.y, z: na.z + nb.z }, na)
+        out.positions.push(np); out.normals.push(nn)
+        out.uvs.push(UV3D { u: 0.5f32 * (ua.u + ub.u), v: 0.5f32 * (ua.v + ub.v) })
+    }
+    // 1-to-4 triangle split preserving CCW winding.
+    let base = nv.to_u32()
+    for t in 0..tris {
+        let i0 = m.indices[3 * t]
+        let i1 = m.indices[3 * t + 1]
+        let i2 = m.indices[3 * t + 2]
+        let m0 = base + tri_e[3 * t]
+        let m1 = base + tri_e[3 * t + 1]
+        let m2 = base + tri_e[3 * t + 2]
+        out.indices.push(i0); out.indices.push(m0); out.indices.push(m2)
+        out.indices.push(m0); out.indices.push(i1); out.indices.push(m1)
+        out.indices.push(m2); out.indices.push(m1); out.indices.push(i2)
+        out.indices.push(m0); out.indices.push(m1); out.indices.push(m2)
+    }
+    out
+}
+
+/// Apply `iters` passes of Loop subdivision (Warren weights on interior vertices,
+/// `1/8-3/4-1/8` on boundary vertices, linear UV midpoints) and recompute smooth
+/// area-weighted normals. Each pass multiplies the triangle count by 4 (stops
+/// early if the next pass would exceed `4_000_000` triangles).
+pub fn mesh_subdiv_loop(m: Mesh3D, iters: u32) -> Mesh3D {
+    let nv = m.positions.len()
+    let ni = m.indices.len()
+    if iters == 0u32 || nv == 0 || ni < 3 || ni % 3 != 0 ||
+       m.normals.len() != nv || m.uvs.len() != nv {
+        return mops_clone(m)
+    }
+    for i in 0..ni {
+        if m.indices[i].to_u64() >= nv { return mops_clone(m) }
+    }
+    let cur = mops_clone(m)
+    for _ in 0..iters {
+        let tris = cur.indices.len() / 3
+        if tris > SUBDIV_MAX_TRIS / 4 { break }
+        cur = mops_loop_once(cur)
+    }
+    mesh_recompute_normals(mut cur)
+    cur
+}

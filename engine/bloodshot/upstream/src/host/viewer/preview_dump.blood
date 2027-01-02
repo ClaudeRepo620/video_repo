@@ -1,0 +1,513 @@
+/// The pure CPU inspection readers behind `--dump-layout`: one or more frames of a `Scene`
+/// evaluated with no GPU and no `WindowShell`, formatted as JSON (every visible run, box and
+/// `Stage.tag` region with rest and post-layer `view_rect` bounds, clip, margins, alpha and
+/// decoded text, plus timeline, camera, lens and pre-comp state) or as a compact table, plus
+/// the beat naming the labeled stills and the contact strip use.
+namespace bloodshot
+
+// ── Pure CPU layout dump (`--dump-layout <t>s --json`) ──────────────────────────────────────────
+
+@inline @budget(max_heap_allocs: 0)
+priv fn finite_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v == 0.0 { 0.0 } else { v }
+}
+
+priv fn fmt_rect_json(x: f32, y: f32, w: f32, h: f32) -> str {
+    let fx = finite_f32(x)
+    let fy = finite_f32(y)
+    let fw = finite_f32(w)
+    let fh = finite_f32(h)
+    "{\"x\":$fx,\"y\":$fy,\"w\":$fw,\"h\":$fh}"
+}
+
+priv fn fmt_margins_json(x: f32, y: f32, w: f32, h: f32, vw: f32, vh: f32) -> str {
+    let ml = finite_f32(x)
+    let mt = finite_f32(y)
+    let mr = finite_f32(vw - (x + w))
+    let mb = finite_f32(vh - (y + h))
+    "{\"left\":$ml,\"top\":$mt,\"right\":$mr,\"bottom\":$mb}"
+}
+
+priv fn decode_run_text(bytes: [u8], off: u32, len: u32) -> str {
+    let start = off.to_u64()
+    let end = start + len.to_u64()
+    if len == 0u32 || end > bytes.len {
+        return ""
+    }
+    let tmp: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for i in start..end {
+        tmp.push(bytes[i])
+    }
+    try { std.text.from_utf8(tmp)? } catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+}
+
+priv fn active_beat_name(beats: [Beat], t_ns: u64) -> str {
+    let name = ""
+    for i in 0..beats.len {
+        if beats[i].at_ns <= t_ns {
+            name = beats[i].name.clone()
+        }
+    }
+    name
+}
+
+priv fn quad_kind_name(kind: u32) -> str {
+    if kind == ui.engine.QUAD_RECT { "rect" }
+    else if kind == ui.engine.QUAD_VIBRANCY { "vibrancy" }
+    else if kind == ui.engine.QUAD_GLASS { "glass" }
+    else if kind == ui.engine.QUAD_GLASS_PILL { "glass_pill" }
+    else if kind == ui.engine.QUAD_GLOW { "glow" }
+    else { "other" }
+}
+
+/// Cue frames are the first frame at or after the authored time. Track velocity is in units
+/// per second at the exact probe time, including the outgoing derivative at a cue boundary.
+priv fn append_timeline_json(mut out: str, tl: CompiledTimeline, cuts: [u64], duration_ns: u64, fps: Fps, t_ns: u64) {
+    out.push("\"timeline\":{\"fps\":${fps.to_u64()},\"duration_ns\":$duration_ns,")
+    out.push("\"total_frames\":${total_frames_for(duration_ns, fps)},\"beats\":[")
+    for i in 0..tl.beats.len() {
+        if i > 0 { out.push(",") }
+        let b = tl.beats[i]
+        let name = std.json.encode(b.name)
+        out.push("{\"id\":${b.id.raw},\"name\":$name,\"time_ns\":${b.at_ns},\"frame\":${cut_frame(b.at_ns, fps)}}")
+    }
+    out.push("],\"cuts\":[")
+    for i in 0..cuts.len {
+        if i > 0 { out.push(",") }
+        out.push("{\"time_ns\":${cuts[i]},\"frame\":${cut_frame(cuts[i], fps)}}")
+    }
+    out.push("],\"tracks\":[")
+    let first = true
+    for i in 0..tl.tracks.len() {
+        if i >= tl.track_names.len() || tl.track_names[i].len == 0 { continue }
+        if !first { out.push(",") }
+        first = false
+        let name = std.json.encode(tl.track_names[i])
+        let p = tl.pose(TrackId { raw: i.to_u32() }, t_ns)
+        out.push("{\"id\":$i,\"name\":$name,\"value\":${finite_f32(p.x)},\"velocity\":${finite_f32(p.v)}}")
+    }
+    out.push("]},")
+}
+
+/// The vector camera is active when a rig is installed, even at rest. Like the renderer, use
+/// the evaluated lens and the layer transforms already projected into screen points by the rig.
+priv fn append_camera_json(mut out: str, rig: Option<CameraRig>, spec: CanvasSpec, stage: Stage, t_ns: u64) -> CameraPose {
+    let active = rig is .Some(_)
+    let c = match rig {
+        Option.Some(cam) => cam.sample_on(stage.tl, t_ns, stage.glide_clock())
+        Option.None => CameraPose.identity(spec.logical_w(), spec.logical_h())
+    }
+    out.push("\"camera\":{\"active\":$active,\"moving\":${c.moving},\"x\":${finite_f32(c.x)},")
+    out.push("\"y\":${finite_f32(c.y)},\"zoom\":${finite_f32(c.zoom)},")
+    out.push("\"shake_dx\":${finite_f32(c.shake_dx)},\"shake_dy\":${finite_f32(c.shake_dy)},")
+    out.push("\"vignette\":${finite_f32(c.vignette)},\"loose\":${finite_f32(c.loose)},")
+    out.push("\"vw_pt\":${finite_f32(c.vw_pt)},\"vh_pt\":${finite_f32(c.vh_pt)}},")
+    let l = stage.lens
+    out.push("\"lens\":{\"active\":${l.is_active()},\"pitch_deg\":${finite_f32(l.pitch_deg)},")
+    out.push("\"yaw_deg\":${finite_f32(l.yaw_deg)},\"roll_deg\":${finite_f32(l.roll_deg)},")
+    out.push("\"zoom\":${finite_f32(l.zoom)},")
+    out.push("\"focus_u\":${finite_f32(l.focus_u)},\"focus_v\":${finite_f32(l.focus_v)},")
+    out.push("\"screen_u\":${finite_f32(l.screen_u)},\"screen_v\":${finite_f32(l.screen_v)},")
+    out.push("\"focal_len\":${finite_f32(l.focal_len)},")
+    out.push("\"bokeh_px\":${finite_f32(l.bokeh_px)},\"focus_band\":${finite_f32(l.focus_band)},")
+    out.push("\"dof_slope\":${finite_f32(l.dof_slope)},\"vignette\":${finite_f32(l.vignette)},")
+    out.push("\"sheen\":${finite_f32(l.sheen)}},")
+    out.push("\"layers\":[")
+    for i in 0..stage.layers.len() {
+        if i > 0 { out.push(",") }
+        let layer = stage.layers[i]
+        let x = layer.xform
+        out.push("{\"index\":$i,\"node_lo\":${layer.node_lo},\"node_hi\":${layer.node_hi},")
+        out.push("\"anchor_x\":${finite_f32(x.anchor_x)},\"anchor_y\":${finite_f32(x.anchor_y)},")
+        if x.affine_basis() is .Some(m) {
+            out.push(
+                "\"basis\":{\"xx\":${finite_f32(m.xx)},\"xy\":${finite_f32(m.xy)},\"yx\":${finite_f32(m.yx)},\"yy\":${finite_f32(m.yy)}},"
+            )
+        }
+        out.push("\"tx\":${finite_f32(x.tx)},\"ty\":${finite_f32(x.ty)},\"sx\":${finite_f32(x.sx)},")
+        out.push("\"sy\":${finite_f32(x.sy)},\"rotate_deg\":${finite_f32(x.rotate_deg)},")
+        out.push("\"opacity\":${ui.clamp01(x.opacity)},\"blur_px\":${finite_f32(x.blur_px)}}")
+    }
+    out.push("],")
+    c
+}
+
+/// Keep all 64 bits of a real ui.Id in JSON readers that parse numbers as doubles.
+priv fn layout_source_json(s: LayoutSource) -> str {
+    let key = match s.id_bits {
+        .Some(bits) => "\"$bits\""
+        .None => "null"
+    }
+    match s.layer {
+        .Some(k) => "\"id\":$key,\"layer\":$k"
+        .None => "\"id\":$key"
+    }
+}
+
+priv fn append_tags_json(mut out: str, stage: Stage, cam: CameraPose, vw: f32, vh: f32) {
+    out.push("\"tags\":[")
+    for i in 0..stage.tags.len() {
+        if i > 0 { out.push(",") }
+        let t = stage.tags[i]
+        let name_q = std.json.encode(t.name)
+        let layer_s = match t.layer {
+            .Some(k) => "\"layer\":$k,"
+            .None => ""
+        }
+        let vr = map_layer_rect(stage.layers, t.layer, cam.rect(t.rect))
+        out.push("{\"name\":$name_q,$layer_s\"rect\":${fmt_rect_json(t.rect.x, t.rect.y, t.rect.w, t.rect.h)},")
+        out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
+        out.push("\"margins\":${fmt_margins_json(vr.x, vr.y, vr.w, vr.h, vw, vh)}}")
+    }
+    out.push("]")
+}
+
+/// `TextSystem` adapter that measures registered user faces with their exact `FaceTable` advances
+/// and kerning, falling back to `SfText` for built-in faces, unbound slots, or uncovered glyphs.
+priv struct MeasuredText {
+    base: SfText
+    tables: FaceTables
+}
+
+priv fn MeasuredText.exact_slice_w(t: MeasuredText, si: u64, view: [u8], from: u64, to: u64, pt: f32) -> Option<f32> {
+    if to <= from || to > view.len { return .None }
+    let s = std.text.from_utf8_lossy(view[from..to])
+    if t.tables.tables[si].covers(s) { .Some(t.tables.tables[si].advance(s, pt)) } else { .None }
+}
+
+impl ui.engine.TextSystem for MeasuredText {
+    fn line(t: MeasuredText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
+        if len > 0u32 {
+            if t.tables.slot(font.face) is .Some(si) {
+                let pt = font.effective_pt()
+                let from = at.to_u64()
+                let to = from + len.to_u64()
+                if t.exact_slice_w(si, bytes.view_of(), from, to, pt) is .Some(w) {
+                    return ui.engine.GlyphMetrics { w, h: t.base.line * pt, base: t.base.ascent * pt }
+                }
+            }
+        }
+        ui.engine.TextSystem.line(t.base, font, bytes, at, len)
+    }
+
+    fn wrap(t: MeasuredText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
+        if len == 0u32 { return ui.engine.TextSystem.wrap(t.base, font, bytes, at, len, width) }
+        let .Some(si) = t.tables.slot(font.face) else {
+            return ui.engine.TextSystem.wrap(t.base, font, bytes, at, len, width)
+        }
+        let pt = font.effective_pt()
+        let view = bytes.view_of()
+        let from = at.to_u64()
+        let to = from + len.to_u64()
+        if to > view.len() || !t.tables.tables[si].covers(std.text.from_utf8_lossy(view[from..to])) {
+            return ui.engine.TextSystem.wrap(t.base, font, bytes, at, len, width)
+        }
+        let space = t.tables.tables[si].advance(" ", pt)
+        let lines: u64 = 1
+        let cur: f32 = 0.0
+        let widest: f32 = 0.0
+        let word_at = from
+        for i in from..(to + 1) {
+            if i != to && view[i] != ' ' { continue }
+            if i > word_at {
+                let ww = t.tables.tables[si].advance(std.text.from_utf8_lossy(view[word_at..i]), pt)
+                if cur > 0.0 && cur + space + ww > width {
+                    if cur > widest { widest = cur }
+                    lines += 1
+                    cur = ww
+                } else if cur > 0.0 {
+                    cur = cur + space + ww
+                } else {
+                    cur = ww
+                }
+            }
+            word_at = i + 1
+        }
+        if cur > widest { widest = cur }
+        ui.engine.GlyphMetrics { w: widest, h: t.base.line * pt * lines.to_f32(), base: t.base.ascent * pt }
+    }
+
+    fn empty(t: MeasuredText, font: ui.Font) -> ui.engine.GlyphMetrics {
+        ui.engine.TextSystem.empty(t.base, font)
+    }
+}
+
+/// Registers any not-yet-loaded font files from `fonts` into `TextHost` and captures their
+/// `FaceTable` metrics for `--dump-layout`.
+priv fn scene_dump_text(fonts: [FontSpec]) -> MeasuredText needs { TextHost } {
+    let slots: Vec<u8> = []
+    for i in 0..fonts.len {
+        let f = fonts[i]
+        if f.slot >= ui.FACE_USER && !face_registered(f.slot) {
+            let _ = register_font_file(f.spec, f.slot)
+        }
+        slots.push(f.slot)
+    }
+    MeasuredText { base: SfText {}, tables: FaceTables.measure(slots.view_of()) }
+}
+
+priv fn format_layout_frame_json<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    text: T,
+    mut h: EvalHarness,
+) -> str {
+    let vw = spec.logical_w()
+    let vh = spec.logical_h()
+    let frame = ns_to_frame(t_ns, spec.fps)
+    eval_scene_frame_into(scene, frame, t_ns, text, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+
+    let sources = layout_sources(mut h, t_ns, spec.theme)
+    let bytes = h.slab.v.decl.bytes.view_of()
+    let beat_q = std.json.encode(active_beat_name(scene.tl.beats.view_of(), t_ns))
+    let tc_q = std.json.encode(format_timecode(t_ns))
+    let title_q = std.json.encode(scene.title)
+
+    let out = "{\"title\":$title_q,\"time_ns\":$t_ns,\"timecode\":$tc_q,\"frame\":$frame,\"beat\":$beat_q,"
+    out.push("\"viewport\":{\"w\":${finite_f32(vw)},\"h\":${finite_f32(vh)},\"width_px\":${spec.width_px.to_u64()},")
+    out.push("\"height_px\":${spec.height_px.to_u64()},\"scale\":${spec.scale.factor()}},")
+    append_timeline_json(mut out, scene.tl, scene.cuts, scene.duration_ns, spec.fps, t_ns)
+    let cam = append_camera_json(mut out, scene.camera, spec, h.stage, t_ns)
+
+    out.push("\"runs\":[")
+    let first_run = true
+    for i in 0..h.fb.runs.len() {
+        let tr = h.fb.runs[i]
+        let a_u8 = tr.rgba[3]
+        if a_u8 == 0u8 || tr.byte_len == 0u32 { continue }
+        let ra = std.simd.f32x4.to_array(tr.rect)
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        let rx = ra[0] + sh[0]
+        let ry = ra[1] + sh[1]
+        let rw = ra[2]
+        let rh = ra[3]
+        if !(rw > 0.0 && rh > 0.0) { continue }
+        let .Some(ca) = resolve_run_clip(tr, h.fb.clips.view_of()) else { continue }
+        let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(rx, ry, rw, rh), ca) else { continue }
+
+        if !first_run { out.push(",") }
+        first_run = false
+        let txt_q = std.json.encode(decode_run_text(bytes, tr.byte_off, tr.byte_len))
+        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
+        let alpha = finite_f32(a_u8.to_f32() / 255.0)
+        let size_pt = finite_f32(tr.size_milli.to_f32() / 64.0)
+        let overlay_s = if (tr.align & 128u8) != 0u8 { "true" } else { "false" }
+        let align_val = (tr.align & 3u8).to_u64()
+        let src = if i < sources.runs.len() { sources.runs[i] } else { LayoutSource {} }
+        let vr = map_layer_rect(h.stage.layers, src.layer, vis)
+        out.push("{\"index\":$i,${layout_source_json(src)},\"text\":$txt_q,\"rect\":${fmt_rect_json(rx, ry, rw, rh)},\"clip\":$clip_s,")
+        out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
+        out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
+        out.push("\"margins\":${fmt_margins_json(vis.x, vis.y, vis.w, vis.h, vw, vh)},\"alpha\":$alpha,")
+        out.push("\"rgba\":[${tr.rgba[0]},${tr.rgba[1]},${tr.rgba[2]},$a_u8],\"size_pt\":$size_pt,")
+        out.push("\"face\":${tr.face},\"align\":$align_val,\"loose\":${finite_f32(tr.loose)},\"overlay\":$overlay_s}")
+    }
+    out.push("],")
+
+    out.push("\"boxes\":[")
+    let first_box = true
+    for i in 0..h.fb.quads.len() {
+        let q = h.fb.quads[i]
+        let qa = std.simd.f32x4.to_array(q.rect)
+        let qx = qa[0]
+        let qy = qa[1]
+        let qw = qa[2]
+        let qh = qa[3]
+        if !(qw > 0.0 && qh > 0.0) { continue }
+        let fa = ui.clamp01(std.simd.f16x4.to_array(q.fill)[3].to_f32())
+        let ba = ui.clamp01(std.simd.f16x4.to_array(q.second_ink)[3].to_f32())
+        let sa = ui.clamp01(std.simd.f16x4.to_array(q.shadow)[3].to_f32())
+        let alpha = if fa > ba { fa } else { ba }
+        if sa > alpha { alpha = sa }
+        if !(alpha > 0.001) { continue }
+
+        let .Some(ca) = resolve_quad_clip(q, h.fb.clips.view_of()) else { continue }
+        let .Some((vis, has_clip)) = clip_visible_rect(ui.Rect.new(qx, qy, qw, qh), ca) else { continue }
+
+        if !first_box { out.push(",") }
+        first_box = false
+        let clip_s = if has_clip { fmt_rect_json(ca[0], ca[1], ca[2], ca[3]) } else { "null" }
+        let rad = finite_f32(std.simd.f16x4.to_array(q.radii)[0].to_f32())
+        let overlay_s = if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { "true" } else { "false" }
+        let kind_q = std.json.encode(quad_kind_name(q.kind))
+        let src = resolve_box_source(i, sources, h.stage)
+        let vr = map_layer_rect(h.stage.layers, src.layer, vis)
+        out.push("{\"index\":$i,${layout_source_json(src)},\"kind\":$kind_q,\"flags\":${q.flags},\"overlay\":$overlay_s,")
+        out.push("\"rect\":${fmt_rect_json(qx, qy, qw, qh)},\"clip\":$clip_s,")
+        out.push("\"visible_rect\":${fmt_rect_json(vis.x, vis.y, vis.w, vis.h)},")
+        out.push("\"view_rect\":${fmt_rect_json(vr.x, vr.y, vr.w, vr.h)},")
+        out.push("\"margins\":${fmt_margins_json(vis.x, vis.y, vis.w, vis.h, vw, vh)},\"alpha\":${finite_f32(alpha)},")
+        out.push("\"fill_alpha\":${finite_f32(fa)},\"border_alpha\":${finite_f32(ba)},\"radius\":$rad}")
+    }
+    out.push("],")
+    append_tags_json(mut out, h.stage, cam, vw, vh)
+    out.push("}")
+    out
+}
+
+/// Evaluates `scene` at `t_ns` on CPU. Run and box `rect`/`visible_rect` remain the original
+/// layout stream (after the vector camera, before layer and lens compositing); `view_rect` maps
+/// `visible_rect` through the owning `LayerTransform` (and `tags` carry authored `rect` plus
+/// post-camera, post-layer `view_rect`). `layer` indexes `layers` if set.
+pub fn dump_layout_json<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    text: T,
+) -> str {
+    let h = EvalHarness.for_spec(scene.tl, spec)
+    format_layout_frame_json(scene, spec, t_ns, text, mut h)
+}
+
+/// Evaluates `scene` across `times_ns` using one reusable `EvalHarness`, returning
+/// `{"frames":[...]}` in request order with each element matching `dump_layout_json`.
+priv fn format_layout_batch_json<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    times_ns: [u64],
+    text: T,
+) -> str {
+    let h = EvalHarness.for_spec(scene.tl, spec)
+    let out = "{\"frames\":["
+    for i in 0..times_ns.len {
+        if i > 0 { out.push(",") }
+        out.push(format_layout_frame_json(scene, spec, times_ns[i], text, mut h))
+    }
+    out.push("]}")
+    out
+}
+
+priv fn format_layout_frame_text<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    text: T,
+    mut h: EvalHarness,
+) -> str {
+    let vw = spec.logical_w()
+    let vh = spec.logical_h()
+    let frame = ns_to_frame(t_ns, spec.fps)
+    eval_scene_frame_into(scene, frame, t_ns, text, mut h.stage, mut h.slab, mut h.scratch, mut h.fb)
+    let bytes = h.slab.v.decl.bytes.view_of()
+    let out = "layout @ ${format_timecode(t_ns)} (F$frame, viewport ${finite_f32(vw)}x${finite_f32(vh)} pt, ${h.fb.runs.len()} runs, ${h.fb.quads.len()} boxes)"
+    for i in 0..h.fb.runs.len() {
+        let tr = h.fb.runs[i]
+        if tr.rgba[3] == 0u8 || tr.byte_len == 0u32 { continue }
+        let ra = std.simd.f32x4.to_array(tr.rect)
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        let txt = decode_run_text(bytes, tr.byte_off, tr.byte_len)
+        out.push("\n  run[$i] (${finite_f32(ra[0] + sh[0])}, ${finite_f32(ra[1] + sh[1])}, ")
+        out.push("${finite_f32(ra[2])}x${finite_f32(ra[3])}) a=${tr.rgba[3]} \"$txt\"")
+    }
+    for i in 0..h.fb.quads.len() {
+        let q = h.fb.quads[i]
+        let qa = std.simd.f32x4.to_array(q.rect)
+        let fa = ui.clamp01(std.simd.f16x4.to_array(q.fill)[3].to_f32())
+        if !(qa[2] > 0.0 && qa[3] > 0.0 && fa > 0.001) { continue }
+        out.push("\n  box[$i] ${quad_kind_name(q.kind)} (${finite_f32(qa[0])}, ${finite_f32(qa[1])}, ")
+        out.push("${finite_f32(qa[2])}x${finite_f32(qa[3])}) a=${finite_f32(fa)}")
+    }
+    if h.stage.tags.len() > 0 {
+        let cam = eval_cam_pose(scene, h.stage, t_ns)
+        for i in 0..h.stage.tags.len() {
+            let t = h.stage.tags[i]
+            let vr = map_layer_rect(h.stage.layers, t.layer, cam.rect(t.rect))
+            let layer_s = match t.layer { .Some(k) => " layer=$k", .None => "" }
+            out.push("\n  tag[$i] \"${t.name}\"$layer_s (${finite_f32(t.rect.x)}, ${finite_f32(t.rect.y)}, ")
+            out.push("${finite_f32(t.rect.w)}x${finite_f32(t.rect.h)}) -> view (${finite_f32(vr.x)}, ")
+            out.push("${finite_f32(vr.y)}, ${finite_f32(vr.w)}x${finite_f32(vr.h)})")
+        }
+    }
+    out
+}
+
+/// Evaluates `scene` purely on CPU at `t_ns` and formats a compact human-readable layout table.
+priv fn dump_layout_text<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    t_ns: u64,
+    text: T,
+) -> str {
+    let h = EvalHarness.for_spec(scene.tl, spec)
+    format_layout_frame_text(scene, spec, t_ns, text, mut h)
+}
+
+priv fn format_layout_batch_text<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    times_ns: [u64],
+    text: T,
+) -> str {
+    let h = EvalHarness.for_spec(scene.tl, spec)
+    let out = ""
+    for i in 0..times_ns.len {
+        if i > 0 { out.push("\n\n") }
+        out.push(format_layout_frame_text(scene, spec, times_ns[i], text, mut h))
+    }
+    out
+}
+
+/// Slugifies a beat name (`"01  Dictate"` -> `"dictate"`, `"Hero Reveal"` -> `"hero_reveal"`)
+/// for clean `<idx>_<slug>.png` filenames.
+pub fn beat_slug(name: str) -> str {
+    let raw: Vec<u8> = []
+    let prev_sep = true
+    for i in 0..name.len {
+        let b = name.byte(i)
+        let is_upper = b >= 'A' && b <= 'Z'
+        let is_lower = b >= 'a' && b <= 'z'
+        let is_digit = b >= '0' && b <= '9'
+        if is_upper {
+            raw.push(b + 32u8)
+            prev_sep = false
+        } else if is_lower || is_digit {
+            raw.push(b)
+            prev_sep = false
+        } else if !prev_sep {
+            raw.push('_')
+            prev_sep = true
+        }
+    }
+    let end: u64 = raw.len()
+    while end > 0 && raw[end - 1] == '_' {
+        end -= 1
+    }
+    // Strip leading numeric index prefix like `01_` when followed by a word so `00_dictate.png`
+    // avoids redundant `00_01_dictate.png` numbering.
+    let start: u64 = 0
+    let k: u64 = 0
+    while k < end && raw[k] >= '0' && raw[k] <= '9' {
+        k += 1
+    }
+    if k > 0 && k + 1 < end && raw[k] == '_' {
+        start = k + 1
+    }
+    let trimmed: Vec<u8> = []
+    for i in start..end {
+        trimmed.push(raw[i])
+    }
+    if trimmed.len() == 0 {
+        "beat"
+    } else {
+        try { std.text.from_utf8(trimmed)? } catch { std.Malformed { .. } => "beat" }
+    }
+}
+
+priv struct BeatCapture {
+    label: str
+    slug: str
+    t_ns: u64
+    is_mid: bool
+}
+
+priv fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = s.len
+    if n < width {
+        for _i in 0..(width - n) { out.push(" ") }
+    }
+    out
+}

@@ -1,0 +1,629 @@
+/// Agent-first motion choreography (`bloodshot`):
+/// - Spring presets: the house five (`spring_snappy`, `spring_smooth`, `spring_camera`,
+/// `spring_tactile`, `spring_settle`) and the playful `spring_jelly`, then `spring_quick`,
+/// `spring_bouncy`, `spring_crisp`, `spring_weighted`, `spring_calm`
+/// - Zero-allocation typed animated properties (`Prop`, `RectProp`, `ColorProp`)
+/// - Unified `Seq` choreography cursor with inline procedural foley and voice cues, so audio cues
+/// sit directly beside visual cues and shift automatically with every beat (rendered to WAV by
+/// `Seq.render_audio` in `host/seq_render.blood`; draw helpers live in `stage/draw.blood`)
+namespace bloodshot
+
+// =============================================================================
+// 1. Named Spring Presets
+// =============================================================================
+
+// The house five. Reach for these first.
+
+/// The default arrival: critically damped, pairs with `Ease.snap()` (`duration: 0.34, bounce: 0.0`).
+@inline
+pub fn spring_snappy() -> motion.Spring {
+    motion.Spring { duration: 0.34, bounce: 0.0 }
+}
+
+/// Unhurried critically damped layout move (`duration: 0.48, bounce: 0.0`).
+@inline
+pub fn spring_smooth() -> motion.Spring {
+    motion.Spring { duration: 0.48, bounce: 0.0 }
+}
+
+/// Critically damped camera glide: push-ins, pans and reframes (`duration: 0.56, bounce: 0.0`).
+@inline
+pub fn spring_camera() -> motion.Spring {
+    motion.Spring { duration: 0.56, bounce: 0.0 }
+}
+
+/// A press or a toggle you can feel: one small overshoot (`duration: 0.36, bounce: 0.14`).
+@inline
+pub fn spring_tactile() -> motion.Spring {
+    motion.Spring { duration: 0.36, bounce: 0.14 }
+}
+
+/// The house settle (`duration: 0.30, bounce: 0.20`): natural frequency 20.94 rad/s, damping
+/// ratio 0.80, the `k = 450, c = 34` spring. It lands in about 250 ms with a 1.5% overshoot
+/// that reads as weight, not bounce.
+@inline
+pub fn spring_settle() -> motion.Spring {
+    motion.Spring { duration: 0.30, bounce: 0.20 }
+}
+
+/// The playful jelly (`duration: 0.28, bounce: 0.62`): natural frequency 22.44 rad/s, damping
+/// ratio 0.38, the `Wiggle` `k = 500, c = 17` spring. It shoots 27.5% past its target at about
+/// 150 ms, swings back 7.6% under and rings out in roughly half a second. For personality on
+/// something small (a sticker, a badge, a reaction, a mascot), never for layout, type the viewer
+/// is reading or a camera. Its reversals are 9 frames apart at 60 fps, so the verifier reads it
+/// as a spring, not as `oscillation`.
+@inline
+pub fn spring_jelly() -> motion.Spring {
+    motion.Spring { duration: 0.28, bounce: 0.62 }
+}
+
+// Further presets.
+
+/// Quick responsive UI spring (`duration: 0.24, bounce: 0.08`).
+@inline
+pub fn spring_quick() -> motion.Spring {
+    motion.Spring { duration: 0.24, bounce: 0.08 }
+}
+
+/// Tactile playful morph spring (`duration: 0.34, bounce: 0.16`).
+@inline
+pub fn spring_bouncy() -> motion.Spring {
+    motion.Spring { duration: 0.34, bounce: 0.16 }
+}
+
+/// Fast critically damped micro-interaction spring (`duration: 0.20, bounce: 0.0`).
+@inline
+pub fn spring_crisp() -> motion.Spring {
+    motion.Spring { duration: 0.20, bounce: 0.0 }
+}
+
+/// Deliberate weighted layout/card move spring (`duration: 0.44, bounce: 0.04`).
+@inline
+pub fn spring_weighted() -> motion.Spring {
+    motion.Spring { duration: 0.44, bounce: 0.04 }
+}
+
+/// Calm zero-overshoot half-second settle (`duration: 0.50, bounce: 0.0`).
+@inline
+pub fn spring_calm() -> motion.Spring {
+    motion.Spring { duration: 0.50, bounce: 0.0 }
+}
+
+/// Unit-step settling tolerance matching `ui.motion.settling` (0.1% position, 1%/s velocity) so
+/// underdamped presets such as `spring_jelly` keep their full ring-out tail in `Seq.duration_ns`.
+priv const SPRING_SETTLE_EPS: f32 = 0.001
+
+@inline @budget(max_heap_allocs: 0)
+priv fn spring_settle_ns(sp: motion.Spring) -> u64 {
+    sec(motion.settling(sp, SPRING_SETTLE_EPS).to_f64())
+}
+
+// =============================================================================
+// 2. Typed Animated Properties (`Prop`, `RectProp`, `ColorProp`)
+// =============================================================================
+
+/// Typed scalar animated property wrapping a `TrackId`.
+@derive(Copy, Eq, Show)
+pub struct Prop {
+    pub id: TrackId
+}
+
+/// Instantaneously sets `p` to `val` at absolute timestamp `at_ns` without moving `seq.now()`.
+pub fn Prop.set_at(p: Prop, mut seq: Seq, at_ns: u64, val: f32) {
+    let _ = seq.tl.retarget_or_set(p.id, at_ns, val)
+    seq.note_end(at_ns)
+}
+
+/// Retargets `p` toward `to` with spring `sp` at absolute timestamp `at_ns` without moving `seq.now()`.
+pub fn Prop.spring_at(p: Prop, mut seq: Seq, at_ns: u64, to: f32, sp: motion.Spring) {
+    let settle = spring_settle_ns(sp)
+    let _ = seq.tl.retarget_or_spring(p.id, to, SpringCue { at_ns, spring: sp, beat_ns: settle })
+    seq.note_end(std.u64.saturating_add(at_ns, settle))
+}
+
+/// Tweens `p` toward `to` over `span` without moving `seq.now()`.
+pub fn Prop.ease_at(p: Prop, mut seq: Seq, to: f32, span: EaseSpan) {
+    let _ = seq.tl.retarget_or_ease(p.id, to, span)
+    seq.note_end(std.u64.saturating_add(span.at_ns, span.duration_ns))
+}
+
+/// Instantaneously sets `p` to `val` at `seq.now()`.
+pub fn Prop.set(p: Prop, mut seq: Seq, val: f32) {
+    p.set_at(mut seq, seq.cursor_ns, val)
+}
+
+/// Retargets `p` toward `target` with spring `sp` at `seq.now()` (preserving live velocity).
+pub fn Prop.spring_to(p: Prop, mut seq: Seq, target: f32, sp: motion.Spring) {
+    p.spring_at(mut seq, seq.cursor_ns, target, sp)
+}
+
+/// Tweens `p` toward `target` over `dur_ns` with analytic `ease` starting at `seq.now()`.
+pub fn Prop.ease_to(p: Prop, mut seq: Seq, dur_ns: u64, target: f32, ease: Ease) {
+    p.ease_at(mut seq, target, EaseSpan { at_ns: seq.cursor_ns, duration_ns: dur_ns, ease })
+}
+
+/// Typed 4-channel rectangle animated property `(x, y, width, height)` in logical points.
+@derive(Copy, Eq, Show)
+pub struct RectProp {
+    pub x: TrackId
+    pub y: TrackId
+    pub width: TrackId
+    pub height: TrackId
+}
+
+/// Instantaneously sets `rp` to `val` at absolute timestamp `at_ns` without moving `seq.now()`.
+pub fn RectProp.set_at(rp: RectProp, mut seq: Seq, at_ns: u64, val: ui.Rect) {
+    let _ = seq.tl.retarget_or_set(rp.x, at_ns, val.x)
+    let _ = seq.tl.retarget_or_set(rp.y, at_ns, val.y)
+    let _ = seq.tl.retarget_or_set(rp.width, at_ns, val.w)
+    let _ = seq.tl.retarget_or_set(rp.height, at_ns, val.h)
+    seq.note_end(at_ns)
+}
+
+/// Retargets all 4 channels of `rp` toward `to` with spring `sp` at absolute timestamp `at_ns`
+/// without moving `seq.now()`.
+pub fn RectProp.spring_at(rp: RectProp, mut seq: Seq, at_ns: u64, to: ui.Rect, sp: motion.Spring) {
+    let settle = spring_settle_ns(sp)
+    let cue = SpringCue { at_ns, spring: sp, beat_ns: settle }
+    let _ = seq.tl.retarget_or_spring(rp.x, to.x, cue)
+    let _ = seq.tl.retarget_or_spring(rp.y, to.y, cue)
+    let _ = seq.tl.retarget_or_spring(rp.width, to.w, cue)
+    let _ = seq.tl.retarget_or_spring(rp.height, to.h, cue)
+    seq.note_end(std.u64.saturating_add(at_ns, settle))
+}
+
+/// Tweens all 4 channels of `rp` toward `to` over `span` without moving `seq.now()`.
+pub fn RectProp.ease_at(rp: RectProp, mut seq: Seq, to: ui.Rect, span: EaseSpan) {
+    let _ = seq.tl.retarget_or_ease(rp.x, to.x, span)
+    let _ = seq.tl.retarget_or_ease(rp.y, to.y, span)
+    let _ = seq.tl.retarget_or_ease(rp.width, to.w, span)
+    let _ = seq.tl.retarget_or_ease(rp.height, to.h, span)
+    seq.note_end(std.u64.saturating_add(span.at_ns, span.duration_ns))
+}
+
+/// Instantaneously sets `rp` to `val` at `seq.now()`.
+pub fn RectProp.set(rp: RectProp, mut seq: Seq, val: ui.Rect) {
+    rp.set_at(mut seq, seq.cursor_ns, val)
+}
+
+/// Retargets all 4 channels of `rp` toward `target` with spring `sp` at `seq.now()`.
+pub fn RectProp.spring_to(rp: RectProp, mut seq: Seq, target: ui.Rect, sp: motion.Spring) {
+    rp.spring_at(mut seq, seq.cursor_ns, target, sp)
+}
+
+/// Tweens all 4 channels of `rp` toward `target` over `dur_ns` with `ease` at `seq.now()`.
+pub fn RectProp.ease_to(rp: RectProp, mut seq: Seq, dur_ns: u64, target: ui.Rect, ease: Ease) {
+    rp.ease_at(mut seq, target, EaseSpan { at_ns: seq.cursor_ns, duration_ns: dur_ns, ease })
+}
+
+/// Typed linear-light RGBA animated color property.
+@derive(Copy, Eq, Show)
+pub struct ColorProp {
+    pub r: TrackId
+    pub g: TrackId
+    pub b: TrackId
+    pub a: TrackId
+}
+
+/// Instantaneously sets `cp` to `val` at absolute timestamp `at_ns` without moving `seq.now()`.
+pub fn ColorProp.set_at(cp: ColorProp, mut seq: Seq, at_ns: u64, val: ui.Color) {
+    let _ = seq.tl.retarget_or_set(cp.r, at_ns, val.r)
+    let _ = seq.tl.retarget_or_set(cp.g, at_ns, val.g)
+    let _ = seq.tl.retarget_or_set(cp.b, at_ns, val.b)
+    let _ = seq.tl.retarget_or_set(cp.a, at_ns, val.a)
+    seq.note_end(at_ns)
+}
+
+/// Tweens linear-light RGBA channels of `cp` toward `to` over `span` without moving `seq.now()`.
+pub fn ColorProp.ease_at(cp: ColorProp, mut seq: Seq, to: ui.Color, span: EaseSpan) {
+    let _ = seq.tl.retarget_or_ease(cp.r, to.r, span)
+    let _ = seq.tl.retarget_or_ease(cp.g, to.g, span)
+    let _ = seq.tl.retarget_or_ease(cp.b, to.b, span)
+    let _ = seq.tl.retarget_or_ease(cp.a, to.a, span)
+    seq.note_end(std.u64.saturating_add(span.at_ns, span.duration_ns))
+}
+
+/// Retargets linear-light RGBA channels of `cp` toward `to` with spring `sp` at `at_ns`
+/// without moving `seq.now()`.
+pub fn ColorProp.spring_at(cp: ColorProp, mut seq: Seq, at_ns: u64, to: ui.Color, sp: motion.Spring) {
+    let settle = spring_settle_ns(sp)
+    let cue = SpringCue { at_ns, spring: sp, beat_ns: settle }
+    let _ = seq.tl.retarget_or_spring(cp.r, to.r, cue)
+    let _ = seq.tl.retarget_or_spring(cp.g, to.g, cue)
+    let _ = seq.tl.retarget_or_spring(cp.b, to.b, cue)
+    let _ = seq.tl.retarget_or_spring(cp.a, to.a, cue)
+    seq.note_end(std.u64.saturating_add(at_ns, settle))
+}
+
+/// Instantaneously sets `cp` to `val` at `seq.now()`.
+pub fn ColorProp.set(cp: ColorProp, mut seq: Seq, val: ui.Color) {
+    cp.set_at(mut seq, seq.cursor_ns, val)
+}
+
+/// Tweens linear-light RGBA channels of `cp` toward `target` over `dur_ns` with `ease` at `seq.now()`.
+pub fn ColorProp.ease_to(cp: ColorProp, mut seq: Seq, dur_ns: u64, target: ui.Color, ease: Ease) {
+    cp.ease_at(mut seq, target, EaseSpan { at_ns: seq.cursor_ns, duration_ns: dur_ns, ease })
+}
+
+/// Retargets linear-light RGBA channels of `cp` toward `target` with spring `sp` at `seq.now()`.
+pub fn ColorProp.spring_to(cp: ColorProp, mut seq: Seq, target: ui.Color, sp: motion.Spring) {
+    cp.spring_at(mut seq, seq.cursor_ns, target, sp)
+}
+
+// =============================================================================
+// 3. Unified `Seq` Choreography Cursor + Inline Audio
+// =============================================================================
+
+/// Queued inline audio operation authored directly alongside visual choreography cues.
+pub enum SeqAudioOp {
+    Tap { at_ns: u64, freq_hz: f64, drop_ratio: f64, dur_ms: f64, click_mix: f64, pan: f32, gain: f64 }
+    Chime { at_ns: u64, freq_hz: f64, dur_ms: f64, harm2: f64, pan: f32, gain: f64 }
+    Sweep { at_ns: u64, dur_ms: f64, f0: f64, f1: f64, q: f64, pan0: f32, pan1: f32, gain: f64 }
+    Brush { at_ns: u64, dur_ms: f64, freq_hz: f64, pan: f32, gain: f64 }
+    GlideTone { at_ns: u64, dur_ms: f64, f0: f64, f1: f64, pan0: f32, pan1: f32, gain: f64 }
+    SubLock { at_ns: u64, f0: f64, f1: f64, dur_ms: f64, gain: f64 }
+    Voice { at_ns: u64, wav_path: str, gain_db: f32 }
+}
+
+/// Unified choreography cursor pairing a `Timeline` with a movable `cursor_ns` clock and queued
+/// inline procedural foley / Fish Audio voice clips.
+pub struct Seq {
+    pub tl: Timeline
+    pub cursor_ns: u64
+    pub end_ns: u64
+    pub sfx_ops: Vec<SeqAudioOp>
+}
+
+/// Creates a fresh choreography cursor at `0 ns`.
+pub fn Seq.new() -> Seq {
+    Seq {
+        tl: Timeline.new()
+        cursor_ns: 0
+        end_ns: 0
+        sfx_ops: []
+    }
+}
+
+priv fn Seq.note_end(mut seq: Seq, t_ns: u64) {
+    if t_ns > seq.end_ns { seq.end_ns = t_ns }
+    if t_ns > seq.tl.end_ns { seq.tl.end_ns = t_ns }
+}
+
+/// Current choreography cursor timestamp in nanoseconds.
+pub fn Seq.now(seq: Seq) -> u64 {
+    seq.cursor_ns
+}
+
+/// Total authored timeline duration (`max(end_ns, tl.end_ns)`).
+pub fn Seq.duration_ns(seq: Seq) -> u64 {
+    if seq.end_ns > seq.tl.end_ns { seq.end_ns } else { seq.tl.end_ns }
+}
+
+/// Moves the choreography cursor to absolute timestamp `at_ns`.
+pub fn Seq.seek(mut seq: Seq, at_ns: u64) {
+    seq.cursor_ns = at_ns
+    seq.note_end(at_ns)
+}
+
+/// Advances the choreography cursor forward by `dur_ns` (saturating at `u64.MAX`).
+pub fn Seq.advance(mut seq: Seq, dur_ns: u64) {
+    seq.cursor_ns = std.u64.saturating_add(seq.cursor_ns, dur_ns)
+    seq.note_end(seq.cursor_ns)
+}
+
+/// Holds the current state for `dur_ns` (advancing `cursor_ns` and extending `end_ns`).
+pub fn Seq.hold(mut seq: Seq, dur_ns: u64) {
+    seq.advance(dur_ns)
+}
+
+/// Pulls the choreography cursor backward by `back_ns` (saturating at `0 ns`) so the next cue
+/// overlaps the preceding transition musically.
+pub fn Seq.overlap(mut seq: Seq, back_ns: u64) {
+    seq.cursor_ns = if seq.cursor_ns > back_ns { seq.cursor_ns - back_ns } else { 0 }
+}
+
+/// Records a named beat marker at `seq.now()` and returns its timestamp in nanoseconds.
+pub fn Seq.beat(mut seq: Seq, name: str) -> u64 {
+    let at = seq.cursor_ns
+    let _ = seq.tl.beat(name, at)
+    seq.note_end(at)
+    at
+}
+
+/// Declares a scalar `Prop` starting at `init`.
+pub fn Seq.prop(mut seq: Seq, name: str, init: f32) -> Prop {
+    Prop { id: seq.tl.track(name, init) }
+}
+
+/// Declares a 4-track `RectProp` starting at `init`.
+pub fn Seq.rect(mut seq: Seq, name: str, init: ui.Rect) -> RectProp {
+    RectProp {
+        x: seq.tl.track("$name.x", init.x)
+        y: seq.tl.track("$name.y", init.y)
+        width: seq.tl.track("$name.w", init.w)
+        height: seq.tl.track("$name.h", init.h)
+    }
+}
+
+/// Declares a 4-track linear-light `ColorProp` starting at `init`.
+pub fn Seq.color(mut seq: Seq, name: str, init: ui.Color) -> ColorProp {
+    ColorProp {
+        r: seq.tl.track("$name.r", init.r)
+        g: seq.tl.track("$name.g", init.g)
+        b: seq.tl.track("$name.b", init.b)
+        a: seq.tl.track("$name.a", init.a)
+    }
+}
+
+@inline @budget(max_heap_allocs: 0)
+priv fn audio_end_ns(at_ns: u64, dur_ms: f64) -> u64 {
+    let d: u64 = if dur_ms > 0.0 && std.f64.is_finite(dur_ms) {
+        let ns_f = dur_ms * 1_000_000.0 + 0.5
+        if ns_f >= std.u64.MAX.to_f64() { std.u64.MAX } else { ns_f.to_u64() }
+    } else if dur_ms > 0.0 {
+        std.u64.MAX
+    } else {
+        0u64
+    }
+    std.u64.saturating_add(at_ns, d)
+}
+
+/// Queues mixing a WAV narration/audio file at absolute timestamp `at_ns` without moving `seq.now()`.
+/// Notes `at_ns` as the lower bound on duration (the WAV file's own length is read in `Seq.render_audio`).
+pub fn Seq.voice_at(mut seq: Seq, at_ns: u64, wav_path: str, gain_db: f32) {
+    seq.sfx_ops.push(SeqAudioOp.Voice { at_ns, wav_path: wav_path.clone(), gain_db })
+    seq.note_end(at_ns)
+}
+
+/// Pitch, drop, duration, stereo pan, and gain for `Seq.tap` and `Seq.tap_at`.
+@derive(Copy)
+pub struct TapSpec {
+    pub frequency_hz: f64 = 420.0
+    pub drop_ratio: f64 = 0.6
+    pub duration_ms: f64 = 25.0
+    pub pan: f32 = 0.0
+    pub gain: f64 = 0.3
+}
+
+/// Frequency, duration, stereo pan, and gain for `Seq.chime_at` and `Seq.brush_at`.
+@derive(Copy)
+pub struct ToneCueSpec {
+    pub frequency_hz: f64 = 660.0
+    pub duration_ms: f64 = 80.0
+    pub pan: f32 = 0.0
+    pub gain: f64 = 0.2
+}
+
+/// Frequency endpoints, duration, and gain for `Seq.sub_lock_at`.
+@derive(Copy)
+pub struct SubLockSpec {
+    pub start_hz: f64 = 110.0
+    pub end_hz: f64 = 50.0
+    pub duration_ms: f64 = 60.0
+    pub gain: f64 = 0.4
+}
+
+/// Queues a tactile organic wood/felt micro-tap at absolute timestamp `at_ns`.
+pub fn Seq.tap_at(mut seq: Seq, at_ns: u64, spec: TapSpec) {
+    seq.sfx_ops.push(SeqAudioOp.Tap {
+        at_ns, freq_hz: spec.frequency_hz, drop_ratio: spec.drop_ratio,
+        dur_ms: spec.duration_ms, click_mix: 0.32, pan: spec.pan, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Queues a crisp crystalline harmonic chime at absolute timestamp `at_ns`.
+pub fn Seq.chime_at(mut seq: Seq, at_ns: u64, spec: ToneCueSpec) {
+    seq.sfx_ops.push(SeqAudioOp.Chime {
+        at_ns, freq_hz: spec.frequency_hz, dur_ms: spec.duration_ms,
+        harm2: 0.18, pan: spec.pan, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Duration, frequency endpoints, stereo pan endpoints, and gain for `Seq` sweeps and glides.
+@derive(Copy)
+pub struct ToneSweepSpec {
+    pub duration_ms: f64 = 150.0
+    pub start_hz: f64 = 440.0
+    pub end_hz: f64 = 880.0
+    pub start_pan: f32 = 0.0
+    pub end_pan: f32 = 0.0
+    pub gain: f64 = 0.2
+}
+
+/// Queues a bandpass-filtered stereo air sweep at absolute timestamp `at_ns`.
+pub fn Seq.sweep_at(mut seq: Seq, at_ns: u64, spec: ToneSweepSpec) {
+    seq.sfx_ops.push(SeqAudioOp.Sweep {
+        at_ns, dur_ms: spec.duration_ms, f0: spec.start_hz, f1: spec.end_hz,
+        q: 2.6, pan0: spec.start_pan, pan1: spec.end_pan, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Queues a short editor/pencil brush stroke at absolute timestamp `at_ns`.
+pub fn Seq.brush_at(mut seq: Seq, at_ns: u64, spec: ToneCueSpec) {
+    seq.sfx_ops.push(SeqAudioOp.Brush {
+        at_ns, dur_ms: spec.duration_ms, freq_hz: spec.frequency_hz, pan: spec.pan, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Queues a silky curved harmonic pitch glide at absolute timestamp `at_ns`.
+pub fn Seq.glide_tone_at(mut seq: Seq, at_ns: u64, spec: ToneSweepSpec) {
+    seq.sfx_ops.push(SeqAudioOp.GlideTone {
+        at_ns, dur_ms: spec.duration_ms, f0: spec.start_hz, f1: spec.end_hz,
+        pan0: spec.start_pan, pan1: spec.end_pan, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Queues a centered low-end layout lock thump at absolute timestamp `at_ns`.
+pub fn Seq.sub_lock_at(mut seq: Seq, at_ns: u64, spec: SubLockSpec) {
+    seq.sfx_ops.push(SeqAudioOp.SubLock {
+        at_ns, f0: spec.start_hz, f1: spec.end_hz, dur_ms: spec.duration_ms, gain: spec.gain,
+    })
+    seq.note_end(audio_end_ns(at_ns, spec.duration_ms))
+}
+
+/// Queues mixing a WAV narration/audio file (e.g. Fish Audio voice) at `seq.now()`.
+pub fn Seq.voice(mut seq: Seq, wav_path: str, gain_db: f32) {
+    seq.voice_at(seq.cursor_ns, wav_path, gain_db)
+}
+
+/// Queues a tactile organic wood/felt micro-tap at `seq.now()`.
+pub fn Seq.tap(mut seq: Seq, spec: TapSpec) {
+    seq.tap_at(seq.cursor_ns, spec)
+}
+
+/// Queues a crisp crystalline harmonic chime at `seq.now()`.
+pub fn Seq.chime(mut seq: Seq, freq_hz: f64, dur_ms: f64, pan: f32, gain: f64) {
+    seq.chime_at(seq.cursor_ns, ToneCueSpec { frequency_hz: freq_hz, duration_ms: dur_ms, pan, gain })
+}
+
+/// Queues a bandpass-filtered stereo air sweep at `seq.now()`.
+pub fn Seq.sweep(mut seq: Seq, spec: ToneSweepSpec) {
+    seq.sweep_at(seq.cursor_ns, spec)
+}
+
+/// Queues a short editor/pencil brush stroke at `seq.now()`.
+pub fn Seq.brush(mut seq: Seq, dur_ms: f64, freq_hz: f64, pan: f32, gain: f64) {
+    seq.brush_at(seq.cursor_ns, ToneCueSpec { frequency_hz: freq_hz, duration_ms: dur_ms, pan, gain })
+}
+
+/// Queues a silky curved harmonic pitch glide at `seq.now()`.
+pub fn Seq.glide_tone(mut seq: Seq, spec: ToneSweepSpec) {
+    seq.glide_tone_at(seq.cursor_ns, spec)
+}
+
+/// Queues a centered low-end layout lock thump at `seq.now()`.
+pub fn Seq.sub_lock(mut seq: Seq, f0: f64, f1: f64, dur_ms: f64, gain: f64) {
+    seq.sub_lock_at(seq.cursor_ns, SubLockSpec { start_hz: f0, end_hz: f1, duration_ms: dur_ms, gain })
+}
+
+/// Compiles `seq.tl` into an O(log K) `CompiledTimeline` covering `seq.duration_ns()`.
+pub fn Seq.compile_timeline(seq: Seq) -> CompiledTimeline fails { Error } {
+    let compiled = seq.tl.compile()?
+    let dur = if seq.end_ns > compiled.duration_ns { seq.end_ns } else { compiled.duration_ns }
+    CompiledTimeline { duration_ns: dur, ..compiled }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+/// (peak, time of the peak in ms, lowest value after the peak) of a 0 -> 100 move on `sp`,
+/// sampled every millisecond for a second.
+priv fn spring_test_swing(sp: motion.Spring) -> (f32, u64, f32) {
+    let tl = Timeline.new()
+    let tr = tl.track("x", 0.0)
+    let _ = tl.spring(tr, 100.0, SpringCue { at_ns: 0, spring: sp, beat_ns: ms(1000) })
+    let c = try { tl.compile()? } catch { Error { .. } => { assert false; return (0.0, 0, 0.0) } }
+    let peak: f32 = 0.0
+    let peak_ms: u64 = 0
+    for k in 0..1001 {
+        let x = c.at(tr, ms(k))
+        if x > peak { peak = x; peak_ms = k }
+    }
+    let trough: f32 = peak
+    for k in peak_ms..1001 { trough = std.num.min<f32>(trough, c.at(tr, ms(k))) }
+    (peak, peak_ms, trough)
+}
+
+test "dsl: the spring personalities: snappy never overshoots, settle kisses 1.5% past, jelly swings 27.5% past and rings out" {
+    // Critically damped: no overshoot at all.
+    let snappy = spring_test_swing(spring_snappy())
+    assert snappy.0 <= 100.0001
+    // The house settle, zeta 0.80: exp(-pi zeta / sqrt(1 - zeta^2)) = 1.5%.
+    let settle = spring_test_swing(spring_settle())
+    assert settle.0 > 101.3 && settle.0 < 101.7 && settle.2 > 99.9
+    // Jelly, zeta 0.38 at 22.44 rad/s: 27.5% past at pi / (omega sqrt(1 - zeta^2)) = 151 ms,
+    // then 7.6% under, and home to within 1% by 550 ms.
+    assert spring_jelly() == motion.Spring { duration: 0.28, bounce: 0.62 }
+    assert (motion.zeta(spring_jelly()) - 0.38).abs() < 0.0001 && (motion.omega(spring_jelly()) - 22.44).abs() < 0.01
+    let jelly = spring_test_swing(spring_jelly())
+    assert jelly.0 > 127.2 && jelly.0 < 127.8
+    assert jelly.1 >= 148 && jelly.1 <= 154
+    assert jelly.2 > 92.0 && jelly.2 < 92.8
+    let tl = Timeline.new()
+    let tr = tl.track("x", 0.0)
+    let _ = tl.spring(tr, 100.0, SpringCue { at_ns: 0, spring: spring_jelly(), beat_ns: ms(1000) })
+    let c = try { tl.compile()? } catch { Error { .. } => { assert false; return } }
+    for k in 550..1001 { assert (c.at(tr, ms(k)) - 100.0).abs() < 1.0 }
+    // The ladder of personality: more bounce, more overshoot.
+    let tactile = spring_test_swing(spring_tactile())
+    assert snappy.0 < tactile.0 && tactile.0 < settle.0 && settle.0 < jelly.0
+}
+
+test "dsl: Seq audio cues extend duration_ns without moving cursor and saturate near u64.MAX" {
+    let seq = Seq.new()
+    seq.seek(ms(100))
+    assert seq.duration_ns() == ms(100) && seq.now() == ms(100)
+
+    seq.tap_at(ms(100), TapSpec { frequency_hz: 420.0, drop_ratio: 0.6, duration_ms: 40.0, gain: 0.3 })
+    assert seq.duration_ns() == ms(140) && seq.now() == ms(100)
+    seq.chime_at(ms(120), ToneCueSpec { frequency_hz: 660.0, duration_ms: 80.0, gain: 0.2 })
+    assert seq.duration_ns() == ms(200) && seq.now() == ms(100)
+    seq.sweep_at(ms(150), ToneSweepSpec { duration_ms: 100.0, start_hz: 300.0, end_hz: 900.0, start_pan: -0.2, end_pan: 0.2, gain: 0.2 })
+    assert seq.duration_ns() == ms(250) && seq.now() == ms(100)
+    seq.brush_at(ms(240), ToneCueSpec { frequency_hz: 1200.0, duration_ms: 30.0, gain: 0.2 })
+    assert seq.duration_ns() == ms(270) && seq.now() == ms(100)
+    seq.glide_tone_at(ms(200), ToneSweepSpec { duration_ms: 120.0, start_hz: 440.0, end_hz: 660.0, gain: 0.2 })
+    assert seq.duration_ns() == ms(320) && seq.now() == ms(100)
+    seq.sub_lock_at(ms(300), SubLockSpec { start_hz: 110.0, end_hz: 50.0, duration_ms: 80.0, gain: 0.4 })
+    assert seq.duration_ns() == ms(380) && seq.now() == ms(100)
+    seq.voice_at(ms(450), "late.wav", -12.0)
+    assert seq.duration_ns() == ms(450) && seq.now() == ms(100)
+
+    // Earlier, zero, negative and non-finite durations never shrink or trap.
+    seq.tap_at(ms(50), TapSpec { frequency_hz: 420.0, drop_ratio: 0.6, duration_ms: 10.0, gain: 0.1 })
+    seq.chime_at(ms(460), ToneCueSpec { frequency_hz: 660.0, duration_ms: 0.0, gain: 0.1 })
+    seq.brush_at(ms(470), ToneCueSpec { frequency_hz: 1200.0, duration_ms: -25.0, gain: 0.1 })
+    seq.sweep_at(ms(480), ToneSweepSpec { duration_ms: std.f64.NAN, start_hz: 300.0, end_hz: 600.0, gain: 0.1 })
+    seq.glide_tone_at(ms(490), ToneSweepSpec { duration_ms: std.f64.NEG_INFINITY, start_hz: 300.0, end_hz: 600.0, gain: 0.1 })
+    assert seq.duration_ns() == ms(490) && seq.now() == ms(100)
+
+    let compiled = seq.compile_timeline()?
+    assert compiled.duration_ns == ms(490)
+
+    // Near u64.MAX and +Inf saturate instead of overflowing.
+    assert audio_end_ns(std.u64.MAX - 10, 1.0) == std.u64.MAX
+    assert audio_end_ns(ms(10), std.f64.INFINITY) == std.u64.MAX
+    let edge = Seq.new()
+    edge.tap_at(std.u64.MAX - 5, TapSpec { frequency_hz: 420.0, drop_ratio: 0.5, duration_ms: 50.0, gain: 0.2 })
+    assert edge.duration_ns() == std.u64.MAX
+}
+
+test "dsl: Seq.advance, Prop, RectProp and ColorProp saturate near u64.MAX" {
+    let max = std.u64.MAX
+    let seq = Seq.new()
+    let p = seq.prop("p", 0.0)
+    let r = seq.rect("r", ui.Rect.new(0.0, 0.0, 10.0, 10.0))
+    let c = seq.color("c", ui.Color.srgb(0u8, 0u8, 0u8, 1.0))
+    p.spring_at(mut seq, max - 10, 1.0, spring_snappy())
+    p.ease_at(mut seq, 2.0, EaseSpan { at_ns: max - 5, duration_ns: 50, ease: Ease.Linear })
+    r.spring_at(mut seq, max - 10, ui.Rect.new(1.0, 2.0, 3.0, 4.0), spring_quick())
+    r.ease_at(mut seq, ui.Rect.new(5.0, 6.0, 7.0, 8.0), EaseSpan { at_ns: max - 5, duration_ns: max, ease: Ease.Linear })
+    c.spring_at(mut seq, max - 10, ui.Color.srgb(10u8, 20u8, 30u8, 1.0), spring_calm())
+    c.ease_at(mut seq, ui.Color.srgb(40u8, 50u8, 60u8, 0.5), EaseSpan { at_ns: max - 5, duration_ns: max, ease: Ease.Linear })
+    assert seq.duration_ns() == max && seq.now() == 0
+    seq.seek(max - 4)
+    seq.advance(10)
+    assert seq.now() == max && seq.duration_ns() == max
+    seq.hold(max)
+    assert seq.now() == max
+    let compiled = seq.compile_timeline()?
+    assert compiled.duration_ns == max
+}
+
+test "dsl: Seq.duration_ns delegates spring settle time to ui.motion.settling for spring_jelly" {
+    let seq = Seq.new()
+    let p = seq.prop("badge", 0.0)
+    let jelly = spring_jelly()
+    p.spring_at(mut seq, ms(100), 1.0, jelly)
+    let expected = sec(motion.settling(jelly, SPRING_SETTLE_EPS).to_f64())
+    assert expected > sec(jelly.duration.to_f64() * 1.25)
+    assert expected >= ms(550)
+    assert seq.duration_ns() == ms(100) + expected
+    let compiled = seq.compile_timeline()?
+    assert compiled.duration_ns == ms(100) + expected
+    assert (compiled.at(p.id, seq.duration_ns()) - 1.0).abs() < 0.001
+}

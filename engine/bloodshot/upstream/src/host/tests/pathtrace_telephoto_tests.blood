@@ -1,0 +1,81 @@
+/// Telephoto self-intersection regression: at cam_dist = 200 with a subject at
+/// z = 0.4, ulp(200) exceeds ray_origin()'s 256 * ulp(0.4) offset, so triangle
+/// hits must reconstruct world position from barycentrics rather than
+/// r.origin + hit.distance * r.direction.
+namespace bloodshot
+
+priv fn telephoto_min_max(use_slab: bool, xform: Transform3D, cam_dist: f32)
+    -> (f32, f32) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let subject = if use_slab { g.add(Mesh3D.slab(v3(2.0, 2.0, 0.8), 0.01)) } else { panel }
+    let s = Scene3D {}
+    let cam = Camera3D {
+        eye: v3(0.0, 0.0, 0.4 + cam_dist),
+        target: v3(0.0, 0.0, 0.4),
+        focus_distance: cam_dist,
+        fov_y_deg: 0.25
+    }
+    s.begin(cam, Trace3D { sample_key: .Some(31u64), spp: 4u32, bounces: 1u32, firefly_limit: 0.0 })
+    s.instance(subject, xform, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+    s.directional(panel, v3(0.0, 0.0, -1.0), 0.25, v3(1.0, 1.0, 1.0).mul(std.f32.PI))
+    let px = trace_size(g, s, 64u32, 64u32)?
+    let lo = 1.0e9f32
+    let hi = -1.0f32
+    for i in 0..4096u64 {
+        let r = px[4u64 * i]
+        assert std.f32.is_finite(r)
+        if r < lo { lo = r }
+        if r > hi { hi = r }
+    }
+    (lo, hi)
+}
+
+test "bloodshot.gpu: telephoto triangle hits at z=0.4 stay free of self-intersection acne" {
+    provide { Host } {
+        let flat = Transform3D.at(v3(0.0, 0.0, 0.4)).scaled(2.0, 2.0, 1.0)
+        let (f_lo, f_hi) = telephoto_min_max(false, flat, 200.0)?
+        assert f_lo > 0.95 && f_hi < 1.05
+
+        let (s_lo, s_hi) = telephoto_min_max(true, Transform3D {}, 200.0)?
+        assert s_lo > 0.95 && s_hi < 1.05
+
+        let tilted = Transform3D.at(v3(0.0, 0.0, 0.4)).yaw(0.2).pitch(0.1).scaled(2.0, 2.0, 1.0)
+        let (t_lo, t_hi) = telephoto_min_max(false, tilted, 200.0)?
+        assert t_lo > 0.90 && t_lo > 0.95 * t_hi
+    }
+}
+
+test "bloodshot.gpu: opaque panel shared diagonal stays watertight far from the camera" {
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let s = Scene3D {}
+        // Aim a narrow telephoto cone straight across the panel's shared diagonal
+        // at a tilted pose so float32 edge-test rounding differs between the two triangles.
+        let cam = Camera3D {
+            eye: v3(0.13, -0.17, 200.0),
+            target: v3(0.0, 0.0, 0.0),
+            focus_distance: 200.0,
+            fov_y_deg: 0.00005
+        }
+        s.begin(cam, Trace3D { sample_key: .Some(7u64), spp: 8u32, bounces: 1u32, firefly_limit: 0.0 })
+        s.instance(panel, Transform3D {}.yaw(0.37).pitch(0.23).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(0.0, 0.0, 0.0), base_ior: 1.0 })
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)).scaled(20.0, 20.0, 1.0),
+            Material3D { emission: v3(100.0, 100.0, 100.0) })
+        let px = trace_size(g, s, 64u32, 64u32)?
+        let leaks = 0u64
+        let peak_r = 0.0f32
+        for i in 0..4096u64 {
+            let r = px[4u64 * i]
+            assert std.f32.is_finite(r)
+            if r > 0.0 {
+                leaks += 1u64
+                if r > peak_r { peak_r = r }
+            }
+        }
+        std.sys.Stdio.eprintln("diagonal leak: leaks=${leaks}/4096 peak=${peak_r}")
+        assert leaks == 0u64
+    }
+}

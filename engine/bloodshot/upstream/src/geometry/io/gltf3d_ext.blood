@@ -1,0 +1,418 @@
+/// glTF 2.0 extension validation (`extensionsRequired`, spec §3.10) and
+/// `KHR_texture_transform` parsing and UV baking (companion to `gltf3d.blood`).
+namespace bloodshot
+
+@derive(std.Json)
+priv struct GlbTextureTransform {
+    offset: Option<Vec<f32>>
+    rotation: f32 = 0.0
+    scale: Option<Vec<f32>>
+    texCoord: Option<u64>
+}
+
+@derive(std.Json)
+priv struct GlbTextureExtensions {
+    KHR_texture_transform: Option<GlbTextureTransform>
+}
+
+/// Validated `KHR_texture_transform` in glTF UV space (origin top-left, V down).
+@derive(Copy)
+priv struct GlbUvTransform {
+    ox: f32 = 0.0
+    oy: f32 = 0.0
+    rot: f32 = 0.0
+    sx: f32 = 1.0
+    sy: f32 = 1.0
+}
+
+/// Canonical bit representation of `GlbUvTransform` for `GlbStreams` deduplication
+/// (`-0.0` normalized to `+0.0` so `Eq` and `Hash` agree with numeric equality).
+@derive(Copy, Eq, Hash)
+priv struct GlbUvTransformKey {
+    ox: u32 = 0
+    oy: u32 = 0
+    rot: u32 = 0
+    sx: u32 = 0x3f80_0000
+    sy: u32 = 0x3f80_0000
+}
+
+priv fn supports_gltf_extension(name: str) -> bool {
+    match name {
+        "KHR_texture_transform"
+        | "KHR_materials_transmission"
+        | "KHR_materials_ior"
+        | "KHR_materials_emissive_strength"
+        | "KHR_materials_clearcoat"
+        | "KHR_materials_specular"
+        | "KHR_materials_sheen"
+        | "KHR_materials_volume"
+        | "KHR_materials_dispersion"
+        | "KHR_materials_scatter"
+        | "KHR_materials_unlit" => true
+        _ => false
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct GlbDispersion { dispersion: f32 = 0.0 }
+
+/// Converts Khronos `KHR_materials_dispersion` (`dispersion = 20 / V_d`) into
+/// `Material3D.abbe`, rejecting negative, non-finite, or out-of-range Cauchy B.
+priv fn resolve_dispersion_abbe(ext: Option<GlbDispersion>, transmission: f32, ior: f32) -> f32 fails { Error } {
+    let .Some(x) = ext else { return 0.0f32 }
+    let d = x.dispersion
+    if !std.f32.is_finite(d) || d < 0.0f32 {
+        fail err(ErrorKind.Io, "glTF: invalid dispersion $d")
+    }
+    if d == 0.0f32 || transmission <= 0.0f32 || ior <= 1.0f32 { return 0.0f32 }
+    let abbe64 = 20.0 / d.to_f64()
+    if abbe64 > 1.0e30 { return 0.0f32 }
+    let abbe = abbe64.to_f32()
+    let cauchy_b = (ior - 1.0f32) / (abbe * CAUCHY_FC_INV_DIFF)
+    if !std.f32.is_finite(abbe) || abbe <= 0.0f32 || !std.f32.is_finite(cauchy_b) || cauchy_b > 0.1f32 {
+        fail err(ErrorKind.Io, "glTF: dispersion $d exceeds Scene3D Cauchy B limit")
+    }
+    abbe
+}
+
+@derive(std.Json)
+priv struct GlbScatter {
+    scatterStrengthFactor: f32 = 0.0
+    scatterStrengthTexture: Option<GlbTextureInfo>
+    multiscatterColorFactor: Option<Vec<f32>>
+    multiscatterColorTexture: Option<GlbTextureInfo>
+    scatterAnisotropy: f32 = 0.0
+}
+
+@derive(Copy)
+priv struct GlbVolumeScatter {
+    sigma_a: V3
+    sigma_s: V3
+    phase_g: f32
+}
+
+/// Kulla-Conty (2017) single-scatter albedo inversion from the Khronos
+/// `KHR_materials_scatter` specification for effective multi-scatter albedo
+/// `rho_ms` in `[0, 1]` and Henyey-Greenstein anisotropy `g` in `(-1, 1)`.
+priv fn single_scatter_albedo(rho_ms: f64, g: f64) -> f64 {
+    if rho_ms <= 0.0 { return 0.0 }
+    if rho_ms >= 1.0 { return 1.0 }
+    let rad = 9.59217 + 41.6808 * rho_ms + 17.7126 * rho_ms * rho_ms
+    let s_raw = 4.09712 + 4.20863 * rho_ms - std.f64.sqrt(rad)
+    let s = std.num.max<f64>(0.0, std.num.min<f64>(1.0, s_raw))
+    let s2 = s * s
+    let rho_ss = (1.0 - s2) / (1.0 - g * s2)
+    std.num.max<f64>(0.0, std.num.min<f64>(1.0, rho_ss))
+}
+
+priv fn split_extinction(sigma_t: f32, rho_ms: f64, g: f64) -> (f32, f32) {
+    if sigma_t <= 0.0f32 { return (0.0f32, 0.0f32) }
+    let rho_ss = single_scatter_albedo(rho_ms, g)
+    if rho_ss <= 0.0 { return (sigma_t, 0.0f32) }
+    if rho_ss >= 1.0 { return (0.0f32, sigma_t) }
+    let st = sigma_t.to_f64()
+    ((st * (1.0 - rho_ss)).to_f32(), (st * rho_ss).to_f32())
+}
+
+/// Validates `KHR_materials_scatter` and, in volumetric mode (`sigma_t > 0`,
+/// from `KHR_materials_volume` with `thicknessFactor > 0` and finite
+/// `attenuationDistance > 0`), splits `sigma_t` into `(sigma_a, sigma_s)` and
+/// sets `phase_g`.
+priv fn resolve_volume_scatter(ext: Option<GlbScatter>, sigma_t: V3) -> GlbVolumeScatter fails { Error } {
+    let zero = v3(0.0, 0.0, 0.0)
+    let .Some(x) = ext else { return GlbVolumeScatter { sigma_a: sigma_t, sigma_s: zero, phase_g: 0.0f32 } }
+    let strength = x.scatterStrengthFactor
+    if !glb_unit(strength) {
+        fail err(ErrorKind.Io, "glTF: invalid scatterStrengthFactor $strength")
+    }
+    let color = if x.multiscatterColorFactor is .Some(c) { glb_rgb(c, 3)? } else { v3(1.0, 1.0, 1.0) }
+    let g = x.scatterAnisotropy
+    if !std.f32.is_finite(g) || g <= -1.0f32 || g >= 1.0f32 {
+        fail err(ErrorKind.Io, "glTF: invalid scatterAnisotropy $g (must be in (-1, 1))")
+    }
+    if strength == 0.0f32 || (sigma_t.x <= 0.0f32 && sigma_t.y <= 0.0f32 && sigma_t.z <= 0.0f32) {
+        return GlbVolumeScatter { sigma_a: sigma_t, sigma_s: zero, phase_g: 0.0f32 }
+    }
+    let w = strength.to_f64()
+    let g64 = g.to_f64()
+    let (ar, sr) = split_extinction(sigma_t.x, w * color.x.to_f64(), g64)
+    let (ag, sg) = split_extinction(sigma_t.y, w * color.y.to_f64(), g64)
+    let (ab, sb) = split_extinction(sigma_t.z, w * color.z.to_f64(), g64)
+    let phase_g = if sr > 0.0f32 || sg > 0.0f32 || sb > 0.0f32 { g } else { 0.0f32 }
+    GlbVolumeScatter { sigma_a: v3(ar, ag, ab), sigma_s: v3(sr, sg, sb), phase_g }
+}
+
+priv fn reject_required_scatter(required: [str], ext: GlbExtensions) fails { Error } {
+    let .Some(x) = ext.KHR_materials_scatter else { return }
+    reject_required_texture(required, "KHR_materials_scatter", "scatterStrengthTexture", x.scatterStrengthTexture)?
+    reject_required_texture(required, "KHR_materials_scatter", "multiscatterColorTexture", x.multiscatterColorTexture)?
+    let volumetric = if ext.KHR_materials_volume is .Some(v) { v.thicknessFactor > 0.0f32 } else { false }
+    if !volumetric && x.scatterStrengthFactor > 0.0f32 && has_required_extension(required, "KHR_materials_scatter") {
+        fail err(ErrorKind.Io, "glTF: required extension 'KHR_materials_scatter' uses unsupported thin-walled mode")
+    }
+}
+
+priv fn validate_required_extensions(names: [str]) fails { Error } {
+    for name in names {
+        if !supports_gltf_extension(name) {
+            fail err(ErrorKind.Io, "glTF: unsupported required extension '$name'")
+        }
+    }
+}
+
+priv fn has_required_extension(required: [str], name: str) -> bool {
+    for item in required {
+        if item == name { return true }
+    }
+    false
+}
+
+priv fn reject_required_texture(
+    required: [str], ext_name: str, field: str, info: Option<GlbTextureInfo>,
+) fails { Error } {
+    if info is .Some(_) && has_required_extension(required, ext_name) {
+        fail err(ErrorKind.Io, "glTF: required extension '$ext_name' uses unsupported '$field'")
+    }
+}
+
+priv fn is_unlit_material(m: GlbMaterial) -> bool fails { Error } {
+    let .Some(ext) = m.extensions else { return false }
+    let .Some(raw) = ext.KHR_materials_unlit else { return false }
+    if !(raw is std.json.Value.Object { .. }) {
+        fail err(ErrorKind.Io, "glTF: KHR_materials_unlit must be a JSON object")
+    }
+    true
+}
+
+/// Builds an unlit `Material3D` for `KHR_materials_unlit`: maps
+/// `pbrMetallicRoughness.baseColorFactor.rgb` (default `(1, 1, 1)`) and
+/// `baseColorTexture` onto `emission` / `emissive_map` (leaving `albedo_map`
+/// unbound), zeroes diffuse/specular/Fresnel response, preserves alpha coverage,
+/// and ignores PBR-only inputs and shading extensions.
+priv fn resolve_unlit_material(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    spec: GlbFinishSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> Material3D fails { Error } {
+    let m = doc.materials[spec.material]
+    let alpha_mode = parse_alpha_mode(m.alphaMode, m.alphaCutoff)?
+    let emission = v3(1.0, 1.0, 1.0)
+    let base_alpha = 1.0f32
+    let color: Option<GlbTextureInfo> = .None
+    if m.pbrMetallicRoughness is .Some(pbr) {
+        color = pbr.baseColorTexture.clone()
+        if pbr.baseColorFactor is .Some(rgb) {
+            emission = glb_rgb(rgb, 4)?
+            base_alpha = rgb[3]
+        }
+    }
+    if !spec.has_uv && color is .Some(_) {
+        fail err(ErrorKind.Io, "glTF: textured primitive has no TEXCOORD_0")
+    }
+    let emissive_map = glb_map(doc, bin, files, bufs, color, mut staging, mut cache)?
+    let color_src: Option<u64> = if color is .Some(ref) { .Some(doc.textures[ref.index].source) } else { .None }
+    let alpha_spec = GlbAlphaSpec {
+        mode: alpha_mode, cutoff: m.alphaCutoff, base_alpha,
+        vertex_alpha: spec.vertex_alpha, albedo_map: emissive_map, source: color_src,
+    }
+    let (alpha_map, alpha_cutoff) = resolve_alpha_coverage(doc, bin, files, bufs, alpha_spec, mut staging, mut cache)?
+    Material3D {
+        albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, metallic: 0.0,
+        emission, emissive_map, alpha_map, alpha_cutoff,
+        base_ior: 1.0, specular_weight: 0.0, ior: 0.0, transmission: 0.0,
+    }
+}
+
+/// Validates `KHR_materials_unlit` object shape on every material, and rejects
+/// texture-mapped fields of `KHR_materials_*` extensions that `Material3D` and
+/// `MaterialMasks3D` cannot represent whenever the extension is listed in
+/// `extensionsRequired` (spec §3.10). Optional `extensionsUsed`-only occurrences
+/// continue to fall back to scalar factors.
+priv fn validate_required_material_extensions(required: [str], materials: [GlbMaterial]) fails { Error } {
+    for m in materials {
+        if is_unlit_material(m)? || required.len() == 0 { continue }
+        let .Some(ext) = m.extensions else { continue }
+        if ext.KHR_materials_volume is .Some(x) {
+            reject_required_texture(required, "KHR_materials_volume", "thicknessTexture", x.thicknessTexture)?
+        }
+        reject_required_scatter(required, ext)?
+    }
+}
+
+@derive(Copy)
+priv struct GlbMaskSpec {
+    material: u64
+    orm_map: Map3D
+    transmission: f32
+}
+
+priv fn has_extension_mask_texture(ext_opt: Option<GlbExtensions>) -> bool {
+    let .Some(ext) = ext_opt else { return false }
+    if ext.KHR_materials_clearcoat is .Some(x) {
+        if x.clearcoatTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_transmission is .Some(x) {
+        if x.transmissionTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_specular is .Some(x) {
+        if x.specularTexture is .Some(_) || x.specularColorTexture is .Some(_) { return true }
+    }
+    if ext.KHR_materials_sheen is .Some(x) {
+        if x.sheenColorTexture is .Some(_) || x.sheenRoughnessTexture is .Some(_) { return true }
+    }
+    false
+}
+
+/// Binds the six `KHR_materials_*` extension textures onto `MaterialMasks3D` using
+/// each Khronos spec's channel and transfer function (all multiplying their matching
+/// scalar or color factor), plus `metallicRoughnessTexture.g` onto
+/// `transmission_roughness` when `transmission > 0.0`.
+priv fn resolve_extension_masks(
+    doc: GlbRoot, bin: [u8], files: [GltfFile], bufs: GltfBuffers,
+    spec: GlbMaskSpec, mut staging: Geometry3D, mut cache: GlbMapCache,
+) -> MaterialMasks3D fails { Error } {
+    let masks = MaterialMasks3D {}
+    if spec.transmission > 0.0f32 {
+        masks.transmission_roughness = spec.orm_map.g()
+    }
+    let .Some(ext) = doc.materials[spec.material].extensions else { return masks }
+    if ext.KHR_materials_clearcoat is .Some(x) {
+        masks.clearcoat = glb_map(doc, bin, files, bufs, x.clearcoatTexture, mut staging, mut cache)?.r()
+    }
+    if ext.KHR_materials_transmission is .Some(x) {
+        masks.transmission = glb_map(doc, bin, files, bufs, x.transmissionTexture, mut staging, mut cache)?.r()
+    }
+    if ext.KHR_materials_specular is .Some(x) {
+        masks.specular_weight = glb_map(doc, bin, files, bufs, x.specularTexture, mut staging, mut cache)?.a()
+        masks.specular_tint = glb_map(doc, bin, files, bufs, x.specularColorTexture, mut staging, mut cache)?.rgb()
+    }
+    if ext.KHR_materials_sheen is .Some(x) {
+        masks.fuzz_color = glb_map(doc, bin, files, bufs, x.sheenColorTexture, mut staging, mut cache)?.rgb()
+        masks.fuzz_roughness = glb_map(doc, bin, files, bufs, x.sheenRoughnessTexture, mut staging, mut cache)?.a()
+    }
+    masks
+}
+
+/// Effective `TEXCOORD` set for a `textureInfo`: `KHR_texture_transform.texCoord`
+/// overrides `textureInfo.texCoord` when supplied.
+priv fn effective_tex_coord(info: GlbTextureInfo) -> u64 {
+    if info.extensions is .Some(ext) {
+        if ext.KHR_texture_transform is .Some(xf) {
+            if xf.texCoord is .Some(tc) { return tc }
+        }
+    }
+    info.texCoord
+}
+
+priv fn canonical_f32_bits(x: f32) -> u32 {
+    if x == 0.0f32 { 0u32 } else { x.to_bits() }
+}
+
+priv fn transform_cache_key(xf: GlbUvTransform) -> GlbUvTransformKey {
+    GlbUvTransformKey {
+        ox: canonical_f32_bits(xf.ox)
+        oy: canonical_f32_bits(xf.oy)
+        rot: canonical_f32_bits(xf.rot)
+        sx: canonical_f32_bits(xf.sx)
+        sy: canonical_f32_bits(xf.sy)
+    }
+}
+
+priv fn parse_vec2_finite(raw: Option<Vec<f32>>, fallback: f32, label: str) -> (f32, f32) fails { Error } {
+    let .Some(vals) = raw else { return (fallback, fallback) }
+    if vals.len() != 2 {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform $label must have 2 components")
+    }
+    if !std.f32.is_finite(vals[0]) || !std.f32.is_finite(vals[1]) {
+        fail err(ErrorKind.Io, "glTF: non-finite KHR_texture_transform $label")
+    }
+    (vals[0], vals[1])
+}
+
+priv fn slot_uv_transform(info: GlbTextureInfo, is_normal: bool) -> GlbUvTransform fails { Error } {
+    if effective_tex_coord(info) != 0 {
+        fail err(ErrorKind.Io, "glTF: invalid texture or unsupported TEXCOORD set")
+    }
+    let .Some(ext) = info.extensions else { return GlbUvTransform {} }
+    let .Some(raw) = ext.KHR_texture_transform else { return GlbUvTransform {} }
+    let (ox, oy) = parse_vec2_finite(raw.offset, 0.0f32, "offset")?
+    let (sx, sy) = parse_vec2_finite(raw.scale, 1.0f32, "scale")?
+    if !std.f32.is_finite(raw.rotation) {
+        fail err(ErrorKind.Io, "glTF: non-finite KHR_texture_transform rotation")
+    }
+    // Metal and WGSL both derive tangent frames directly from triangle UV edges
+    // (with sign(det)), so baking rotation/mirroring rotates the normal-map basis
+    // automatically; only a zero scale collapses the UV Jacobian.
+    if is_normal && (sx == 0.0f32 || sy == 0.0f32) {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform on normal texture has zero scale")
+    }
+    GlbUvTransform { ox, oy, rot: raw.rotation, sx, sy }
+}
+
+priv fn merge_uv_transform(
+    acc: Option<GlbUvTransform>, info: Option<GlbTextureInfo>, is_normal: bool,
+) -> Option<GlbUvTransform> fails { Error } {
+    let .Some(ref) = info else { return acc }
+    let xf = slot_uv_transform(ref, is_normal)?
+    if acc is .Some(prev) {
+        if transform_cache_key(prev) != transform_cache_key(xf) {
+            fail err(ErrorKind.Io, "glTF: mismatched KHR_texture_transform across material texture slots is not supported")
+        }
+        return .Some(prev)
+    }
+    .Some(xf)
+}
+
+/// Resolves the single shared `KHR_texture_transform` across all parsed texture
+/// slots of `m`. `Material3D` has one UV set and no per-slot UV transform, so
+/// differing transforms across slots fail rather than silently misrendering.
+priv fn material_uv_transform(m: GlbMaterial) -> GlbUvTransform fails { Error } {
+    let acc: Option<GlbUvTransform> = .None
+    if m.pbrMetallicRoughness is .Some(pbr) {
+        acc = merge_uv_transform(acc, pbr.baseColorTexture, false)?
+        if is_unlit_material(m)? { return acc ?? GlbUvTransform {} }
+        acc = merge_uv_transform(acc, pbr.metallicRoughnessTexture, false)?
+    } else if is_unlit_material(m)? {
+        return GlbUvTransform {}
+    }
+    acc = merge_uv_transform(acc, m.normalTexture, true)?
+    acc = merge_uv_transform(acc, m.occlusionTexture, false)?
+    acc = merge_uv_transform(acc, m.emissiveTexture, false)?
+    if m.extensions is .Some(ext) {
+        if ext.KHR_materials_clearcoat is .Some(coat) {
+            acc = merge_uv_transform(acc, coat.clearcoatTexture, false)?
+            acc = merge_uv_transform(acc, coat.clearcoatRoughnessTexture, false)?
+            acc = merge_uv_transform(acc, coat.clearcoatNormalTexture, true)?
+        }
+        if ext.KHR_materials_transmission is .Some(tr) {
+            acc = merge_uv_transform(acc, tr.transmissionTexture, false)?
+        }
+        if ext.KHR_materials_specular is .Some(sp) {
+            acc = merge_uv_transform(acc, sp.specularTexture, false)?
+            acc = merge_uv_transform(acc, sp.specularColorTexture, false)?
+        }
+        if ext.KHR_materials_sheen is .Some(sh) {
+            acc = merge_uv_transform(acc, sh.sheenColorTexture, false)?
+            acc = merge_uv_transform(acc, sh.sheenRoughnessTexture, false)?
+        }
+    }
+    acc ?? GlbUvTransform {}
+}
+
+/// Applies `T * R * S` in glTF UV space (CCW rotation with V pointing down:
+/// `R = [[cos, sin], [-sin, cos]]`) before the importer flips `v` to `1 - v`.
+priv fn apply_uv_transform(xf: GlbUvTransform, u: f32, v: f32) -> (f32, f32) fails { Error } {
+    if xf.ox == 0.0f32 && xf.oy == 0.0f32 && xf.rot == 0.0f32 && xf.sx == 1.0f32 && xf.sy == 1.0f32 {
+        return (u, v)
+    }
+    let su = xf.sx.to_f64() * u.to_f64()
+    let sv = xf.sy.to_f64() * v.to_f64()
+    let r = xf.rot.to_f64()
+    let c = std.f64.cos(r)
+    let s = std.f64.sin(r)
+    let tu = (su * c + sv * s + xf.ox.to_f64()).to_f32()
+    let tv = (-su * s + sv * c + xf.oy.to_f64()).to_f32()
+    if !std.f32.is_finite(tu) || !std.f32.is_finite(tv) {
+        fail err(ErrorKind.Io, "glTF: KHR_texture_transform produced non-finite UV")
+    }
+    (tu, tv)
+}

@@ -1,0 +1,307 @@
+/// Hermetic integration tests for opt-in `RigidConfig.squeeze_relief` and
+/// `GlueConfig.static_equilibrium` inside `RigidWorld`. Zero `pub` exports.
+namespace bloodshot
+
+priv fn run_heavy_on_light(squeeze_relief: bool) -> (f32, f32, f32, u32, u64) {
+    let cfg = RigidConfig {
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+        squeeze_relief
+    }
+    let w = RigidWorld.new(cfg)
+    w.push_plane(StaticPlane { normal: v3(0.0, 1.0, 0.0), offset: 0.0, surface: .Concrete })
+    let half = v3(0.25, 0.25, 0.25)
+    let light = w.push_body(BodySpec {
+        position: v3(0.0, 0.25, 0.0)
+        mass: 1.0
+        colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+    })
+    let heavy = w.push_body(BodySpec {
+        position: v3(0.0, 0.75, 0.0)
+        mass: 100.0
+        colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+    })
+    let dt = 1.0f32 / 240.0f32
+    let max_sink = 0.0f32
+    let max_pen = 0.0f32
+    let late_peak_speed = 0.0f32
+    let max_budget: u32 = 0u32
+    for step in 0u64..240u64 {
+        w.step(dt)
+        if w.scratch.last_vel_budget > max_budget { max_budget = w.scratch.last_vel_budget }
+        let pl = w.pose(light)
+        let ph = w.pose(heavy)
+        assert pose_is_finite(pl) && pose_is_finite(ph)
+        let sink = 0.75f32 - ph.position.y
+        if sink > max_sink { max_sink = sink }
+        let floor_pen = 0.25f32 - pl.position.y
+        let pair_pen = 0.5f32 - (ph.position.y - pl.position.y)
+        let pen = std.num.max<f32>(floor_pen, pair_pen)
+        if pen > max_pen { max_pen = pen }
+        if step >= 120u64 {
+            let sp = std.num.max<f32>(pl.velocity.length(), ph.velocity.length())
+            if sp > late_peak_speed { late_peak_speed = sp }
+        }
+    }
+    (max_sink, max_pen, late_peak_speed, max_budget, hash_rigid_poses(w, 2u32))
+}
+
+priv fn run_closing_walls(chain_len: u64, squeeze_relief: bool) -> (f32, f32, u32, u64) {
+    let cfg = RigidConfig {
+        gravity: v3(0.0, 0.0, 0.0)
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+        squeeze_relief
+    }
+    let w = RigidWorld.new(cfg)
+    let half = v3(0.25, 0.25, 0.25)
+    let span = chain_len.to_f32() * 0.5f32
+    let start_x = -0.5f32 * span + 0.25f32
+    let boxes = Vec.with_capacity<u32>(chain_len)
+    for i in 0..chain_len {
+        let x = start_x + i.to_f32() * 0.5f32
+        // Tiny deterministic vertical offset breaks exact symmetry so unbounded
+        // pinch impulses manifest as real lateral/angular ejection.
+        let y = if (i & 1u64) == 0u64 { 0.002f32 } else { -0.002f32 }
+        boxes.push(w.push_body(BodySpec {
+            position: v3(x, y, 0.0)
+            mass: 1.0
+            colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+        }))
+    }
+    let wall_half = v3(0.25, 1.0, 1.0)
+    let left_id = w.push_body(BodySpec {
+        position: v3(-0.5f32 * span - 0.25f32, 0.0, 0.0)
+        is_static: true
+        colliders: [RigidCollider { shape: .Obb { half: wall_half }, surface: .Concrete }]
+    })
+    let right_id = w.push_body(BodySpec {
+        position: v3(0.5f32 * span + 0.25f32, 0.0, 0.0)
+        is_static: true
+        colliders: [RigidCollider { shape: .Obb { half: wall_half }, surface: .Concrete }]
+    })
+    let dt = 1.0f32 / 240.0f32
+    let wall_speed = 0.5f32
+    let peak_speed = 0.0f32
+    let peak_jn = 0.0f32
+    let max_squeezed: u32 = 0u32
+    let li = left_id.to_u64()
+    let ri = right_id.to_u64()
+    for _ in 0u64..48u64 {
+        w.bodies[li].pos.x += wall_speed * dt
+        w.bodies[li].vel = v3(wall_speed, 0.0, 0.0)
+        rigid_body_refresh(mut w.bodies[li], w.hulls)
+        w.bodies[ri].pos.x -= wall_speed * dt
+        w.bodies[ri].vel = v3(-wall_speed, 0.0, 0.0)
+        rigid_body_refresh(mut w.bodies[ri], w.hulls)
+        w.step(dt)
+        if w.scratch.last_squeezed > max_squeezed { max_squeezed = w.scratch.last_squeezed }
+        for ci in 0..w.scratch.constraints.len() {
+            let jn = w.scratch.constraints[ci].jn
+            if jn > peak_jn { peak_jn = jn }
+        }
+        for i in 0..chain_len {
+            let p = w.pose(boxes[i])
+            assert pose_is_finite(p)
+            let sp = p.velocity.length()
+            if sp > peak_speed { peak_speed = sp }
+        }
+    }
+    (peak_speed, peak_jn, max_squeezed, hash_rigid_poses(w, chain_len.to_u32()))
+}
+
+test "bloodshot.rigid.squeeze_wire: config size, 100:1 heavy-on-light, closing walls, and 4-box stack" {
+    assert std.mem.size_of<RigidConfig>() <= 64u64
+    assert std.mem.size_of<GlueConfig>() <= 64u64
+
+    // 1. 1 kg box under 100 kg box on a static floor (1.0 s at 240 Hz).
+    let (sink_off, pen_off, spd_off, bud_off, h_off) = run_heavy_on_light(false)
+    let (sink_on, pen_on, spd_on, bud_on, h_on) = run_heavy_on_light(true)
+    let (_, _, _, _, h_on2) = run_heavy_on_light(true)
+    let (_, _, _, _, h_off2) = run_heavy_on_light(false)
+    assert h_on == h_on2
+    assert h_off == h_off2
+    assert bud_off == 12u32
+    assert bud_on > bud_off && bud_on <= MAX_ADAPTIVE_VEL_ITERS
+    assert sink_on < sink_off * 0.1f32
+    assert pen_on < pen_off * 0.1f32
+    assert spd_on < spd_off * 0.1f32
+
+    // 2. Single box and 3-box chain squeezed between closing kinematic walls.
+    let (v1_off, j1_off, sq1_off, _) = run_closing_walls(1, false)
+    let (v1_on, j1_on, sq1_on, h1_a) = run_closing_walls(1, true)
+    let (_, _, _, h1_b) = run_closing_walls(1, true)
+    let (v3_off, j3_off, sq3_off, _) = run_closing_walls(3, false)
+    let (v3_on, j3_on, sq3_on, h3_a) = run_closing_walls(3, true)
+    let (_, _, _, h3_b) = run_closing_walls(3, true)
+    assert sq1_off == 0u32 && sq3_off == 0u32
+    assert sq1_on == 1u32 && sq3_on == 3u32
+    assert h1_a == h1_b && h3_a == h3_b
+    assert j1_on < j1_off && j3_on < j3_off
+    assert v1_on < v1_off && v3_on < v3_off
+    assert v1_on < 1.0f32 && v3_on < 1.0f32
+
+    // 3. Normal 4-box equal-mass stack: 0 bodies flagged, bit-identical to off, 0 warm allocs.
+    let cfg_off = RigidConfig {
+        substep_hz: 240
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+        squeeze_relief: false
+    }
+    let cfg_on = RigidConfig { squeeze_relief: true, ..cfg_off }
+    let half = v3(0.5, 0.25, 0.5)
+    let (w_off, _) = build_box_column(4, half, cfg_off, true)
+    let (w_on, _) = build_box_column(4, half, cfg_on, true)
+    let (w_on2, _) = build_box_column(4, half, cfg_on, true)
+    let dt = 1.0f32 / 240.0f32
+    for _ in 0u64..12u64 {
+        w_off.step(dt)
+        w_on.step(dt)
+        w_on2.step(dt)
+        assert w_on.scratch.last_squeezed == 0u32
+    }
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..24u64 {
+        w_on.step(dt)
+        assert w_on.scratch.last_squeezed == 0u32
+    }
+    let warm_allocs = std.perf.heap_allocs() - a0
+    assert warm_allocs == 0u64
+    for _ in 0u64..24u64 {
+        w_off.step(dt)
+        w_on2.step(dt)
+    }
+    assert hash_rigid_poses(w_on, 4u32) == hash_rigid_poses(w_on2, 4u32)
+    assert hash_rigid_poses(w_on, 4u32) == hash_rigid_poses(w_off, 4u32)
+}
+
+priv fn build_propped_lintel(static_equilibrium: bool, bend_limit_nm: f32) -> (RigidWorld, GlueGraph, u32, u32, u32) {
+    let hz: u32 = 240u32
+    let dt = 1.0f32 / hz.to_f32()
+    let w = RigidWorld.new(RigidConfig {
+        gravity: v3(0.0, -9.81, 0.0)
+        substep_hz: hz
+        velocity_iters: 12
+        position_iters: 4
+        sleep_enabled: false
+        min_event_impulse: 1.0e9
+        min_event_slip: 1.0e9
+    })
+    let half = v3(0.5, 0.2, 0.2)
+    // Static left abutment glued to block 0 at x = 0.0, y = 1.2.
+    let left = w.push_body(BodySpec {
+        position: v3(-0.5, 1.2, 0.0)
+        is_static: true
+        colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+    })
+    let ids: Vec<u32> = [left]
+    let adj: Vec<VoronoiAdjacency> = []
+    for i in 0u64..4u64 {
+        let x = 0.5f32 + i.to_f32()
+        let bid = w.push_body(BodySpec {
+            position: v3(x, 1.2, 0.0)
+            mass: 20.0
+            colliders: [RigidCollider { shape: .Obb { half }, surface: .Concrete }]
+        })
+        ids.push(bid)
+        adj.push(VoronoiAdjacency {
+            shard_a: i.to_u32()
+            shard_b: (i + 1u64).to_u32()
+            area: 1.0f32
+            centroid: v3(i.to_f32(), 1.2, 0.0)
+            normal: v3(1.0, 0.0, 0.0)
+        })
+    }
+    // Unilateral static right pillar supporting block 3 (top at y = 1.001, inside slop).
+    let right_pillar = w.push_body(BodySpec {
+        position: v3(3.5, 0.501, 0.0)
+        is_static: true
+        colliders: [RigidCollider { shape: .Obb { half: v3(0.3, 0.5, 0.3) }, surface: .Concrete }]
+    })
+    let gg = GlueGraph.from_adjacency(mut w, ids, adj, GlueConfig {
+        tensile_strength: 10000.0f32 * dt
+        shear_strength: 10000.0f32 * dt
+        torque_strength: bend_limit_nm * dt
+        start_sleeping: false
+        static_equilibrium
+    })
+    let first_block = ids[1]
+    (move w, move gg, left, first_block, right_pillar)
+}
+
+test "bloodshot.rigid.glue_eq_wire: propped lintel holds on 2 pillars, snaps root when right pillar removed, 0 warm allocs" {
+    assert std.mem.size_of<GlueConfig>() <= 64u64
+    let dt = 1.0f32 / 240.0f32
+    // Cantilever root moment without right pillar = 8 * 20 * 9.81 = 1569.6 N*m;
+    // propped root moment is ~392 N*m; next bond (x = 1) cantilever moment = 882.9 N*m.
+    let limit_nm = 1000.0f32
+
+    let (w_on, g_on, left, b0, rp) = build_propped_lintel(true, limit_nm)
+    let (w_on2, g_on2, _, _, rp2) = build_propped_lintel(true, limit_nm)
+    let (w_off, g_off, _, _, rp_off) = build_propped_lintel(false, limit_nm)
+    let (w_off2, _, _, _, _) = build_propped_lintel(false, limit_nm)
+
+    // Warm up and verify zero spurious snaps while both pillars support the lintel.
+    for _ in 0u64..16u64 {
+        w_on.step(dt)
+        w_on2.step(dt)
+        w_off.step(dt)
+        w_off2.step(dt)
+    }
+    assert g_on.broken_count(w_on) == 0u32
+    let a0 = std.perf.heap_allocs()
+    for _ in 0u64..44u64 {
+        w_on.step(dt)
+    }
+    let warm_allocs = std.perf.heap_allocs() - a0
+    assert warm_allocs == 0u64
+    assert g_on.broken_count(w_on) == 0u32
+    for _ in 0u64..44u64 {
+        w_on2.step(dt)
+        w_off.step(dt)
+        w_off2.step(dt)
+    }
+    assert g_off.broken_count(w_off) == 0u32
+    assert w_on.scratch.geq_out_bonds.len() == 4 && w_on.scratch.geq_supports.len() > 0
+    assert w_on.scratch.geq_out_bonds[0].bend < limit_nm.to_f64()
+    assert hash_rigid_poses(w_on, 5u32) == hash_rigid_poses(w_off, 5u32)
+    assert hash_rigid_poses(w_on, 5u32) == hash_rigid_poses(w_on2, 5u32)
+    assert hash_rigid_poses(w_off, 5u32) == hash_rigid_poses(w_off2, 5u32)
+
+    // Remove the right pillar: only the root bond (left -> b0) must snap.
+    w_on.bodies[rp.to_u64()].pos.y = -10.0f32
+    rigid_body_refresh(mut w_on.bodies[rp.to_u64()], w_on.hulls)
+    w_on2.bodies[rp2.to_u64()].pos.y = -10.0f32
+    rigid_body_refresh(mut w_on2.bodies[rp2.to_u64()], w_on2.hulls)
+    for _ in 0u64..12u64 {
+        w_on.step(dt)
+        w_on2.step(dt)
+    }
+    assert g_on.broken_count(w_on) == 1u32
+    assert g_on2.broken_count(w_on2) == 1u32
+    assert w_on.glue_breaks.len() == 1
+    assert w_on.glue_breaks[0].a == left && w_on.glue_breaks[0].b == b0
+    let on_imp = w_on.glue_breaks[0].impulse
+    let on_nm = on_imp / dt
+    w_off.bodies[rp_off.to_u64()].pos.y = -10.0f32
+    rigid_body_refresh(mut w_off.bodies[rp_off.to_u64()], w_off.hulls)
+    for _ in 0u64..12u64 { w_off.step(dt) }
+    // Default 12-iter PGS under-transmits the cantilever moment over 12 substeps.
+    assert g_off.broken_count(w_off) == 0u32
+    // Exact cantilever root moment is 8 * 20 * 9.81 = 1569.6 N*m.
+    assert on_imp > limit_nm * dt
+    assert std.f32.abs(on_nm - 1569.6f32) < 2.0f32
+    assert glue_events_bit_equal(w_on.glue_breaks[0], w_on2.glue_breaks[0])
+    assert hash_rigid_poses(w_on, 5u32) == hash_rigid_poses(w_on2, 5u32)
+}

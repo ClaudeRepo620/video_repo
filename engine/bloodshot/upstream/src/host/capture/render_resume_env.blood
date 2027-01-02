@@ -1,0 +1,436 @@
+/// Canonical renderer environment-override and scene-asset fingerprinting, mismatch formatting, and
+/// unstamped-frame guards for
+/// `ResumeStamp` (`--render --resume` and `--stills --resume`).
+///
+/// Keep `resume_env_override_names` in sync with pixel-affecting `getenv("BLOODSHOT_*")`
+/// reads in `src/gpu/pathtrace_overrides.h`, `src/gpu/light_tree.h`,
+/// `src/mac/pathtrace_oidn_mac.m`, `src/mac/pathtrace_aov_mac.m`,
+/// `src/mac/pathtrace_impact_bridge_mac.m`, `src/linux/trace/aov.c`,
+/// `src/linux/trace/gpu/dispatch.c`, and `src/win/gpu.h`.
+///
+/// `BLOODSHOT_PARAMS`, `BLOODSHOT_TRACE_DETAIL`, and `BLOODSHOT_TEMPORAL_MERGE` are already
+/// recorded in `ResumeStamp` (`params`, `trace_detail`, `temporal_merge`) and are not
+/// duplicated here. Non-pixel, operational, cache, diagnostic, and machine-local path
+/// variables (such as `BLOODSHOT_GPU_INFO`, `BLOODSHOT_OIDN_LIB`, `BLOODSHOT_AOV_DIR`,
+/// `BLOODSHOT_IMPACT_DIR`, `BLOODSHOT_NO_CACHE`, `BLOODSHOT_METAL_CACHE`,
+/// `BLOODSHOT_NO_BLAS_CACHE`, `BLOODSHOT_NO_TLAS_CACHE`, `BLOODSHOT_NO_QUARTET`,
+/// `BLOODSHOT_SYNC_STRIPS`, `BLOODSHOT_HEADLESS`, and `BLOODSHOT_AV_TIMEOUT_MS`) are
+/// intentionally excluded so resumes work across machines and diagnostic toggles.
+namespace bloodshot
+
+/// Sorted canonical list of pixel-affecting `BLOODSHOT_*` renderer overrides.
+priv fn resume_env_override_names() -> Vec<str> {
+    [
+        "BLOODSHOT_ADAPTIVE_ERROR",
+        "BLOODSHOT_AOV",
+        "BLOODSHOT_BOUNCES",
+        "BLOODSHOT_DENOISE",
+        "BLOODSHOT_DENOISE_AUX",
+        "BLOODSHOT_DENOISE_F32",
+        "BLOODSHOT_DENOISE_QUALITY",
+        "BLOODSHOT_FILTER_GLOSSY",
+        "BLOODSHOT_IMPACT_CONTROL",
+        "BLOODSHOT_LIGHT_TREE",
+        "BLOODSHOT_SPP",
+        "BLOODSHOT_TRACE",
+        "BLOODSHOT_WGPU_BACKEND",
+    ]
+}
+
+priv fn lookup_last_entry(entries: [(str, str)], want: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in entries {
+        if k == want {
+            found = if v.is_empty() { .None } else { .Some(v.clone()) }
+        }
+    }
+    found
+}
+
+/// Formats the canonical sorted JSON object for `ResumeStamp.env` from `(name, value)` pairs.
+/// Unset and empty-string (`""`) values are omitted to match `src/gpu/pathtrace_overrides.h`
+/// (and sibling renderer parsers); non-empty values are stored verbatim so `0` and
+/// whitespace-padded strings are never silently collapsed to unset or trimmed.
+priv fn format_resume_env_json(entries: [(str, str)]) -> str {
+    let out: str = "{"
+    let wrote = false
+    for name in resume_env_override_names() {
+        if lookup_last_entry(entries, name) is .Some(val) {
+            if wrote { out.push(",") }
+            out.push("${std.json.encode(name)}:${std.json.encode(val)}")
+            wrote = true
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Reads the current `std.sys.Env` for every key in `resume_env_override_names()` and
+/// returns the canonical sorted JSON object recorded in `ResumeStamp.env`.
+priv fn collect_resume_env_json() -> str needs { std.sys.Env } {
+    let entries: Vec<(str, str)> = []
+    for name in resume_env_override_names() {
+        if std.sys.Env.var(name) is .Some(val) && !val.is_empty() {
+            entries.push((name.clone(), val))
+        }
+    }
+    format_resume_env_json(entries.view_of())
+}
+
+/// Streams `path` in 64 KiB chunks and returns its lowercase 64-hex SHA-256 digest.
+priv fn hash_resume_asset_file(path: str, kind: str) -> str needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot read $kind asset '$path'")
+    }
+    let h = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let off = 0u64
+    let res: Result<(), std.sys.IoError> = try {
+        loop {
+            chunk.clear()
+            let got = std.sys.Fs.read_at(fd, off, 65536u64, mut chunk)?
+            if got == 0 { break }
+            h.update(chunk.view_of())
+            off += got
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e)
+    }
+    std.sys.Fs.close_quiet(move fd)
+    match res {
+        .Ok(_) => std.enc.hex_32(h.finish())
+        .Err(_) => fail err(ErrorKind.Io, "resume: cannot read $kind asset '$path'")
+    }
+}
+
+/// Returns the backing font file path for a `FontSpec.spec`, or `.None` for a system
+/// family/PostScript name. Strips a trailing `#PostScriptName` collection fragment when the
+/// literal path does not exist, matching the native font loaders.
+priv fn resolve_font_asset_path(spec: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let has_sep = spec.contains("/") || spec.contains("\\")
+    if !has_sep && font_collection_psname(spec).is_empty() { return .None }
+    let exists = try { std.sys.Fs.exists(spec)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot check font asset '$spec'")
+    }
+    if exists { return .Some(spec.clone()) }
+    let bytes = std.bytes.of_str(spec)
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        let b = bytes[i]
+        if b == '/' || b == '\\' { break }
+        if b == '#' && i > 0 { return .Some(spec[0..i].clone()) }
+    }
+    .Some(spec.clone())
+}
+
+/// Records the last-wins entry index for `slot`, matching `upload_scene_images` and
+/// `apply_scene_fonts` (both overwrite an earlier binding in the same slot).
+priv fn record_slot_winner(mut winners: Vec<(u32, u64)>, slot: u32, index: u64) {
+    for i in 0..winners.len() {
+        let (existing, _) = winners[i]
+        if existing == slot {
+            winners[i] = (slot, index)
+            return
+        }
+    }
+    winners.push((slot, index))
+}
+
+priv fn is_slot_winner(winners: [(u32, u64)], slot: u32, index: u64) -> bool {
+    for (existing, winner) in winners {
+        if existing == slot { return winner == index }
+    }
+    false
+}
+
+/// Fails with `ErrorKind.Io` when a shadowed file-backed asset cannot be opened, matching
+/// `upload_scene_images` and `apply_scene_fonts`, which still load earlier entries in order.
+priv fn check_resume_asset_readable(path: str, kind: str) needs { std.sys.Fs } fails { Error } {
+    let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot read $kind asset '$path'")
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv const RESUME_VIDEO_SLOTS: u32 = 32u32
+
+/// Reads the original UTF-8 file path of an open file-backed `VideoSource` slot on the current
+/// thread, growing the scratch buffer when a path exceeds the initial 1 KiB capacity.
+priv fn read_open_video_slot_path(slot: u32) -> Option<str> needs { Host } fails { Error } {
+    let cap = 1024u64
+    loop {
+        let buf: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+        let sl: [u8] = std.buf.slice_mut<u8>(mut buf, 0, cap)
+        let len = Host.video_slot_path(slot, mut sl)
+        if len == 0 { return .None }
+        if len <= cap {
+            let ro: [u8] = std.buf.slice<u8>(buf, 0, len)
+            let raw: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len { raw.push(ro[i]) }
+            let path = try { std.text.from_utf8(raw)? } catch {
+                std.Malformed { .. } => fail err(ErrorKind.Io, "resume: open video slot $slot path is not valid UTF-8")
+            }
+            return .Some(path)
+        }
+        cap = len
+    }
+}
+
+priv const RESUME_MAP_CHUNK_WORDS: u64 = 16384u64
+
+/// Streams `Geometry3D.maps` (every RGBA8, 16-bit slope/normal/scalar, RGBA16F HDR, Radiance RGBE,
+/// encoded PNG/JPEG, and 3D volume record, including width/format-flag and height headers) plus
+/// `map_count` and word length through SHA-256 in at most 64 KiB little-endian chunks, avoiding a
+/// second full copy of large textures.
+priv fn hash_resume_geometry_maps(maps: [u32], map_count: u32) -> str {
+    let h = std.crypto.Sha256.new()
+    let hdr = std.bytes.Bytes.with_capacity(12)
+    hdr.push_u32_le(map_count)
+    hdr.push_u64_le(maps.len())
+    h.update(hdr.view_of())
+    let n = maps.len()
+    if n > 0 {
+        let cap_words = if n < RESUME_MAP_CHUNK_WORDS { n } else { RESUME_MAP_CHUNK_WORDS }
+        let raw: buf<u8> = std.buf.filled<u8>(cap_words * 4, 0u8)
+        let i = 0u64
+        while i < n {
+            let count = if n - i > RESUME_MAP_CHUNK_WORDS { RESUME_MAP_CHUNK_WORDS } else { n - i }
+            let dst: [u8] = std.buf.slice_mut<u8>(mut raw, 0, count * 4)
+            write_u32_slice_le(mut dst, 0, maps, i, count)
+            h.update(std.buf.slice<u8>(raw, 0, count * 4))
+            i += count
+        }
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Returns the canonical sorted JSON object mapping each slot's winning file-backed `Scene.images`
+/// and `Scene.fonts` entry, each open file-backed `VideoSource` path (`"video:<path>"`), and any
+/// non-empty `Scene.geometry.maps` bank (`"geometry:maps"`) to its SHA-256 content digest.
+/// Duplicate registrations for the same
+/// slot resolve last-wins, matching `upload_scene_images` and `apply_scene_fonts` across macOS,
+/// Linux, and Windows: a later non-empty `ImageSpec.sf_symbol` or system font family/PostScript
+/// name clears an earlier file binding on that slot, while `slot == 0` and empty-path `ImageSpec`
+/// entries are ignored as no-ops. Non-file winners, `motion-take:` sources, and empty geometry map
+/// banks are omitted (keeping mapless v4 stamps byte-identical);
+/// unreadable file entries (including shadowed ones, which runtime registration still opens) fail
+/// with `ErrorKind.Io`.
+priv fn collect_resume_assets_json(
+    images: [ImageSpec],
+    fonts: [FontSpec],
+    geometry: Geometry3D = Geometry3D {},
+) -> str needs { std.sys.Fs, Host } fails { Error } {
+    let image_winners: Vec<(u32, u64)> = []
+    for i in 0..images.len() {
+        let slot = images[i].slot
+        if slot == 0u32 || images[i].path.is_empty() { continue }
+        record_slot_winner(mut image_winners, slot, i)
+    }
+    let font_winners: Vec<(u32, u64)> = []
+    for i in 0..fonts.len() {
+        record_slot_winner(mut font_winners, fonts[i].slot.to_u32(), i)
+    }
+    let entries: Vec<(str, str)> = []
+    let keys: Vec<str> = []
+    for i in 0..images.len() {
+        let slot = images[i].slot
+        let path = images[i].path
+        if slot == 0u32 || path.is_empty() || images[i].symbol.is_some() { continue }
+        if !is_slot_winner(image_winners.view_of(), slot, i) {
+            check_resume_asset_readable(path, "image")?
+            continue
+        }
+        let digest = hash_resume_asset_file(path, "image")?
+        let key = "image:$slot:$path"
+        keys.push(key.clone())
+        entries.push((key, digest))
+    }
+    for i in 0..fonts.len() {
+        let slot = fonts[i].slot
+        let spec = fonts[i].spec
+        if resolve_font_asset_path(spec)? is .Some(font_path) {
+            if !is_slot_winner(font_winners.view_of(), slot.to_u32(), i) {
+                check_resume_asset_readable(font_path, "font")?
+                continue
+            }
+            let digest = hash_resume_asset_file(font_path, "font")?
+            let key = "font:$slot:$spec"
+            keys.push(key.clone())
+            entries.push((key, digest))
+        }
+    }
+    for slot in 0u32..RESUME_VIDEO_SLOTS {
+        if read_open_video_slot_path(slot)? is .Some(path) {
+            let key = "video:$path"
+            if lookup_last_entry(entries.view_of(), key).is_some() { continue }
+            let digest = hash_resume_asset_file(path, "video")?
+            keys.push(key.clone())
+            entries.push((key, digest))
+        }
+    }
+    if geometry.maps.len() != 0 || geometry.map_count != 0u32 {
+        let key = "geometry:maps"
+        keys.push(key.clone())
+        entries.push((key, hash_resume_geometry_maps(geometry.maps.view_of(), geometry.map_count)))
+    }
+    keys.sort()
+    let out: str = "{"
+    let wrote = false
+    for key in keys {
+        if lookup_last_entry(entries.view_of(), key) is .Some(val) {
+            if wrote { out.push(",") }
+            out.push("${std.json.encode(key)}:${std.json.encode(val)}")
+            wrote = true
+        }
+    }
+    out.push("}")
+    out
+}
+/// Packs the resolved params JSON and optional non-empty renderer env JSON into one string
+/// for `FilmParams.finish()` -> `run_scene_cli`. A raw NUL byte cannot appear in OS argv or
+/// in `std.json.encode` output (which escapes NUL as `\u0000`), so splitting is unambiguous.
+priv fn pack_resume_payload(params_json: str, env_json: str) -> str {
+    if env_json.is_empty() || env_json == "{}" { return params_json.clone() }
+    "${params_json}\0${env_json}"
+}
+
+priv fn split_resume_payload(raw: str) -> (str, str) {
+    let sep = "\0"
+    let .Some(ix) = (try { .Some(raw.find(sep)?) } catch { NotFound { .. } => .None }) else {
+        return (raw.clone(), "{}")
+    }
+    (raw[0..ix].clone(), raw[(ix + sep.len())..raw.len()].clone())
+}
+
+priv fn push_mismatch(mut diffs: Vec<str>, label: str, old_val: str, new_val: str) {
+    diffs.push("$label $old_val != $new_val")
+}
+
+priv fn describe_resume_mismatch(existing: ResumeStamp, expected: ResumeStamp) -> str {
+    let diffs: Vec<str> = []
+    if existing.version != expected.version { push_mismatch(mut diffs, "version", "${existing.version}", "${expected.version}") }
+    if existing.kind != expected.kind { push_mismatch(mut diffs, "kind", existing.kind, expected.kind) }
+    if existing.width != expected.width { push_mismatch(mut diffs, "width", "${existing.width}", "${expected.width}") }
+    if existing.height != expected.height { push_mismatch(mut diffs, "height", "${existing.height}", "${expected.height}") }
+    if existing.fps != expected.fps { push_mismatch(mut diffs, "fps", "${existing.fps}", "${expected.fps}") }
+    if existing.start_frame != expected.start_frame { push_mismatch(mut diffs, "start_frame", "${existing.start_frame}", "${expected.start_frame}") }
+    if existing.end_frame != expected.end_frame { push_mismatch(mut diffs, "end_frame", "${existing.end_frame}", "${expected.end_frame}") }
+    if existing.scale != expected.scale { push_mismatch(mut diffs, "scale", "${existing.scale}", "${expected.scale}") }
+    if existing.deep != expected.deep { push_mismatch(mut diffs, "deep", "${existing.deep}", "${expected.deep}") }
+    if existing.trace_detail != expected.trace_detail { push_mismatch(mut diffs, "trace_detail", "${existing.trace_detail}", "${expected.trace_detail}") }
+    if existing.temporal_merge != expected.temporal_merge { push_mismatch(mut diffs, "temporal_merge", "${existing.temporal_merge}", "${expected.temporal_merge}") }
+    if existing.temporal_loop != expected.temporal_loop { push_mismatch(mut diffs, "temporal_loop", "${existing.temporal_loop}", "${expected.temporal_loop}") }
+    if existing.transparent != expected.transparent { push_mismatch(mut diffs, "transparent", "${existing.transparent}", "${expected.transparent}") }
+    if existing.straight != expected.straight { push_mismatch(mut diffs, "straight", "${existing.straight}", "${expected.straight}") }
+    if existing.shutter_deg != expected.shutter_deg { push_mismatch(mut diffs, "shutter_deg", "${existing.shutter_deg}", "${expected.shutter_deg}") }
+    if existing.shutter_mode != expected.shutter_mode { push_mismatch(mut diffs, "shutter_mode", existing.shutter_mode, expected.shutter_mode) }
+    if existing.shutter_ranges != expected.shutter_ranges {
+        let old_r = if existing.shutter_ranges.is_empty() { "none" } else { existing.shutter_ranges.clone() }
+        let new_r = if expected.shutter_ranges.is_empty() { "none" } else { expected.shutter_ranges.clone() }
+        push_mismatch(mut diffs, "shutter_ranges", old_r, new_r)
+    }
+    if existing.shutter_kernel != expected.shutter_kernel { push_mismatch(mut diffs, "shutter_kernel", existing.shutter_kernel, expected.shutter_kernel) }
+    if existing.dither != expected.dither { push_mismatch(mut diffs, "dither", "${existing.dither}", "${expected.dither}") }
+    if existing.negative != expected.negative { push_mismatch(mut diffs, "negative", "${existing.negative}", "${expected.negative}") }
+    if existing.views != expected.views { push_mismatch(mut diffs, "views", existing.views, expected.views) }
+    if existing.params != expected.params { diffs.push(describe_json_object_mismatch("params", existing.params, expected.params)) }
+    if existing.env != expected.env { diffs.push(describe_json_object_mismatch("env", existing.env, expected.env)) }
+    if existing.assets != expected.assets { diffs.push(describe_json_object_mismatch("assets", existing.assets, expected.assets)) }
+    std.text.join(diffs, ", ")
+}
+
+/// Returns true when `name` matches a `--stills` or `--render --resume` frame filename
+/// (`f<digits>.png`, plus `f<digits>.exr` when `allow_exr` is true).
+priv fn matches_frame_filename(name: str, allow_exr: bool) -> bool {
+    let has_ext = name.ends_with(".png") || (allow_exr && name.ends_with(".exr"))
+    if !has_ext || name.len() < 6 || !name.starts_with("f") { return false }
+    let bytes = std.bytes.of_str(name)
+    for i in 1..(bytes.len() - 4) {
+        let b = bytes[i]
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Returns true when `path_a` and `path_b` both exist (without following a final symlink)
+/// and share a filesystem object ID, detecting case-insensitive entries without probe writes.
+priv fn same_existing_entry(path_a: str, path_b: str) -> bool needs { std.sys.Fs } fails { Error } {
+    let sa = try { std.sys.Fs.lstat(path_a)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return false }
+            fail err(ErrorKind.Io, "resume: cannot stat '$path_a'")
+        }
+    }
+    let sb = try { std.sys.Fs.lstat(path_b)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return false }
+            fail err(ErrorKind.Io, "resume: cannot stat '$path_b'")
+        }
+    }
+    sa.file_id() is .Some(fa) && sb.file_id() is .Some(fb) && fa == fb
+}
+
+/// Returns true when `name` in `dir` matches a frame filename, including an ASCII case
+/// variant that aliases the lowercase frame path on a case-insensitive filesystem.
+priv fn entry_matches_frame(dir: str, name: str, allow_exr: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if matches_frame_filename(name, allow_exr) { return true }
+    let lower = std.text.ascii_lower_str(name)
+    if !matches_frame_filename(lower, allow_exr) { return false }
+    let flavor = std.path.host_flavor()
+    same_existing_entry(std.path.join_in(flavor, dir, name), std.path.join_in(flavor, dir, lower))?
+}
+
+/// Fails closed when `dir` lacks `stamp_name` yet already holds any frame file matching
+/// `matches_frame_filename`, so `--resume` never adopts unstamped outputs under a new stamp.
+priv fn reject_unstamped_frames(dir: str, stamp_name: str, allow_exr: bool) needs { std.sys.Fs } fails { Error } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "resume: cannot list '$dir'")
+    }
+    let first: Option<str> = .None
+    for entry in entries {
+        if !entry_matches_frame(dir, entry.name, allow_exr)? { continue }
+        if first is .Some(prev) && !(entry.name < prev) { continue }
+        first = .Some(entry.name.clone())
+    }
+    if first is .Some(name) {
+        let noun = if allow_exr { "still" } else { "staged frame" }
+        let hint = if allow_exr {
+            "remove '$dir' (or its existing stills) to start fresh"
+        } else {
+            "remove '$dir' to start fresh"
+        }
+        fail err(ErrorKind.Cli, "resume: '$dir' contains unstamped $noun '$name' without '$stamp_name'; $hint")
+    }
+}
+
+/// Removes `<dir>/.resume.json` if present before an unstamped still write so a later
+/// `--stills --resume` cannot trust mixed outputs under the previous stamp.
+priv fn invalidate_stills_resume(dir: str) needs { std.sys.Fs } fails { Error } {
+    let stamp_path = std.path.join_in(std.path.host_flavor(), dir, ".resume.json")
+    try { std.sys.Fs.remove(stamp_path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.NotFound { return }
+            fail err(ErrorKind.Io, "resume: cannot remove '$stamp_path'")
+        }
+    }
+}
+
+/// Removes the sibling `.resume.json` when an unstamped image write targets a basename
+/// matching a `--stills` frame (`f<digits>.png` or `f<digits>.exr`), including ASCII case
+/// variants when the directory lives on a case-insensitive filesystem.
+priv fn invalidate_stills_resume_for_path(still_path: str) needs { std.sys.Fs } fails { Error } {
+    let flavor = std.path.host_flavor()
+    let name = std.path.file_name_in(flavor, still_path) ?? ""
+    let exact = matches_frame_filename(name, true)
+    if !exact && !matches_frame_filename(std.text.ascii_lower_str(name), true) { return }
+    let parent = std.path.parent_in(flavor, still_path) ?? "."
+    let dir = if parent.is_empty() { "." } else { parent }
+    if !exact {
+        let stamp_lo = std.path.join_in(flavor, dir, ".resume.json")
+        let stamp_hi = std.path.join_in(flavor, dir, ".RESUME.JSON")
+        if !same_existing_entry(stamp_lo, stamp_hi)? { return }
+    }
+    invalidate_stills_resume(dir)?
+}

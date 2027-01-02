@@ -1,0 +1,410 @@
+/// Pyro sources share one bounded air domain. Mist pockets are independent. Lengths are scene units,
+/// time is in seconds and the shutter is centred on the requested pose.
+namespace bloodshot
+
+/// A pocket of optically thin spray in a moving unit ball. The columns of
+/// the placement are the three world-space radii at shutter open. `travel`
+/// is the centre displacement across this shutter. Extinction is per world
+/// unit at peak density; `source` is the colour returned by an optically
+/// thick column under the local fill (linear radiance, not emission).
+/// `roll` advances the local shear flow in radians. At zero folds the
+/// radial profile is exactly (1-r²)². No simulation history is required.
+@derive(Copy)
+pub struct Mist3D {
+    pub extinction:V3
+    pub source:V3 = V3 { x:0.0,y:0.0,z:0.0 }
+    pub travel:V3 = V3 { x:0.0,y:0.0,z:0.0 }
+    pub roll:f32 = 0.0, pub folds:f32 = 0.0, pub seed:u64 = 0
+}
+
+
+/// One short, curved stream from a common burst. `reach` is relative to
+/// the source and `bow` offsets the midpoint of the arc. A stream emits
+/// only in [start_s, stop_s]; the fluid carries it from then on.
+@derive(Copy)
+pub struct BurstJet3D {
+    pub reach:V3, pub bow:V3, pub radius:f32, pub stop_s:f32
+    pub start_s:f32=0.0, pub gain:f32=1.0
+    /// Zero expands into a round head. One starts wide and pinches to a tip.
+    pub taper:f32=0.0
+}
+
+/// A fine thread of ash following a hot plume. Release at the same
+/// source, then stretch and fold with the height, velocity and seed of
+/// the plume. Radius is in scene units and extinction in inverse scene
+/// units. The trail can absorb and scatter light; it never emits.
+@derive(Copy)
+pub struct SmokeTrail3D {
+    pub start_s:f32=0.0, pub duration_s:f32=0.0
+    pub radius:f32=0.0, pub extinction:f32=0.0
+    /// Positive drop/run (up to 1) launches along velocity.xz, then bends
+    /// up to velocity.y. Zero keeps the upright ash filament.
+    pub down_slope:f32=0.0
+}
+
+/// Up to 16 independent plumes per frame on Metal (one on Linux/Windows, and
+/// one when using coupled transport/exhaust/steam boxes/D3 impact). A pulse can light connected fuel
+/// on the actual mesh and the gas can carry heat across a gap. `duration_s`
+/// zero gives a continuous jet. `height` sets the hot lifetime at the
+/// specified rise speed. Zero radiance makes a cold smoke source instead.
+/// Age is local to the event. Each shutter endpoint samples a fixed-clock
+/// solve, including after a seek. Use Mesh3D.panel() as the field handle.
+pub struct Plume3D {
+    pub base: V3
+    pub radius: f32
+    pub height: f32
+    pub age_s: f32
+    pub duration_s: f32 = 0.0
+    /// Optional radial impulse in scene units per second, in [0, 9]. One short
+    /// pulse of positive divergence, then free advection and buoyancy.
+    pub burst: f32 = 0.0
+    /// Angular breakup of a burst, from a full source at 0 through
+    /// separated vents at 1. Only the source is patterned. Transport,
+    /// not advancing noise, carries the folds when fuel runs out.
+    pub breakup: f32 = 0.0
+    /// Longest edge of the fixed grid. Shading resolves two samples per cell.
+    /// 24..176 for single-scatter, up to 485 for the coupled plume solver within the device memory budget.
+    pub resolution: u32 = 96u32
+    /// Optical shutter duration in seconds, in [0, 1].
+    pub shutter_s: f32 = 0.0
+    pub velocity: V3 = V3 { x:0.0,y:1.8,z:0.0 }
+    pub radiance: V3 = V3 { x:8.0,y:8.0,z:8.0 }
+    /// Extinction coefficient scale `sigma_t` in inverse scene units (`m⁻¹` when
+    /// 1 scene unit = 1 m) at unit advected smoke/dust density (`rho = 1`).
+    /// Typical values: 0.3..1.0 for light haze/smoke, 1.5..3.5 for dense dust.
+    pub soot: f32 = 0.65
+    pub trail: SmokeTrail3D = SmokeTrail3D {}
+    /// Vorticity/turbulence strength in [0, 1] (checked during `--lint`).
+    pub turbulence: f32 = 0.76
+    pub seed: u64 = 0
+    /// Spectral single-scattering albedo in [0, 0.999]. Zero with `render == .SingleScatter`
+    /// selects the single-scatter dark-soot raymarch.
+    pub albedo: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Diffuse ground-bounce reflectance in [0, 1] used to light the underside
+    /// of non-coupled plumes (defaults to 0.14 neutral grey; use ~0.40..0.48
+    /// warm RGB for sunlit desert sand).
+    pub ground_albedo: V3 = V3 { x: 0.14, y: 0.14, z: 0.14 }
+    /// Henyey-Greenstein anisotropy g in [-0.95, 0.95] when `droplet_um == 0`.
+    pub anisotropy: f32 = 0.0
+    /// Opt-in fluid solver capabilities (all false selects the base solver).
+    pub solver: PlumeSolver3D = PlumeSolver3D {}
+    /// Opt-in volumetric integrator (defaults to `.SingleScatter`).
+    pub render: PlumeRender3D = .SingleScatter
+    /// Sculpting strength [0, 3] with `solver.worley_cauli` or `solver.wavelet_turb`.
+    /// Values above 1.6 add a fourth high-frequency Worley octave, deeper cellular
+    /// creases, and crisp wispy edge erosion for gritty dust/pyro. Coupled transport
+    /// saturates at 1 and limits the filtered relief to thin, changing edges.
+    pub curl_detail: f32 = 0.0
+    /// Droplet diameter (0 or 2..200 microns). In coupled transport, zero selects
+    /// the authored g. Positive values fit a dual HG to the HG+Draine first moment.
+    pub droplet_um: f32 = 0.0
+    /// Optional downward Stokes settling speed in scene units per second, in [0, 20],
+    /// for heavy dust, sand, or ash grains. Zero leaves smoke purely buoyant/passive.
+    pub settling_speed: f32 = 0.0
+    /// Extra exothermic thermal-expansion divergence at the active reaction zone,
+    /// in [0, 4]. Zero uses the solver's baseline expansion (stronger with `solver.combustion`).
+    pub expansion: f32 = 0.0
+    /// Optional peak Planckian blackbody core temperature in Kelvin when
+    /// `solver.combustion` is enabled: 0 selects 3400 K, otherwise [1200, 8000].
+    pub flame_temp_k: f32 = 0.0
+    /// Opt-in lean-base CH* (431 nm) + C2* Swan-band (473/516 nm) blue
+    /// chemiluminescence scale when `solver.combustion` is enabled (finite, >= 0).
+    /// Zero disables it. Typical values: 0.5..1.5 for candles, lamps, and torches.
+    pub chemiluminescence: f32 = 0.0
+    /// Opt-in kinematic viscosity (m^2/s, finite, >= 0) for laminar velocity
+    /// diffusion (`nu * laplacian(u)`, Metal only). Zero disables it with no
+    /// extra GPU dispatches. Typical values: 1e-4..5e-3 for macro candles, lamps,
+    /// and incense wisps.
+    pub viscosity: f32 = 0.0
+    /// Optional per-plume simulation and trace domain (Metal only). When `.None`,
+    /// the plume inherits `Trace3D.air.bounds` (or a pitched-trail crop).
+    pub bounds: Option<AirBox3D> = .None
+    /// Opt-in solver-side shaping and combustion controls (Metal only).
+    /// Hashed into the fluid-simulation checkpoint key; leaving all fields at
+    /// their defaults emits no extension record.
+    pub shape: PlumeShape3D = PlumeShape3D {}
+    /// Opt-in refinement and volumetric shading controls (Metal only).
+    /// Excluded from the fluid-simulation checkpoint key so lookdev edits reuse
+    /// cached fluid solves; leaving all fields at their defaults emits no
+    /// extension record.
+    pub look: PlumeLook3D = PlumeLook3D {}
+}
+
+/// Daylight mineral/desert dust preset: cold non-emitting plume with warm
+/// high-albedo forward-scattering grains, warm sand ground bounce, `.MipSH`
+/// multi-scattering, open-boundary flow-mapped Worley billows, and crisp
+/// high-frequency edge erosion (`curl_detail: 2.2`). Override fields with
+/// `Plume3D { ..Plume3D.dust(base, radius, height, age_s) }`.
+pub fn Plume3D.dust(base: V3, radius: f32, height: f32, age_s: f32) -> Plume3D {
+    Plume3D {
+        base, radius, height, age_s
+        velocity: V3 { x: 0.0, y: 2.4, z: 0.0 }
+        radiance: V3 { x: 0.0, y: 0.0, z: 0.0 }
+        soot: 1.8
+        turbulence: 0.92
+        albedo: V3 { x: 0.88, y: 0.78, z: 0.62 }
+        ground_albedo: V3 { x: 0.44, y: 0.34, z: 0.22 }
+        anisotropy: 0.58
+        solver: PlumeSolver3D {
+            open_bounds: true, multigrid: true, flow_map: true
+            worley_cauli: true, scale_invariant: true, steam_only: true
+        }
+        render: .MipSH
+        curl_detail: 2.2
+    }
+}
+
+/// Roaring hydrocarbon/structure fire preset: staggered flow-map advection,
+/// energy-matched 3D wavelet turbulence paired with flow-mapped Worley billows, exothermic combustion with radiative T^4 cooling and true
+/// HDR Planckian blackbody emission, and `.MipSH` internal fire-to-smoke
+/// scattering over dark rolling soot. Override fields with
+/// `Plume3D { ..Plume3D.fire(base, radius, height, age_s) }`.
+pub fn Plume3D.fire(base: V3, radius: f32, height: f32, age_s: f32) -> Plume3D {
+    Plume3D {
+        base, radius, height, age_s
+        velocity: V3 { x: 0.0, y: 2.6, z: 0.0 }
+        radiance: V3 { x: 42.0, y: 42.0, z: 42.0 }
+        soot: 3.8
+        turbulence: 0.90
+        albedo: V3 { x: 0.11, y: 0.11, z: 0.12 }
+        ground_albedo: V3 { x: 0.08, y: 0.08, z: 0.09 }
+        anisotropy: 0.42
+        solver: PlumeSolver3D {
+            open_bounds: true, multigrid: true, flow_map: true
+            worley_cauli: true, scale_invariant: true
+            wavelet_turb: true, combustion: true
+        }
+        render: .MipSH
+        curl_detail: 1.65
+        expansion: 0.75
+        flame_temp_k: 2350.0
+    }
+}
+
+/// Opt-in volumetric integrator for `Plume3D`. Serialized to slot 85 (`0..5`).
+@derive(Copy)
+pub enum PlumeRender3D {
+    /// Single-scatter dark-soot raymarch.
+    SingleScatter
+    MipCone
+    MipSH
+    NullScatter
+    Hybrid
+    /// Four directional orders, then half-resolution screened diffusion with
+    /// harmonic face conductances and Marshak escape. Coupled mode propagates
+    /// RGB and angular moments separately for exhaust and ordinary lights.
+    NeumannP1
+}
+
+/// Independent opt-in fluid solver capabilities for `Plume3D`. Serialized to bitmask slot 84:
+/// `open_bounds=1`, `multigrid=2`, `flow_map=4`, `worley_cauli=8`,
+/// `scale_invariant=16`, `steam_only=32`, `coupled=64`, `vapor=128`, `impact=256`,
+/// `advect_reflect=512`, `wavelet_turb=1024`, `combustion=2048`.
+@derive(Copy)
+pub struct PlumeSolver3D {
+    pub open_bounds: bool = false
+    pub multigrid: bool = false
+    pub flow_map: bool = false
+    pub worley_cauli: bool = false
+    pub scale_invariant: bool = false
+    /// Run combustion/burst dynamics while suppressing flame emission.
+    /// Coupled modes return scattered light and plasma to surface receivers.
+    pub steam_only: bool = false
+    /// Ordered, noncombusting optical transport for modes 3..5. Enabled
+    /// implicitly by exhaust or steam boxes. Zero albedo means absorption.
+    pub coupled: bool = false
+    /// Coupled water vapor: neutral omega=0.998; defaults to g=0.83.
+    pub vapor: bool = false
+    /// D3 optical shutter at round(age_s * 60), one scene unit = 10 m.
+    /// Requires BLOODSHOT_IMPACT_DIR and a 1/120 s exposure. Implies vapor.
+    /// A positive droplet_um also sets the mass extinction of this dust-free
+    /// deluge at Qext = 2. Zero retains the captured 10 µm extinction.
+    pub impact: bool = false
+    /// Zehnder et al. (2018) advection-reflection: two half-step advections with
+    /// a midpoint pressure projection and velocity reflection `2*u_proj - u_adv`
+    /// before the final projection, preserving sharp rolling vortices and eddies.
+    pub advect_reflect: bool = false
+    /// Kim et al. (2008) energy-matched 3D band-limited wavelet turbulence driven
+    /// by the coarse velocity's local missing-band kinetic energy in advected
+    /// rest-map coordinates. Requires a non-legacy render mode.
+    pub wavelet_turb: bool = false
+    /// Enhanced fuel/temperature/soot combustion with exothermic expansion,
+    /// radiative T^4 cooling, HDR Planckian blackbody emission (creamy white
+    /// through gold, amber and crimson-rust), and stronger internal fire-to-smoke
+    /// scattering and stratified fire-to-scene lighting.
+    pub combustion: bool = false
+}
+
+/// Sub-grid refinement operator style for `PlumeLook3D.detail` (Metal only).
+/// Serialized to `BS_PLUME_EXT` slot 84 (`0..4`).
+@derive(Copy)
+pub enum PlumeDetail3D {
+    /// Preserve the existing `curl_detail` / `solver` refinement path.
+    Auto
+    /// Smooth laminar flow with sub-grid sculpting suppressed.
+    Laminar
+    /// High-stretch curl/wavelet filaments and ribbons.
+    Wispy
+    /// Isotropic convex pyroclastic/cauliflower displacement.
+    Billow
+    /// Soft, feathery erosion for steam, mist, and dissipating haze.
+    Diffuse
+}
+
+/// Orthogonal solver-affecting shaping and combustion parameters for `Plume3D`
+/// (Metal only). Hashed into the fluid-simulation checkpoint key. All defaults
+/// match the baseline solver so `PlumeShape3D {}` emits no `BS_PLUME_EXT` record.
+pub struct PlumeShape3D {
+    /// Continuous emitter spatial/temporal breakup in `[0, 1]` (active even when `burst == 0`).
+    pub source_noise: f32 = 0.0
+    /// Periodic buoyant puffing frequency in `[-1, 20]` Hz (`0` = auto, `< 0` = disabled).
+    pub puff_freq_hz: f32 = 0.0
+    /// Oxygen premixed in fuel in `[0, 1]` (`0` = diffusion flame, `1` = lean deep-blue cone).
+    pub premix: f32 = 0.0
+    /// Thermal buoyancy lift multiplier in `[-2, 10]`.
+    pub buoyancy: f32 = 1.0
+    /// Downward particulate gravity weight in `[0, 5]` (dust, ash, dry-ice fog).
+    pub smoke_weight: f32 = 0.0
+    /// Exponential smoke dissipation rate in `[0, 10]` `s^-1` (`0.044` matches baseline `exp(-0.044 * dt)`).
+    pub dissipation: f32 = 0.044
+    /// Subtractive smoke evaporation rate in `[0, 5]` `s^-1`.
+    pub evaporation: f32 = 0.0
+    /// Edge-masked block disturbance strength in `[0, 2]`.
+    pub disturbance: f32 = 0.0
+    /// Temperature-gradient flame shredding strength in `[0, 2]`.
+    pub shredding: f32 = 0.0
+    /// Vorticity-confinement multiplier in `[0, 3]`.
+    pub vorticity: f32 = 1.0
+    /// Interface-only baroclinic torque strength in `[0, 2]`.
+    pub baroclinic: f32 = 0.0
+    /// Explicit flame lifespan in `[0, 10]` s (`0` = auto from `height`).
+    pub flame_lifespan_s: f32 = 0.0
+    /// Temperature cooling-rate multiplier in `[0, 10]`.
+    pub cooling_rate: f32 = 1.0
+    /// Extra radiative `T^4` cooling rate per flame lifespan in `[0, 5]`.
+    pub rad_cooling: f32 = 0.0
+    /// Smoke-from-flame soot yield multiplier in `[0, 5]`.
+    pub soot_yield: f32 = 1.0
+    /// Solver curl-noise force multiplier in `[0, 2]` (`0` disables solver curl force).
+    pub curl_scale: f32 = 1.0
+    /// Dual rest-map reset period in `[0, 4]` s (`0` = auto).
+    pub rest_period_s: f32 = 0.0
+    /// Extra lift or sink for cold smoke when heat is zero, in `[-2, 5]`.
+    pub cold_buoyancy: f32 = 0.0
+}
+
+/// Orthogonal refinement and volumetric shading parameters for `Plume3D`
+/// (Metal only). Excluded from the fluid-simulation checkpoint key so lookdev
+/// edits reuse cached fluid solves. `PlumeLook3D {}` emits no `BS_PLUME_EXT` record.
+pub struct PlumeLook3D {
+    /// Sub-grid refinement operator style.
+    pub detail: PlumeDetail3D = .Auto
+    /// Sub-grid displacement/erosion amplitude in `[0, 2]` (active when `detail != .Auto`).
+    pub detail_amp: f32 = 0.5
+    /// Multiplier on sub-grid noise frequency/size in `[0.1, 8.0]`.
+    pub detail_scale: f32 = 1.0
+    /// Maximum rest-map stretch before fading high octaves in `[0, 12]` (`0` = auto from `detail`).
+    pub strain_max: f32 = 0.0
+    /// Lower density remap cutoff in `[0, 0.95]`.
+    pub density_toe: f32 = 0.0
+    /// Upper density remap ceiling in `(0, 4.0]`; must exceed `density_toe`.
+    pub density_ceil: f32 = 1.0
+    /// Density remap gamma exponent in `[0.2, 4.0]`.
+    pub density_gamma: f32 = 1.0
+    /// Decoupled external light-ray extinction multiplier in `[0.05, 8.0]`.
+    pub shadow_density: f32 = 1.0
+    /// Dual-lobe Henyey-Greenstein backward asymmetry `g` in `[-0.95, 0.0]`.
+    pub anisotropy_back: f32 = 0.0
+    /// Dual-lobe Henyey-Greenstein backward lobe weight in `[0, 1]` (`0` = single-lobe).
+    pub back_weight: f32 = 0.0
+    /// Multi-octave scattering strength in `[0, 2]` (`0` = baseline).
+    pub multi_scatter: f32 = 0.0
+    /// Lower flame emission remap cutoff in `[0, 0.95]`.
+    pub emit_toe: f32 = 0.0
+    /// Upper flame emission remap ceiling in `(0, 2.0]`; must exceed `emit_toe`.
+    pub emit_ceil: f32 = 1.0
+    /// Flame emission remap gamma exponent in `[0.2, 4.0]`.
+    pub emit_gamma: f32 = 1.0
+    /// Density-based emissive soot masking in `[0, 1]`.
+    pub soot_mask_fire: f32 = 0.0
+    /// Local fire-to-smoke in-scatter strength multiplier in `[0, 4]`.
+    pub fire_scatter_scale: f32 = 1.0
+    /// Attenuation/steepness of local fire-to-smoke in-scatter in `[0.2, 8.0]` (decoupled from `shadow_density`).
+    pub fire_scatter_tightness: f32 = 1.0
+    /// Scene-lighting multiplier decoupled from camera-facing `radiance`, in `[0, 16]`.
+    pub light_scale: f32 = 1.0
+    /// Multiplier on solid core emission relative to thin flame-sheet emission, in `[0, 2]`.
+    pub core_weight: f32 = 1.0
+    /// Optional Hottel-Broughton soot spectral exponent override in `[0, 3]` (`0` = LUT default).
+    pub soot_alpha: f32 = 0.0
+}
+
+/// One shutter pose of a finite, tapered plasma column. `axis` is the
+/// unit thrust direction. `radiance` is the peak isotropic emission per
+/// unit path length in linear scene units; `sigma_a` is in inverse units.
+/// `core_len` is a fraction of length. Zero Mach cells disables modulation.
+/// Positive cell counts advance one cycle per second of `time_s`. Both
+/// endpoint axes must be unit length and cannot be antiparallel.
+pub struct ExhaustEmitter3D {
+    pub origin: V3, pub axis: V3
+    pub radius0: f32, pub radius1: f32, pub length: f32
+    pub radiance: V3
+    pub sigma_a: f32 = 0.0, pub core_len: f32 = 0.3, pub mach_cells: f32 = 0.0
+    /// Positive shear speed (scene units/s) selects a 3/10/20-nozzle
+    /// cluster. Both spectra are linear emission per unit length. Zero
+    /// preserves the single-column profile and its Mach modulation.
+    pub shear_speed: f32 = 0.0
+    pub sheath_radiance: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub seed: u64 = 0, pub time_s: f32 = 0.0, pub active: bool = true
+}
+
+/// Frozen optical field. Boxes add in coefficient space inside AirBox3D.
+/// The scattering part of `extinction` uses the plume albedo. `absorption`
+/// adds independent, purely absorbing extinction (both in inverse units).
+@derive(Copy)
+pub struct SteamBox3D {
+    pub center: V3, pub half_size: V3
+    pub extinction: f32 = 0.0, pub absorption: f32 = 0.0
+}
+
+/// Up to four columns attached to the scene's NullScatter, Hybrid or
+/// NeumannP1 plume. Pass the same pose twice for a stationary column.
+/// An inactive endpoint fades emission and extinction to zero.
+pub fn Scene3D.exhaust(mut s: Scene3D, panel: MeshId, open: ExhaustEmitter3D, close: ExhaustEmitter3D) {
+    if !open.active && !close.active { return }
+    push_exhaust_packet(mut s, panel, open, close)
+}
+
+/// Replace the simulation with a fixed field of up to eight overlapping
+/// volumes. The plume still defines the grid, scattering law and solver.
+pub fn Scene3D.steam_box(mut s: Scene3D, panel: MeshId, box: SteamBox3D) {
+    let i = push_plume_field(mut s, panel, box.center, Material3D { albedo:box.half_size })
+    s.params[i + PLUME_RESOLUTION] = PLUME_STEAM_BOX
+    s.params[i + INST_CTL] = box.extinction
+    s.params[i + INST_CTL + 1] = box.absorption
+}
+
+/// Oriented box that zeroes `Plume3D` and `Mist3D` density inside a closed
+/// interior (such as a tumbling vehicle cabin). By default (`solid: false`)
+/// it is an optical-only mask that leaves the fluid simulation cache untouched.
+/// Setting `solid: true` also blocks and deflects the `Plume3D` fluid solver
+/// so smoke and fire flow around the box; optional world-space `velocity`
+/// and `angular_velocity` (about `pose`'s origin) sweep the box across the
+/// plume's clock and inject `v_solid = v + omega x r` at its boundary.
+/// `pose` must be invertible; `half_size` gives positive local half-extents
+/// before `pose`; `feather` smoothly ramps optical density from 0 at the face
+/// back to 1 over `feather` world units outside the box (0 = crisp cutoff).
+pub struct VolumeExcludeBox {
+    pub pose: Transform3D = Transform3D {}
+    pub half_size: V3
+    pub feather: f32 = 0.0
+    pub solid: bool = false
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub angular_velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+/// Carve up to 16 oriented exclusion boxes out of `Plume3D` and `Mist3D`
+/// density on this exposure (Metal backend). Works with or without a `Plume3D`.
+pub fn Scene3D.exclude_box(mut s: Scene3D, panel: MeshId, box: VolumeExcludeBox) {
+    push_exclude_box_packet(mut s, panel, box)
+}

@@ -1,0 +1,139 @@
+/// Geometry belongs to the ink an effect sees. Preserve the linear result
+/// for Add and the historical pre-opacity clamp for Normal.
+namespace bloodshot
+
+@derive(Copy)
+priv struct FilteredDot { x: f32 }
+
+impl Painter for FilteredDot {
+    fn draw(rig: FilteredDot, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let black = ui.Color.from_rgb(0u32, 1.0)
+        let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 64.0, 48.0), PanelSpec { fill: black })
+        for side in 0..2 {
+            let layer = bloodshot.gpu.LayerTransform.identity().faded(0.2)
+            stage.layer_begin(v, if side == 0 { layer } else { layer.blended(.Add) })
+            let red = ui.Color.from_rgb(0xff0000u32, 1.0)
+            stage.particles(ParticleSystem {
+                burst: 1, origin: ParticleVec3 { x: rig.x + 26.0 * side.to_f32(), y: 24.0 }
+                size: ParticleCurve.flat(12.0), color: ParticleGradient.flat(red)
+            }, sample.t_ns, ParticleStyle {})
+            for _i in 0..15 { stage.layer_effect(bloodshot.gpu.LayerEffect.invert()) }
+            let bright = bloodshot.gpu.LayerEffect.grade(bloodshot.gpu.LayerGrade { stops: 2.0 })
+            stage.layer_effect(bloodshot.gpu.LayerEffect { mix: 0.5, ..bright })
+            stage.layer_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+test "bloodshot.canvas: a sprite goes through all sixteen weighted effects before layer opacity" {
+    provide { ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32),
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+        let scene = Scene<FilteredDot> {
+            title: "Filtered dot", spec, duration_ns: ms(100), rig: FilteredDot { x: 19.0 }
+            tl: CompiledTimeline.empty(ms(100))
+            audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        h.frame(scene, 0)
+        let post = PostScratch.new()
+        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab,
+            mut h.scratch, mut h.fb, mut post, mut out)?
+        // Invert turns red into cyan. Halfway to +2 stops gives 2.5.
+        // Normal clamps to 1 before the fade (124 sRGB). Add carries all
+        // 2.5 units of light through the 20% fade (188 sRGB).
+        let i: u64 = 4 * (24 * 64 + 19)
+        assert out[i] >= 122u8 && out[i] <= 126u8
+        assert out[i + 1] == out[i] && out[i + 2] <= 7u8 && out[i + 3] == 255u8
+        assert out[i + 64] <= 7u8
+        let j = i + 26 * 4
+        assert out[j] >= 186u8 && out[j] <= 190u8
+        assert out[j + 1] == out[j] && out[j + 2] <= 7u8 && out[j + 3] == 255u8
+    }
+}
+
+@derive(Copy)
+priv struct GrainPlateRig {
+    r: u8
+    g: u8
+    b: u8
+    amount: f32
+    shadows: f32
+}
+
+impl Painter for GrainPlateRig {
+    fn draw(rig: GrainPlateRig, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let ink = ui.Color.srgb(rig.r, rig.g, rig.b, 1.0)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        // Two solid triangles avoid gradient dithering so (0, 0, 0) stays exact zero.
+        stage.tri(ui.engine.tri_solid(0.0, 0.0, 64.0, 0.0, 0.0, 64.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.tri(ui.engine.tri_solid(64.0, 0.0, 64.0, 64.0, 0.0, 64.0, ink, 1.0, ui.engine.NO_CLIP, 0u32))
+        stage.layer_effect(bloodshot.gpu.LayerEffect.film_grain(bloodshot.gpu.FilmGrain {
+            amount: rig.amount, luma: 0.02, chroma: 0.002, shadows: rig.shadows, seed: 7u32,
+        }, 3))
+        stage.layer_end(v)
+        v.end(move root)
+    }
+}
+
+priv fn render_grain_plate(rig: GrainPlateRig) -> buf<u8> needs { ui.WindowHost, Host } fails { Error } {
+    let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(64u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
+    let scene = Scene<GrainPlateRig> {
+        title: "GrainPlate", spec, duration_ns: ms(100), rig,
+        tl: CompiledTimeline.empty(ms(100)), audio: [],
+    }
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    let post = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+    pixels
+}
+
+test "bloodshot.canvas: film_grain perturbs dark saturated red without lifting pure black" {
+    provide { ui.WindowHost, Host } {
+        let base_red = render_grain_plate(GrainPlateRig { r: 40u8, g: 4u8, b: 5u8, amount: 0.0, shadows: 0.0 })?
+        let grain_red = render_grain_plate(GrainPlateRig { r: 40u8, g: 4u8, b: 5u8, amount: 1.0, shadows: 0.0 })?
+        let changed_r: u64 = 0
+        for y in 4u64..60u64 {
+            for x in 4u64..60u64 {
+                let i = (y * 64 + x) * 4
+                if grain_red[i + 2] != base_red[i + 2] { changed_r += 1 }
+            }
+        }
+        assert changed_r > 500
+
+        // Pure dark red (40, 0, 0): red receives grain while exact-zero G and B stay zero.
+        let base_pure = render_grain_plate(GrainPlateRig { r: 40u8, g: 0u8, b: 0u8, amount: 0.0, shadows: 0.0 })?
+        let grain_pure = render_grain_plate(GrainPlateRig { r: 40u8, g: 0u8, b: 0u8, amount: 1.0, shadows: 0.0 })?
+        let pure_r: u64 = 0
+        for y in 4u64..60u64 {
+            for x in 4u64..60u64 {
+                let i = (y * 64 + x) * 4
+                if grain_pure[i + 2] != base_pure[i + 2] { pure_r += 1 }
+                assert grain_pure[i] == base_pure[i] && grain_pure[i + 1] == base_pure[i + 1]
+            }
+        }
+        assert pure_r > 500
+
+        // Pure black (0, 0, 0) stays untouched even with shadows = 0.0.
+        let base_blk = render_grain_plate(GrainPlateRig { r: 0u8, g: 0u8, b: 0u8, amount: 0.0, shadows: 0.0 })?
+        let grain_blk = render_grain_plate(GrainPlateRig { r: 0u8, g: 0u8, b: 0u8, amount: 1.0, shadows: 0.0 })?
+        for y in 4u64..60u64 {
+            for x in 4u64..60u64 {
+                let i = (y * 64 + x) * 4
+                assert grain_blk[i] == base_blk[i] && grain_blk[i + 1] == base_blk[i + 1] && grain_blk[i + 2] == base_blk[i + 2]
+            }
+        }
+    }
+}

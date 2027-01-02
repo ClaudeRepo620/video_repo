@@ -1,0 +1,442 @@
+/// Types, thresholds, and JSON/text formatting for WCAG 2.3.1 photosensitivity and picture-health QA.
+namespace bloodshot
+
+/// Pixel-space axis-aligned bounding box `(x, y, w, h)`.
+@derive(Copy, Eq, Show)
+pub struct QaBounds {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Which WCAG 2.3.1 flash criterion fired.
+@derive(Copy, Eq, Show)
+pub enum FlashKind {
+    General
+    SaturatedRed
+}
+
+/// Spatial extent of a detected flash span.
+@derive(Copy, Eq, Show)
+pub enum FlashScope {
+    FullFrame
+    LocalWindow
+    SmallPatch
+}
+
+/// One contiguous span of frames triggering a flash violation or small-patch warning.
+@derive(Copy, Eq, Show)
+pub struct FlashSpan {
+    pub kind: FlashKind
+    pub scope: FlashScope
+    pub start_frame: u64
+    pub end_frame: u64
+    pub peak_flashes_per_s: u32
+    pub peak_area_frac: f32
+    pub bbox: QaBounds
+    pub warning: bool
+}
+
+/// One contiguous span of frames flagged by a picture-health check (low luma or freeze).
+@derive(Copy, Eq, Show)
+pub struct FrameSpan {
+    pub start_frame: u64
+    pub end_frame: u64
+    pub frames: u64
+    pub metric: f32
+}
+
+/// Configurable thresholds for `PictureQaScanner`.
+pub struct PictureQaConfig {
+    /// Maximum allowed flashes (pairs of opposing transitions) in any 1 s window (WCAG 2.3.1: 3).
+    pub max_flashes_per_s: u32 = 3u32
+    /// Minimum relative-luminance delta for a general flash transition (WCAG 2.3.1: 0.10).
+    pub general_delta_l: f32 = 0.10
+    /// Darker state must be strictly below this relative luminance (WCAG 2.3.1: 0.80).
+    pub general_dark_max: f32 = 0.80
+    /// Minimum `R / (R + G + B)` (linear) for saturated red (WCAG 2.3.1: 0.80).
+    pub red_ratio_min: f32 = 0.80
+    /// Minimum `d(max(0, (R - G - B) * 320))` for a saturated-red transition (WCAG 2.3.1: 20.0).
+    pub red_delta_min: f32 = 20.0
+    /// Fraction of the full frame or scaled `341x256` window required to fail (WCAG 2.3.1: 0.25).
+    pub area_fraction: f32 = 0.25
+    /// Fraction of the scaled `341x256` window that emits a small-patch warning (`0.0` disables).
+    pub small_patch_fraction: f32 = 0.02
+    /// When true, a small-patch flash warning also sets `passed = false`.
+    pub fail_on_small_patch: bool = false
+    /// Maximum analysis-grid width and height (larger frames are box-averaged in linear RGB).
+    pub max_grid_w: u32 = 64u32
+    pub max_grid_h: u32 = 48u32
+    /// Mean and peak relative luminance below which a frame counts as black.
+    pub black_luma_max: f32 = 0.002
+    pub black_peak_luma_max: f32 = 0.02
+    /// Leading/trailing black-frame counts that emit a warning (`0` disables).
+    pub max_black_head_frames: u64 = 15
+    pub max_black_tail_frames: u64 = 15
+    /// Mean and peak relative luminance below which a frame counts as crushed low-luma.
+    pub low_luma_max: f32 = 0.015
+    pub low_luma_peak_max: f32 = 0.10
+    /// Minimum consecutive frames to record a crushed low-luma span (`0` disables).
+    pub min_low_luma_frames: u64 = 10
+    /// Maximum mean absolute linear-RGB difference vs the previous frame for a near-duplicate.
+    pub freeze_mad_max: f32 = 0.0005
+    /// Minimum consecutive near-duplicate frames (inclusive of anchor) to record a freeze span.
+    pub min_freeze_frames: u64 = 30
+    /// Intentional still-frame hold ranges `[start_ns, end_ns)` in ns exempted from `frozen_spans`.
+    /// Any portion of a freeze extending outside these ranges is still checked against
+    /// `min_freeze_frames`, and all other flash/health checks remain active during a hold.
+    pub holds: Vec<Span> = []
+    /// Promote advisory picture-health warnings to hard failures when true.
+    pub fail_on_black_edges: bool = false
+    pub fail_on_low_luma: bool = false
+    pub fail_on_frozen: bool = false
+}
+
+pub fn PictureQaConfig.default() -> PictureQaConfig { PictureQaConfig {} }
+
+/// Complete picture QA verdict produced by `PictureQaScanner.finish`.
+pub struct PictureQaReport {
+    pub width: u32
+    pub height: u32
+    pub fps: f64
+    pub frames: u64
+    pub window_w: u32
+    pub window_h: u32
+    pub peak_general_flashes_per_s: u32
+    pub peak_red_flashes_per_s: u32
+    pub flash_violations: u64
+    pub flash_warnings: u64
+    pub flash_spans: Vec<FlashSpan>
+    pub black_head_frames: u64
+    pub black_tail_frames: u64
+    pub black_head_warn: bool
+    pub black_tail_warn: bool
+    pub low_luma_spans: Vec<FrameSpan>
+    pub frozen_spans: Vec<FrameSpan>
+    pub warning_count: u64
+    pub passed: bool
+    priv peak_area_frac: f32 = 0.0
+    priv area_limit: f32 = 0.25
+    priv offending_general_frames: Vec<u64> = []
+    priv offending_red_frames: Vec<u64> = []
+    priv offending_general_truncated: bool = false
+    priv offending_red_truncated: bool = false
+}
+
+/// Maximum offending transition frame indices emitted per flash channel in reports.
+priv const FLASH_REPORT_MAX_FRAMES: u64 = 16
+
+priv fn pqa_num(v: f64, decimals: u32) -> str {
+    if std.f64.is_finite(v) { bloodshot.measure.fmt_f(v, decimals) } else { "null" }
+}
+
+priv fn flash_kind_slug(k: FlashKind) -> str {
+    match k {
+        FlashKind.General => "general"
+        FlashKind.SaturatedRed => "saturated_red"
+    }
+}
+
+priv fn flash_scope_slug(s: FlashScope) -> str {
+    match s {
+        FlashScope.FullFrame => "full_frame"
+        FlashScope.LocalWindow => "local_window"
+        FlashScope.SmallPatch => "small_patch"
+    }
+}
+
+priv fn push_frame_spans_json(mut s: str, spans: [FrameSpan], metric_key: str) {
+    s.push("[")
+    for i in 0..spans.len {
+        if i > 0 { s.push(",") }
+        let sp = spans[i]
+        s.push("{\"start_frame\":${sp.start_frame},\"end_frame\":${sp.end_frame}")
+        s.push(",\"frames\":${sp.frames},\"$metric_key\":${pqa_num(sp.metric.to_f64(), 5u32)}}")
+    }
+    s.push("]")
+}
+
+/// Formats `r` as a compact single-line RFC 8259 JSON object.
+pub fn PictureQaReport.to_json(r: PictureQaReport) -> str {
+    let s: str = "{\"passed\":${r.passed},\"width\":${r.width},\"height\":${r.height}"
+    s.push(",\"fps\":${pqa_num(r.fps, 3u32)},\"frames\":${r.frames}")
+    s.push(",\"wcag_window\":{\"w\":${r.window_w},\"h\":${r.window_h}}")
+    s.push(",\"peak_general_flashes_per_s\":${r.peak_general_flashes_per_s},\"peak_red_flashes_per_s\":${r.peak_red_flashes_per_s}")
+    s.push(",\"flash_violations\":${r.flash_violations},\"flash_warnings\":${r.flash_warnings},\"flash_spans\":[")
+    for i in 0..r.flash_spans.len() {
+        if i > 0 { s.push(",") }
+        let fs = r.flash_spans[i]
+        let b = fs.bbox
+        s.push("{\"kind\":\"${flash_kind_slug(fs.kind)}\",\"scope\":\"${flash_scope_slug(fs.scope)}\"")
+        s.push(",\"start_frame\":${fs.start_frame},\"end_frame\":${fs.end_frame}")
+        s.push(",\"peak_flashes_per_s\":${fs.peak_flashes_per_s}")
+        s.push(",\"peak_area_frac\":${pqa_num(fs.peak_area_frac.to_f64(), 4u32)}")
+        s.push(",\"bbox\":{\"x\":${b.x},\"y\":${b.y},\"w\":${b.width},\"h\":${b.height}},\"warning\":${fs.warning}}")
+    }
+    s.push("],\"black_head_frames\":${r.black_head_frames},\"black_tail_frames\":${r.black_tail_frames}")
+    s.push(",\"black_head_warn\":${r.black_head_warn},\"black_tail_warn\":${r.black_tail_warn},\"low_luma_spans\":")
+    push_frame_spans_json(mut s, r.low_luma_spans.view_of(), "mean_luma")
+    s.push(",\"frozen_spans\":")
+    push_frame_spans_json(mut s, r.frozen_spans.view_of(), "max_mad")
+    let margin_raw = r.area_limit.to_f64() - r.peak_area_frac.to_f64()
+    let margin = if margin_raw == 0.0 { 0.0 } else { margin_raw }
+    s.push(",\"warning_count\":${r.warning_count}")
+    s.push(",\"peak_flash_area_frac\":${pqa_num(r.peak_area_frac.to_f64(), 4u32)}")
+    s.push(",\"flash_area_limit\":${pqa_num(r.area_limit.to_f64(), 4u32)}")
+    s.push(",\"flash_area_margin\":${pqa_num(margin, 4u32)}")
+    s.push(",\"offending_general_frames\":")
+    push_u64_list_json(mut s, r.offending_general_frames.view_of())
+    s.push(",\"offending_red_frames\":")
+    push_u64_list_json(mut s, r.offending_red_frames.view_of())
+    s.push(",\"offending_general_truncated\":${r.offending_general_truncated}")
+    s.push(",\"offending_red_truncated\":${r.offending_red_truncated}}")
+    s
+}
+
+priv fn push_u64_list_json(mut s: str, frames: [u64]) {
+    s.push("[")
+    for i in 0..frames.len() {
+        if i > 0 { s.push(",") }
+        s.push("${frames[i]}")
+    }
+    s.push("]")
+}
+
+priv fn push_frame_list_text(mut s: str, label: str, frames: [u64], truncated: bool) {
+    if frames.len() == 0 { return }
+    s.push(" $label=[")
+    for i in 0..frames.len() {
+        if i > 0 { s.push(",") }
+        s.push("${frames[i]}")
+    }
+    if truncated { s.push(",...") }
+    s.push("]")
+}
+
+priv fn format_area_margin(margin: f64) -> str {
+    let clean = if margin == 0.0 { 0.0 } else { margin }
+    let txt = pqa_num(clean, 4u32)
+    if std.f64.is_finite(clean) && clean >= 0.0 { "+$txt" } else { txt }
+}
+
+/// One-line human-readable summary of `r`.
+pub fn PictureQaReport.summary(r: PictureQaReport) -> str {
+    let tag = if r.passed { "PASS" } else { "FAIL" }
+    let margin = r.area_limit.to_f64() - r.peak_area_frac.to_f64()
+    let s = "picture_qa $tag: ${r.frames} frames (${r.width}x${r.height} @ ${pqa_num(r.fps, 2u32)}fps)"
+    s.push(" peak_flash=(gen ${r.peak_general_flashes_per_s}/s, red ${r.peak_red_flashes_per_s}/s)")
+    s.push(" peak_area=${pqa_num(r.peak_area_frac.to_f64(), 4u32)}/${pqa_num(r.area_limit.to_f64(), 4u32)}")
+    s.push(" (margin=${format_area_margin(margin)})")
+    s.push(" violations=${r.flash_violations} flash_warns=${r.flash_warnings}")
+    push_frame_list_text(mut s, "gen_frames", r.offending_general_frames.view_of(), r.offending_general_truncated)
+    push_frame_list_text(mut s, "red_frames", r.offending_red_frames.view_of(), r.offending_red_truncated)
+    s.push(" black=(head ${r.black_head_frames}, tail ${r.black_tail_frames})")
+    s.push(" low_luma=${r.low_luma_spans.len()} frozen=${r.frozen_spans.len()}")
+    s
+}
+
+/// One per-frame sample recorded for `PictureQaScanner`'s opt-in `--flash-trace` cell.
+@derive(Copy, Eq, Show)
+priv struct FlashTraceSample {
+    frame: u64
+    luma: f32
+    red_value: f32
+    red_sat: bool
+    bits: u8
+    gen_rate: u32
+    red_rate: u32
+}
+
+/// Snapshot of per-cell peak flash-pairs/s across a completed `PictureQaScanner` run.
+priv struct FlashCellPeaks {
+    grid_w: u32
+    grid_h: u32
+    width: u32
+    height: u32
+    gen_peaks: Vec<u32>
+    red_peaks: Vec<u32>
+}
+
+/// Enables per-cell peak flash-rate tracking before the first `push_rgb` call.
+priv fn scanner_enable_flash_map(mut sc: PictureQaScanner) {
+    let cells = sc.gw * sc.gh
+    if sc.cell_peak_gen.len() != cells {
+        sc.cell_peak_gen = Vec.filled(cells, 0u32)
+        sc.cell_peak_red = Vec.filled(cells, 0u32)
+    }
+}
+
+/// Enables per-frame luminance and transition recording for 0-based analysis cell `(cx, cy)`.
+/// Returns `false` if `(cx, cy)` lies outside the scanner's analysis grid.
+priv fn scanner_enable_flash_trace(mut sc: PictureQaScanner, cx: u32, cy: u32) -> bool {
+    let gx = cx.to_u64()
+    let gy = cy.to_u64()
+    if gx >= sc.gw || gy >= sc.gh { return false }
+    sc.trace_cell = .Some(gy * sc.gw + gx)
+    true
+}
+
+/// Returns the `(grid_w, grid_h)` dimensions of the scanner's analysis grid.
+priv fn scanner_grid_size(sc: PictureQaScanner) -> (u32, u32) {
+    (sc.gw.to_u32(), sc.gh.to_u32())
+}
+
+/// Returns the source-pixel bounding box of 0-based analysis cell `(cx, cy)`.
+priv fn scanner_cell_bounds(sc: PictureQaScanner, cx: u32, cy: u32) -> QaBounds {
+    let gx = cx.to_u64()
+    let gy = cy.to_u64()
+    cell_box_to_px(
+        CellBox { x0: gx, y0: gy, x1: gx, y1: gy },
+        CellGrid { gw: sc.gw, gh: sc.gh, width: sc.width, height: sc.height },
+    )
+}
+
+/// Returns the recorded per-cell peak flash-pairs/s (empty vectors if `enable_flash_map` was not called).
+priv fn scanner_flash_cell_peaks(sc: PictureQaScanner) -> FlashCellPeaks {
+    FlashCellPeaks {
+        grid_w: sc.gw.to_u32(),
+        grid_h: sc.gh.to_u32(),
+        width: sc.width,
+        height: sc.height,
+        gen_peaks: sc.cell_peak_gen.clone(),
+        red_peaks: sc.cell_peak_red.clone(),
+    }
+}
+
+/// Returns the recorded per-frame trace samples for the cell passed to `enable_flash_trace`.
+priv fn scanner_flash_trace_samples(sc: PictureQaScanner) -> Vec<FlashTraceSample> {
+    sc.trace_samples.clone()
+}
+
+/// Mean absolute linear-RGB difference across analysis cells for the most recent `push_rgb` frame
+/// (`0.0` on frame 0).
+priv fn scanner_last_frame_mad(sc: PictureQaScanner) -> f32 {
+    sc.last_mad
+}
+
+priv const FLASH_WINDOW_NS: u64 = 1_000_000_000
+/// Upper bound on active transitioning frames retained inside one 1 s PTS window.
+/// Keeps `PictureQaScanner.ring` bounded (~12 MiB at 64x48) and `QaCellState` `u16` counts safe.
+priv const FLASH_PTS_RING_MAX: u64 = 4096
+
+/// Circular FIFO metadata indexing `PictureQaScanner.ring` when per-frame PTS are supplied.
+/// Inactive (`times` empty) in CFR / `--frames` mode so the fixed frame-count ring is untouched.
+priv struct FlashPtsWindow {
+    times: Vec<u64> = []
+    frames: Vec<u64> = []
+    head: u64 = 0
+    len: u64 = 0
+}
+
+@inline
+priv fn frame_start_ns(frame: u64, fps: f64, starts_ns: [u64]) -> u64 {
+    if frame < starts_ns.len() {
+        starts_ns[frame]
+    } else {
+        std.f64.floor((frame.to_f64() * 1_000_000_000.0) / fps + 0.5).to_u64()
+    }
+}
+
+@inline
+priv fn subtract_flash_bits(mut st: QaCellState, bits: u8) {
+    if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up - 1u16 }
+    if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn - 1u16 }
+    if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up - 1u16 }
+    if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn - 1u16 }
+}
+
+@inline
+priv fn increment_flash_bits(mut st: QaCellState, bits: u8) {
+    if (bits & FLASH_BIT_GEN_UP) != 0u8 { st.gen_up = st.gen_up + 1u16 }
+    if (bits & FLASH_BIT_GEN_DN) != 0u8 { st.gen_dn = st.gen_dn + 1u16 }
+    if (bits & FLASH_BIT_RED_UP) != 0u8 { st.red_up = st.red_up + 1u16 }
+    if (bits & FLASH_BIT_RED_DN) != 0u8 { st.red_dn = st.red_dn + 1u16 }
+}
+
+priv fn evict_flash_ring_slot(mut sc: PictureQaScanner, base: u64, count: u64) {
+    for c in 0..count {
+        let old_bits = sc.ring[base + c]
+        if old_bits != 0u8 {
+            let st = sc.cells[c]
+            subtract_flash_bits(mut st, old_bits)
+            sc.cells[c] = st
+            sc.ring[base + c] = 0u8
+        }
+    }
+}
+
+priv fn grow_flash_pts_ring(mut sc: PictureQaScanner, cells: u64) {
+    let old_cap = sc.pts_ring.times.len()
+    let doubled = old_cap * 2
+    let new_cap = if doubled > FLASH_PTS_RING_MAX { FLASH_PTS_RING_MAX } else { doubled }
+    let new_times: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let new_frames: Vec<u64> = Vec.filled(new_cap, 0u64)
+    let new_ring: Vec<u8> = Vec.filled(new_cap * cells, 0u8)
+    let head = sc.pts_ring.head
+    let len = sc.pts_ring.len
+    for k in 0..len {
+        let src_slot = (head + k) % old_cap
+        new_times[k] = sc.pts_ring.times[src_slot]
+        new_frames[k] = sc.pts_ring.frames[src_slot]
+        let src_base = src_slot * cells
+        let dst_base = k * cells
+        for c in 0..cells { new_ring[dst_base + c] = sc.ring[src_base + c] }
+    }
+    sc.pts_ring.times = move new_times
+    sc.pts_ring.frames = move new_frames
+    sc.pts_ring.head = 0
+    sc.ring = move new_ring
+}
+
+/// Returns the `sc.ring` byte offset for `frame`. In CFR mode (no `frame_starts_ns`), returns the
+/// fixed `frame % win_frames` slot so `push_rgb` overwrites and evicts it in place. In PTS mode,
+/// expires all queued slots outside `(t_ns - 1 s, t_ns]` and reserves a zeroed tail slot.
+priv fn prepare_flash_slot(mut sc: PictureQaScanner, frame: u64, cells: u64) -> u64 {
+    if sc.frame_starts_ns.len() == 0 {
+        return (frame % sc.win_frames) * cells
+    }
+    let t_ns = frame_start_ns(frame, sc.fps, sc.frame_starts_ns.view_of())
+    let cap = sc.pts_ring.times.len()
+    while sc.pts_ring.len > 0 {
+        let head = sc.pts_ring.head
+        let head_t = sc.pts_ring.times[head]
+        if t_ns < head_t || t_ns - head_t < FLASH_WINDOW_NS { break }
+        evict_flash_ring_slot(mut sc, head * cells, cells)
+        sc.pts_ring.head = (head + 1) % cap
+        sc.pts_ring.len -= 1
+    }
+    if sc.pts_ring.len == cap {
+        if cap < FLASH_PTS_RING_MAX {
+            grow_flash_pts_ring(mut sc, cells)
+            cap = sc.pts_ring.times.len()
+        } else {
+            let head = sc.pts_ring.head
+            evict_flash_ring_slot(mut sc, head * cells, cells)
+            sc.pts_ring.head = (head + 1) % cap
+            sc.pts_ring.len -= 1
+        }
+    }
+    let tail = (sc.pts_ring.head + sc.pts_ring.len) % cap
+    sc.pts_ring.times[tail] = t_ns
+    sc.pts_ring.frames[tail] = frame
+    sc.pts_ring.len += 1
+    tail * cells
+}
+
+/// Supplies per-frame presentation start timestamps (in ns) for the 1-second flash window and
+/// `PictureQaConfig.holds` matching on variable-frame-rate streams. Frames outside `starts_ns`
+/// fall back to `frame / fps`. Call before the first `push_rgb`.
+priv fn scanner_set_frame_starts(mut sc: PictureQaScanner, starts_ns: [u64]) {
+    let out: Vec<u64> = Vec.with_capacity(starts_ns.len())
+    for i in 0..starts_ns.len() { out.push(starts_ns[i]) }
+    sc.frame_starts_ns = move out
+    if sc.frame_starts_ns.len() > 0 {
+        let cap = sc.ring.len() / (sc.gw * sc.gh)
+        sc.pts_ring = FlashPtsWindow {
+            times: Vec.filled(cap, 0u64), frames: Vec.filled(cap, 0u64), head: 0, len: 0,
+        }
+    } else {
+        sc.pts_ring = FlashPtsWindow {}
+    }
+}

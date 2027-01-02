@@ -1,0 +1,486 @@
+/// Public `AvbdWorld` lifecycle (`new`, `push_collider`, `pin`, `step`, `to_mesh`)
+/// and deterministic CPU AVBD primal-dual solver loop (Giles, Diaz & Yuksel,
+/// SIGGRAPH 2025). Cloth construction lives in `builders.blood`; aerodynamics
+/// and damping live in `damping.blood`.
+namespace bloodshot
+
+/// Create an empty deterministic CPU AVBD cloth world.
+pub fn AvbdWorld.new(config: AvbdConfig) -> AvbdWorld {
+    let cfg = AvbdConfig {
+        substeps: std.num.max<u32>(config.substeps, 1u32),
+        iterations: std.num.max<u32>(config.iterations, 1u32),
+        damping: if std.f32.is_finite(config.damping) { std.num.max<f32>(config.damping, 0.0) } else { 0.0 },
+        bend_friction_share: if std.f32.is_finite(config.bend_friction_share) { clamp_f32(config.bend_friction_share, 0.0, 1.0) } else { 0.0 },
+        deform_damping: if std.f32.is_finite(config.deform_damping) { std.f32.max(config.deform_damping, 0.0) } else { 0.0 },
+        air_density: if std.f32.is_finite(config.air_density) { std.num.max<f32>(config.air_density, 0.0) } else { 0.0 },
+        alpha: clamp_f32(if std.f32.is_finite(config.alpha) { config.alpha } else { 0.95 }, 0.0, 1.0),
+        beta: if config.beta >= 0.0 && std.f32.is_finite(config.beta) { config.beta } else { 1.0e6 },
+        gamma: clamp_f32(if std.f32.is_finite(config.gamma) { config.gamma } else { 0.99 }, 0.0, 1.0),
+        chebyshev_rho: clamp_f32(if std.f32.is_finite(config.chebyshev_rho) { config.chebyshev_rho } else { 0.0 }, 0.0, 0.99),
+        self_friction: if std.f32.is_finite(config.self_friction) { std.num.max<f32>(config.self_friction, 0.0) } else { 0.25 },
+        max_speed: if config.max_speed > 0.1 && std.f32.is_finite(config.max_speed) { config.max_speed } else { 60.0 },
+        speed_tol: if config.speed_tol > 0.0 && std.f32.is_finite(config.speed_tol) { config.speed_tol } else { 0.0 },
+        ..config
+    }
+    AvbdWorld {
+        cfg, time_s: 0.0, step_count: 0u32, substep_count: 0u64,
+        bodies: [], membranes: [],
+        pos: [], vel: [], prev_vel: [], uv: [],
+        mass: [], rest_mass: [], radius: [], friction: [], vert_body: [],
+        tris: [], tri_duals: [], bends: [], bend_state: [],
+        edges: [], edge_is_yarn: [], pins: [], colliders: [],
+        solid_duals: [], tri_solid_duals: [], self_duals: [],
+        topo_dirty: false,
+        vtri_offsets: [], vtri_items: [], vbend_offsets: [], vbend_items: [],
+        adj_offsets: [], adj_items: [],
+    }
+}
+
+/// Append a rigid analytic collider and return its slot index.
+pub fn AvbdWorld.push_collider(mut w: AvbdWorld, collider: XpbdCollider) -> u32 {
+    let old_nc = w.colliders.len()
+    let slot = old_nc.to_u32()
+    w.prev_colliders.push(clone_xpbd_collider(collider))
+    w.colliders.push(clone_xpbd_collider(collider))
+    let new_nc = old_nc + 1
+    let np = w.pos.len()
+    if np > 0 {
+        let next = Vec.filled<AvbdSolidDual>(np * new_nc, empty_solid_dual())
+        for i in 0..np {
+            for ci in 0..old_nc {
+                next[i * new_nc + ci] = w.solid_duals[i * old_nc + ci]
+            }
+        }
+        w.solid_duals = move next
+    }
+    slot
+}
+
+/// Pin `vertex` to `target` when `.Some(p)`, or release it back to its rest mass when `.None`.
+pub fn AvbdWorld.pin(mut w: AvbdWorld, vertex: u32, target: Option<V3>) {
+    let idx = vertex.to_u64()
+    if idx >= w.pos.len() { return }
+    match target {
+        .Some(p) => {
+            if !vector_finite(p) { return }
+            let pd = f64vec_from_v3(p)
+            w.mass[idx] = 0.0
+            reset_bdf2_vertex(mut w, idx)
+            for i in 0..w.pins.len() {
+                if w.pins[i].vertex == vertex {
+                    w.pins[i].target = pd
+                    return
+                }
+            }
+            w.pins.push(AvbdPin { vertex, target: pd })
+        }
+        .None => {
+            w.mass[idx] = w.rest_mass[idx]
+            reset_bdf2_vertex(mut w, idx)
+            let out: Vec<AvbdPin> = []
+            for i in 0..w.pins.len() {
+                if w.pins[i].vertex != vertex { out.push(w.pins[i]) }
+            }
+            w.pins = move out
+        }
+    }
+}
+
+/// Solve one `3x3` coupled vertex Newton block for vertex `i`.
+@inline
+priv fn AvbdWorld.solve_vertex(
+    mut w: AvbdWorld, mut sc: AvbdScratch, i: u64,
+    h: f64, inv_h: f64, inv_h2: f64, max_step: f64, use_self: bool,
+) {
+    let m = vertex_total_mass(w, sc, i)
+    if !(m > 0.0) { return }
+    let use_bdf2 = w.cfg.bdf2
+    if use_bdf2 && sc.vert_in_contact[i] && sc.bdf2_span[i] != h { demote_bdf2_vertex(mut sc, i, h, inv_h2) }
+    let mi = m * (if use_bdf2 { sc.bdf2_inert[i] } else { inv_h2 })
+    let pi = w.pos[i]
+    let grad = pi.sub(sc.inertia[i]).scaled(mi)
+    let hess = sym3d_diag(mi)
+
+    accum_cst_incident(w, sc, i, inv_h, mut grad, mut hess)
+    accum_bend_incident(w, sc, i, inv_h, mut grad, mut hess)
+    if !w.chambers.is_empty() { accum_chamber_vertex_solve(w, sc, i, mut grad, mut hess) }
+    if !w.stitches.is_empty() { avbdseam_accum_vertex(w, i, mut grad, mut hess) }
+    let base_grad = grad
+    let base_hess = hess
+    let solid_before = accum_solid_vertex(w, sc, i, h, mut grad, mut hess)
+    if solid_before > 0u32 { sc.vert_in_contact[i] = true }
+    let self_before = if use_self { accum_self_vertex(w, sc, i, inv_h, mut grad, mut hess) } else { 0u32 }
+    if self_before > 0u32 { sc.vert_in_contact[i] = true }
+    if use_bdf2 && sc.vert_in_contact[i] && sc.bdf2_span[i] != h {
+        switch_bdf2_block_to_bdf1(mut sc, i, m, pi, h, inv_h2, mut grad, mut hess, mut base_grad, mut base_hess)
+    }
+
+    if !grad.finite() { sc.sweep_clamped = true; return }
+    let dx = sym3d_solve_ldlt(hess, grad.scaled(-1.0))
+    let dx2 = f64vec_len2(dx)
+    let (clamped, raw_dx2) = (false, dx2)
+    if dx2 > max_step * max_step && dx2 > 0.0 {
+        dx = dx.scaled(max_step / std.f64.sqrt(dx2)); clamped = true
+    }
+    let raw_next = pi.add(dx)
+    let next = if use_self { clamp_ogc_trust(raw_next, sc.prev[i], sc.trust_rad[i]) } else { raw_next }
+    if use_self && (next.x != raw_next.x || next.y != raw_next.y || next.z != raw_next.z) { clamped = true }
+    if !next.finite() { sc.sweep_clamped = true; return }
+    w.pos[i] = next
+
+    // Active-set safeguard: if an inactive vertex stepped into a unilateral solid or
+    // self contact, immediately re-solve its 3x3 block using the linearized elastic
+    // quadratic + newly active contact so the dual update never sees an unprojected jump.
+    if (count_active_solid_vertex(w, sc, i) > solid_before)
+        || (use_self && count_active_self_vertex(w, sc, i) > self_before) {
+        let d0 = next.sub(pi)
+        let g2 = space3d.Vec3 {
+            x: base_grad.x + base_hess.xx * d0.x + base_hess.xy * d0.y + base_hess.xz * d0.z,
+            y: base_grad.y + base_hess.xy * d0.x + base_hess.yy * d0.y + base_hess.yz * d0.z,
+            z: base_grad.z + base_hess.xz * d0.x + base_hess.yz * d0.y + base_hess.zz * d0.z,
+        }
+        let h2 = base_hess
+        let s1 = accum_solid_vertex(w, sc, i, h, mut g2, mut h2) > 0u32
+        let s2 = if use_self { accum_self_vertex(w, sc, i, inv_h, mut g2, mut h2) > 0u32 } else { false }
+        if (s1 || s2) && g2.finite() {
+            sc.vert_in_contact[i] = true
+            let dx_c = sym3d_solve_ldlt(h2, g2.scaled(-1.0))
+            let dxc2 = f64vec_len2(dx_c)
+            let c2 = false
+            if dxc2 > max_step * max_step && dxc2 > 0.0 {
+                dx_c = dx_c.scaled(max_step / std.f64.sqrt(dxc2)); c2 = true
+            }
+            let raw_p2 = next.add(dx_c)
+            let p2 = if use_self { clamp_ogc_trust(raw_p2, sc.prev[i], sc.trust_rad[i]) } else { raw_p2 }
+            if use_self && (p2.x != raw_p2.x || p2.y != raw_p2.y || p2.z != raw_p2.z) { c2 = true }
+            if p2.finite() { w.pos[i] = p2; clamped = c2; raw_dx2 = dxc2 }
+        }
+    }
+    let moved2 = f64vec_len2(w.pos[i].sub(pi))
+    let corr2 = if clamped && raw_dx2 > moved2 { raw_dx2 } else { moved2 }
+    if corr2 > sc.sweep_max_dx2 { sc.sweep_max_dx2 = corr2 }
+    if clamped { sc.sweep_clamped = true }
+}
+
+priv fn AvbdWorld.apply_chebyshev(mut w: AvbdWorld, mut sc: AvbdScratch, omega: f64, use_self: bool) {
+    for i in 0..w.pos.len() {
+        if !(w.mass[i] > 0.0) || sc.vert_in_contact[i] { continue }
+        let raw = f64vec_add_scaled(sc.cheb_prev[i], w.pos[i].sub(sc.cheb_prev[i]), omega)
+        let p = if use_self { clamp_ogc_trust(raw, sc.prev[i], sc.trust_rad[i]) } else { raw }
+        if use_self && (p.x != raw.x || p.y != raw.y || p.z != raw.z) { sc.sweep_clamped = true }
+        if p.finite() { w.pos[i] = p }
+    }
+}
+
+priv fn AvbdWorld.run_substeps(
+    mut w: AvbdWorld, mut sc: AvbdScratch, dt: f64, substeps: u32,
+) -> (u32, u32, u32, f64, bool) {
+    let (np, nt, nb) = (w.pos.len(), w.tris.len(), w.bends.len())
+    let h = dt / substeps.to_f64()
+    let h2 = h * h
+    let inv_h = 1.0 / h
+    let inv_h2 = inv_h * inv_h
+    let iters = std.num.max<u32>(w.cfg.iterations, 1u32)
+    let g = f64vec_from_v3(w.cfg.gravity)
+    let g2 = f64vec_len2(g)
+    let damp = std.f64.exp(-w.cfg.damping.to_f64() * h)
+    let (alpha, beta, gamma) = (w.cfg.alpha.to_f64(), w.cfg.beta.to_f64(), w.cfg.gamma.to_f64())
+    let rho = w.cfg.chebyshev_rho.to_f64()
+    let rho2 = rho * rho
+    let max_speed = w.cfg.max_speed.to_f64()
+    let max_step = std.f64.max(max_speed * h * 2.0, 0.05)
+    let use_self = w.cfg.self_collision
+    let use_bdf2 = w.cfg.bdf2
+    let tol = if w.cfg.speed_tol > 0.0 && std.f32.is_finite(w.cfg.speed_tol) { w.cfg.speed_tol.to_f64() } else { 0.0 }
+
+    fill_scratch_vec(mut sc.prev, np, f64vec_zero())
+    fill_scratch_vec(mut sc.inertia, np, f64vec_zero())
+    fill_scratch_vec(mut sc.tri_prev, nt, AvbdTriPrev { e11: 0.0, e22: 0.0, gamma: 0.0 })
+    fill_scratch_vec(mut sc.bend_prev, nb, 0.0)
+    if rho > 0.0 {
+        fill_scratch_vec(mut sc.cheb_prev, np, f64vec_zero())
+        fill_scratch_vec(mut sc.cheb_cur, np, f64vec_zero())
+    }
+    if use_bdf2 { ensure_bdf2_buffers(mut w, mut sc, np) }
+
+    let (solid_total, self_total, iters_total) = (0u32, 0u32, 0u32)
+    let (max_corr_mps, unsolved) = (0.0f64, false)
+    sc.step_broken_stitches = 0u32
+    snapshot_avbd_pin_starts(mut w, mut sc, dt)
+    for sub in 0u32..substeps {
+        // Snapshot pre-aero velocity into sc.prev temporarily so adaptive
+        // acceleration warm-start measures the previous substep's true solve.
+        for i in 0..np { sc.prev[i] = w.vel[i] }
+        if use_bdf2 { snapshot_bdf2_v0(w, mut sc) }
+        prepare_chamber_fill_mass(w, mut sc)
+        apply_cloth_aero(mut w, mut sc, h)
+
+        for ti in 0..nt {
+            let t = w.tris[ti]
+            sc.tri_prev[ti] = measure_cst_strain(t, w.pos[t.a.to_u64()], w.pos[t.b.to_u64()], w.pos[t.c.to_u64()])
+            let d = w.tri_duals[ti]
+            let mem = w.membranes[t.body.to_u64()]
+            let cap_u = std.f64.min(mem.c11, AVBD_K_MAX)
+            let cap_v = std.f64.min(mem.c22, AVBD_K_MAX)
+            let min_u = std.f64.min(cap_u, AVBD_K_MIN)
+            let min_v = std.f64.min(cap_v, AVBD_K_MIN)
+            w.tri_duals[ti] = AvbdTriDual {
+                k_u: std.f64.clamp(gamma * d.k_u, min_u, cap_u), lam_u: alpha * d.lam_u,
+                k_v: std.f64.clamp(gamma * d.k_v, min_v, cap_v), lam_v: alpha * d.lam_v,
+            }
+        }
+        for bi in 0..nb {
+            let b = w.bends[bi]
+            sc.bend_prev[bi] = dihedral_angle_f64(
+                w.pos[b.a.to_u64()], w.pos[b.b.to_u64()],
+                w.pos[b.c.to_u64()], w.pos[b.d.to_u64()],
+            ) ?? w.bend_state[bi].rest_angle
+        }
+
+        // Full gravitational acceleration for unanchored bodies. On a
+        // supported sheet this only seeds the solve, never the inertia target.
+        let has_prev = w.substep_count > 0u64
+        w.prepare_accel_warmstart(mut sc, has_prev, g, g2, inv_h)
+        let max_disp: f64 = 0.0
+        for i in 0..np {
+            let v_pre = sc.prev[i]
+            let p0 = w.pos[i]
+            sc.prev[i] = p0
+            if !(w.mass[i] > 0.0) { sc.inertia[i] = p0; continue }
+            let v = w.vel[i].scaled(damp)
+            let y = f64vec_add_scaled(f64vec_add_scaled(p0, v, h), g, h2)
+            sc.inertia[i] = y
+            let s = if !has_prev || !(g2 > 1.0e-12) {
+                1.0
+            } else if sc.vert_in_contact[i] {
+                std.f64.clamp(v_pre.sub(w.prev_vel[i]).scaled(inv_h).dot(g) / g2, 0.0, 1.0)
+            } else {
+                sc.body_accel_s[w.vert_body[i].to_u64()]
+            }
+            w.pos[i] = f64vec_add_scaled(f64vec_add_scaled(p0, v, h), g, s * h2)
+            let disp = f64vec_len(y.sub(p0))
+            if disp > max_disp { max_disp = disp }
+        }
+
+        max_disp = advance_avbd_pins(mut w, mut sc, sub, substeps, max_disp)
+        if use_bdf2 { max_disp = apply_bdf2_targets(w, mut sc, g, h, inv_h2, max_disp) }
+        prepare_solid_contacts(mut w, mut sc, sub, substeps, inv_h, inv_h2, alpha, gamma, max_disp)
+        if !w.mesh_colliders.is_empty() { avbdmc_prepare_substep(mut w, mut sc, sub, substeps, dt, inv_h2, alpha, gamma, max_disp) }
+        if use_self {
+            prepare_self_contacts(mut w, mut sc, inv_h2, alpha, gamma, max_disp)
+            for i in 0..np {
+                if w.mass[i] > 0.0 { w.pos[i] = clamp_ogc_trust(w.pos[i], sc.prev[i], sc.trust_rad[i]) }
+            }
+        }
+        if use_bdf2 { demote_bdf2_contacts(w, mut sc, h, inv_h2) }
+        if !w.chambers.is_empty() { prepare_chamber_substep(w, mut sc, g) }
+
+        let omega: f64 = 1.0
+        let (sub_solid, sub_self, sub_corr) = (0u32, 0u32, 0.0f64)
+        for it in 0u32..iters {
+            sc.sweep_max_dx2 = 0.0; sc.sweep_clamped = false
+            if !w.chambers.is_empty() { refresh_chamber_volumes(w, mut sc) }
+            if rho > 0.0 {
+                for i in 0..np { sc.cheb_cur[i] = w.pos[i] }
+            }
+            if ((it.to_u64() + w.substep_count) & 1u64) == 0u64 {
+                for i in 0..np { w.solve_vertex(mut sc, i, h, inv_h, inv_h2, max_step, use_self) }
+            } else {
+                for k in 0..np { w.solve_vertex(mut sc, np - 1 - k, h, inv_h, inv_h2, max_step, use_self) }
+            }
+            if rho > 0.0 {
+                omega = if it == 0u32 { 1.0 }
+                    else if it == 1u32 { 2.0 / (2.0 - rho2) }
+                    else { 4.0 / (4.0 - rho2 * omega) }
+                if it >= 2u32 { w.apply_chebyshev(mut sc, omega, use_self) }
+                for i in 0..np { sc.cheb_prev[i] = sc.cheb_cur[i] }
+            }
+            update_cst_duals(mut w, beta)
+            sub_solid = update_solid_duals(mut w, mut sc, h, beta)
+            if use_self { sub_self = update_self_duals(w, mut sc, beta) }
+            iters_total += 1u32
+            sub_corr = std.f64.sqrt(sc.sweep_max_dx2) * inv_h
+            if tol > 0.0 && !sc.sweep_clamped && sub_corr <= tol { break }
+        }
+        if sub_corr > max_corr_mps { max_corr_mps = sub_corr }
+        if tol > 0.0 && (sub_corr > tol || sc.sweep_clamped) { unsolved = true }
+        solid_total += sub_solid
+        self_total += sub_self
+
+        commit_tri_solid_duals(mut w, sc)
+        if use_self { commit_self_duals(mut w, sc) }
+        if !w.mesh_colliders.is_empty() { avbdmc_enforce_ccd(mut w, mut sc, sub, substeps) }
+        commit_bend_history(mut w, mut sc, h)
+        for i in 0..np {
+            if !(w.mass[i] > 0.0) {
+                w.prev_vel[i] = f64vec_zero(); w.vel[i] = f64vec_zero(); continue
+            }
+            let v_old = w.vel[i]
+            let v_new = if use_bdf2 && !sc.vert_in_contact[i] && sc.bdf2_span[i] != h {
+                w.pos[i].sub(sc.bdf2_base[i]).scaled(1.0 / sc.bdf2_span[i])
+            } else {
+                w.pos[i].sub(sc.prev[i]).scaled(inv_h)
+            }
+            let (pn, pvn) = (sc.vert_prev_pen_n[i], sc.vert_prev_pen_vn[i])
+            if f64vec_len2(pn) > 0.5 && v_old.dot(pn) <= pvn {
+                let vn = v_new.dot(pn) - pvn
+                if vn > 0.0 { v_new = f64vec_add_scaled(v_new, pn, -vn) }
+            }
+            let sp2 = f64vec_len2(v_new)
+            if !v_new.finite() { v_new = f64vec_zero() }
+            else if sp2 > max_speed * max_speed { v_new = v_new.scaled(max_speed / std.f64.sqrt(sp2)) }
+            w.prev_vel[i] = v_old
+            w.vel[i] = v_new
+        }
+        restore_avbd_pin_vels(mut w, sc, dt)
+        if !w.mesh_colliders.is_empty() { avbdmc_post_velocity(mut w, sc, max_speed) }
+        if use_self { clamp_self_rebound(mut w, sc) }
+        damp_cloth_deformation(mut w, sc, h)
+        if use_bdf2 { commit_bdf2_history(mut w, sc, h) }
+        if !w.stitches.is_empty() { sc.step_broken_stitches += avbdseam_rip_substep(mut w) }
+        w.time_s += h
+        w.substep_count += 1u64
+    }
+    (solid_total, self_total, iters_total, max_corr_mps, unsolved)
+}
+
+/// Populate `sc.vert_in_contact` (direct persistent duals) and `sc.body_accel_s`
+/// (uniform COM adaptive-acceleration factor for non-contact vertices of anchored bodies).
+priv fn AvbdWorld.prepare_accel_warmstart(
+    w: AvbdWorld, mut sc: AvbdScratch, has_prev: bool, g: space3d.Vec3, g2: f64, inv_h: f64,
+) {
+    let (np, nc, nb) = (w.pos.len(), w.colliders.len(), w.bodies.len())
+    fill_scratch_vec(mut sc.vert_in_contact, np, false)
+    fill_scratch_vec(mut sc.body_accel_s, nb, 1.0)
+    if !has_prev || !(g2 > 1.0e-12) { return }
+    for i in 0..np {
+        for ci in 0..nc {
+            if w.solid_duals[i * nc + ci].lam_n < 0.0 { sc.vert_in_contact[i] = true; break }
+        }
+    }
+    for k in 0..w.tri_solid_duals.len() {
+        let e = w.tri_solid_duals[k]
+        if e.dual.lam_n < 0.0 {
+            let ti = (e.key >> 4) & 0xFFFF_FFFFu64
+            if ti < w.tris.len() {
+                let t = w.tris[ti]
+                sc.vert_in_contact[t.a.to_u64()] = true
+                sc.vert_in_contact[t.b.to_u64()] = true
+                sc.vert_in_contact[t.c.to_u64()] = true
+            }
+        }
+    }
+    if !w.mesh_colliders.is_empty() { avbdmc_mark_dual_verts(w, mut sc.vert_in_contact) }
+    if w.cfg.self_collision { mark_self_dual_verts(w, mut sc.vert_in_contact) }
+    mark_grounded_cloth_bodies(w, mut sc, true)
+    for bi in 0..nb {
+        if !sc.body_touched[bi] { continue }
+        let bm = w.bodies[bi]
+        let lo = bm.first_vertex.to_u64()
+        let hi = std.num.min<u64>(lo + bm.vertex_count.to_u64(), np)
+        let (sm, dv_g) = (0.0f64, 0.0f64)
+        for i in lo..hi {
+            let m = vertex_total_mass(w, sc, i)
+            if !(m > 0.0) || sc.vert_in_contact[i] { continue }
+            sm += m
+            dv_g += m * sc.prev[i].sub(w.prev_vel[i]).dot(g)
+        }
+        if sm > 1.0e-20 {
+            sc.body_accel_s[bi] = std.f64.clamp((dv_g * inv_h) / (sm * g2), 0.0, 1.0)
+        }
+    }
+}
+
+/// Advance the world by `dt` seconds using deterministic CPU AVBD.
+pub fn AvbdWorld.step(mut w: AvbdWorld, dt: f32) -> XpbdStats {
+    if !(dt > 0.0) || !std.f32.is_finite(dt) {
+        w.last_report = AvbdStepReport { max_stretch: measure_avbd_max_stretch(w) }
+        return collect_avbd_stats(w, 0u32, 0u32, 0u32)
+    }
+    if w.topo_dirty { rebuild_avbd_topology(mut w) }
+    let substeps = std.num.max<u32>(w.cfg.substeps, 1u32)
+    if w.pos.is_empty() {
+        colstep_xpbd_commit(mut w.prev_colliders, w.colliders)
+        if !w.mesh_colliders.is_empty() { avbdmc_finish_step(mut w) }
+        w.time_s += dt.to_f64()
+        w.step_count += 1u32
+        w.last_report = AvbdStepReport { substeps }
+        return collect_avbd_stats(w, substeps, 0u32, 0u32)
+    }
+    let sc = std.mem.replace(mut w.scratch, AvbdScratch {})
+    let can_rest = can_damp_resting_cloth(w)
+    if can_rest {
+        let np = w.pos.len()
+        fill_scratch_vec(mut sc.step_start, np, f64vec_zero())
+        fill_scratch_vec(mut sc.body_start_speed2, w.bodies.len(), 0.0)
+        for i in 0..np {
+            sc.step_start[i] = w.pos[i]
+            let bi = w.vert_body[i].to_u64()
+            sc.body_start_speed2[bi] = std.f64.max(sc.body_start_speed2[bi], f64vec_len2(w.vel[i]))
+        }
+    }
+    let dt_d = dt.to_f64()
+    let (solid_hits, self_hits, iters_done, max_corr, unsolved) = w.run_substeps(mut sc, dt_d, substeps)
+    if can_rest && solid_hits > 0u32 {
+        mark_grounded_cloth_bodies(w, mut sc, false)
+        damp_resting_cloth(mut w, dt_d, mut sc)
+    }
+    w.last_report = build_avbd_step_report(w, mut sc, substeps, iters_done, max_corr, unsolved)
+    colstep_xpbd_commit(mut w.prev_colliders, w.colliders)
+    if !w.mesh_colliders.is_empty() { avbdmc_finish_step(mut w) }
+    w.scratch = move sc
+    w.step_count += 1u32
+    collect_avbd_stats(w, substeps, solid_hits, self_hits)
+}
+
+/// Export `body` as an indexed `Mesh3D` with smooth angle-weighted vertex normals.
+pub fn AvbdWorld.to_mesh(w: AvbdWorld, body: XpbdBody) -> Mesh3D {
+    let mesh = Mesh3D {}
+    if body.id.to_u64() >= w.bodies.len() { return mesh }
+    let bm = w.bodies[body.id.to_u64()]
+    let (first, nv) = (bm.first_vertex.to_u64(), bm.vertex_count.to_u64())
+    if first + nv > w.pos.len() { return mesh }
+    let accum = Vec.filled<V3>(nv, v3(0.0, 0.0, 0.0))
+    for i in 0..nv {
+        mesh.positions.push(f64vec_to_v3(w.pos[first + i]))
+        mesh.uvs.push(w.uv[first + i])
+    }
+    let body_sum = v3(0.0, 0.0, 0.0)
+    for ti in 0..w.tris.len() {
+        let t = w.tris[ti]
+        if t.body != body.id { continue }
+        let (la, lb, lc) = (t.a - bm.first_vertex, t.b - bm.first_vertex, t.c - bm.first_vertex)
+        mesh.indices.push(la); mesh.indices.push(lb); mesh.indices.push(lc)
+        let (pa, pb, pc) = (mesh.positions[la.to_u64()], mesh.positions[lb.to_u64()], mesh.positions[lc.to_u64()])
+        let (e_ab, e_ac, e_bc) = (pb.sub(pa), pc.sub(pa), pc.sub(pb))
+        let cr = e_ab.cross(e_ac)
+        let cr_len = cr.length()
+        if cr_len > 1.0e-12 && std.f32.is_finite(cr_len) {
+            let n = cr.mul(1.0 / cr_len)
+            let wa = std.f32.atan2(cr_len, e_ab.dot(e_ac))
+            let wb = std.f32.atan2(cr_len, -e_ab.dot(e_bc))
+            let wc = std.f32.atan2(cr_len, e_ac.dot(e_bc))
+            if std.f32.is_finite(wa) { accum[la.to_u64()] = accum[la.to_u64()].add(n.mul(wa)) }
+            if std.f32.is_finite(wb) { accum[lb.to_u64()] = accum[lb.to_u64()].add(n.mul(wb)) }
+            if std.f32.is_finite(wc) { accum[lc.to_u64()] = accum[lc.to_u64()].add(n.mul(wc)) }
+            body_sum = body_sum.add(n)
+        }
+    }
+    let has_deg = false
+    for i in 0..nv {
+        let a = accum[i]
+        if a.dot(a) > 1.0e-16 && vector_finite(a) {
+            mesh.normals.push(vector_unit_or(a, v3(0.0, 1.0, 0.0)))
+        } else {
+            has_deg = true
+            mesh.normals.push(v3(0.0, 1.0, 0.0))
+        }
+    }
+    if has_deg {
+        resolve_degenerate_normals(
+            mesh.positions.view_of(), mesh.indices.view_of(),
+            accum.view_of(), body_sum, mut mesh.normals,
+        )
+    }
+    mesh
+}

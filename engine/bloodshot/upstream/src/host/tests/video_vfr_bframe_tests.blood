@@ -1,0 +1,306 @@
+/// Regression tests for `VideoSource.open` on VFR B-frame MP4s ending on a wide PTS step.
+namespace bloodshot
+
+priv fn write_numbered_gray_frames(path: str, count: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let width = 128u64
+    let height = 64u64
+    let raw: Vec<u8> = Vec.with_capacity(count * width * height)
+    for f in 0..count {
+        let body: u8 = if (f & 1) == 1 { 150u8 } else { 90u8 }
+        for y in 0..height {
+            for x in 0..width {
+                let v: u8 = if y < 16 {
+                    if ((f >> (x / 16)) & 1) == 1 { 255u8 } else { 0u8 }
+                } else {
+                    body
+                }
+                raw.push(v)
+            }
+        }
+    }
+    std.sys.Fs.write(path, raw)?
+}
+
+priv fn encode_wide_tail_mp4(raw_path: str, out_path: str, vfr: bool, bframes: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    if vfr {
+        // 10 fast 25 fps opening frames (0..0.36 s), then frames spaced 0.6 s (15 ticks) apart
+        // with no trailing short frames so DTS-derived s->duration lags the final PTS under B-frames.
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-vf", "setpts='if(lt(N,10),N,10+(N-10)*15)'",
+            "-fps_mode", "vfr",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+            "-g", "30", "-sc_threshold", "0", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ])?
+    } else {
+        assert run_ffmpeg_ok([
+            "-nostdin", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "gray", "-s", "128x64", "-framerate", "25",
+            "-i", raw_path.clone(),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+            "-g", "30", "-sc_threshold", "0", "-bf", bframes.clone(),
+            "-movflags", "+faststart", out_path.clone(),
+        ])?
+    }
+}
+
+priv fn assert_wide_tail_clip(
+    path: str, expected_count: u64, expected_vfr: bool, expected_last_ns: u64,
+) -> VideoMetadata needs { Host } fails { Error } {
+    let video = VideoSource.open(path)?
+    defer video.close()
+    let info = video.info
+    assert info.width == 128u32 && info.height == 64u32
+    assert info.frame_count == expected_count
+    assert info.variable_rate == expected_vfr
+    assert info.fps_num > 0 && info.fps_den > 0
+
+    let starts_buf: buf<u64> = std.buf.filled<u64>(expected_count, 0)
+    let starts = std.buf.slice_mut<u64>(mut starts_buf, 0, expected_count)
+    assert Host.video_starts(video.handle, mut starts) == expected_count
+    assert starts[0] == 0
+    for i in 1..expected_count {
+        assert starts[i] > starts[i - 1]
+    }
+    let last_idx = expected_count - 1
+    let last_start_ns = starts[last_idx]
+    assert last_start_ns == expected_last_ns
+    assert info.duration_ns > last_start_ns
+
+    let n = info.frame_bytes()
+    let storage: buf<u8> = std.buf.filled<u8>(n, 0u8)
+    let pixels = std.buf.slice_mut<u8>(mut storage, 0, n)
+
+    // Seek directly to the last frame, past the end, to the penultimate frame, and back to 0.
+    assert video.frame_bgra(last_start_ns, mut pixels)? == last_idx
+    assert picture_number(pixels) == last_idx
+    assert video.frame_bgra(info.duration_ns, mut pixels)? == last_idx
+    assert picture_number(pixels) == last_idx
+    assert video.frame_bgra(last_start_ns - 1, mut pixels)? == last_idx - 1
+    assert picture_number(pixels) == last_idx - 1
+    assert video.frame_bgra(0, mut pixels)? == 0
+    assert picture_number(pixels) == 0
+    info
+}
+
+test "video: VFR libx264 B-frame MP4 ending on a wide 0.6 s step opens and decodes its last frame" {
+    // Covers the shared libavformat reader in src/linux/video.c (Linux and Windows).
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-vfr-bf")
+        let root = "target/video_vfr_bf_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let raw20 = "$root/frames20.gray"
+        write_numbered_gray_frames(raw20, 20)?
+        let last20_ns = (10u64 + 9u64 * 15u64) * NS_PER_S / 25u64 // 5.80 s
+
+        // Control: VFR without B-frames (s->duration already clears the final PTS).
+        let vfr_bf0 = "$root/vfr_bf0.mp4"
+        encode_wide_tail_mp4(raw20, vfr_bf0, true, "0")?
+        let bf0_info = assert_wide_tail_clip(vfr_bf0, 20, true, last20_ns)?
+
+        // Control: CFR with B-frames (20 frames @ 25 fps = 0.80 s exact).
+        let cfr_bf2 = "$root/cfr_bf2.mp4"
+        encode_wide_tail_mp4(raw20, cfr_bf2, false, "2")?
+        let cfr_info = assert_wide_tail_clip(cfr_bf2, 20, false, 19u64 * NS_PER_S / 25u64)?
+        assert cfr_info.duration_ns == 20u64 * NS_PER_S / 25u64
+        assert cfr_info.fps_num == 25 && cfr_info.fps_den == 1
+
+        // Regression: VFR with -bf 2 ending directly on a 0.6 s step (20 frames).
+        let vfr_bf2 = "$root/vfr_bf2.mp4"
+        encode_wide_tail_mp4(raw20, vfr_bf2, true, "2")?
+        let bf2_info = assert_wide_tail_clip(vfr_bf2, 20, true, last20_ns)?
+        assert bf2_info.duration_ns == bf0_info.duration_ns
+        assert bf2_info.fps_num == bf0_info.fps_num && bf2_info.fps_den == bf0_info.fps_den
+
+        // Regression: 21 frames so a B-frame follows the max-PTS frame in decode order.
+        let raw21 = "$root/frames21.gray"
+        write_numbered_gray_frames(raw21, 21)?
+        let vfr_bf2_21 = "$root/vfr_bf2_21.mp4"
+        encode_wide_tail_mp4(raw21, vfr_bf2_21, true, "2")?
+        let last21_ns = (10u64 + 10u64 * 15u64) * NS_PER_S / 25u64 // 6.40 s
+        let _ = assert_wide_tail_clip(vfr_bf2_21, 21, true, last21_ns)?
+    }
+}
+
+@derive(Copy)
+priv struct HeldVideoRig {
+    priv plate: VideoPlate
+    priv clip_t_ns: u64
+    priv drift: bool
+}
+
+impl Painter for HeldVideoRig {
+    fn draw(rig: HeldVideoRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.video(rig.plate, rig.clip_t_ns, ui.Rect.new(0.0, 0.0, 128.0, 64.0), 1.0)
+            if rig.drift {
+                // Move a tiny bottom-right marker across shutter taps so every tap re-binds slot 1.
+                let dx = ((sample.t_ns % 10_000_000u64).to_f32() / 10_000_000.0) * 8.0
+                let _ = draw_panel(
+                    mut v,
+                    "tick",
+                    ui.Rect.new(100.0 + dx, 52.0, 4.0, 4.0),
+                    PanelSpec { fill: ui.Color.from_rgb(0xffffffu32, 1.0) },
+                )
+            }
+        }
+    }
+}
+
+priv fn encode_solid_mp4(out_path: str, hex_color: str)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    assert run_ffmpeg_ok([
+        "-nostdin", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "color=c=${hex_color}:s=128x64:r=30:d=0.1",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "10",
+        "-movflags", "+faststart", out_path.clone(),
+    ])?
+}
+
+test "video: bind cache preserves held shutter taps and invalidates on seek, swap, EXR, and reopen" {
+    // Covers the shared bind cache in src/linux/video.c (Linux and Windows).
+    if std.os.target_os() != 0u8 && std.os.target_os() != 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("video-bind-cache")
+        let root = "target/video_bind_cache_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let path_a = "$root/clip_a.mp4"
+        let path_b = "$root/clip_b.mp4"
+        let path_c = "$root/clip_c.mp4"
+        numbered_clip(path_a, Format.Mp4H264, Fps(30u32), 6)?
+        encode_solid_mp4(path_b, "0x00ff00")?
+        encode_solid_mp4(path_c, "0x0000ff")?
+
+        let clip_b = VideoSource.open(path_b)?
+        defer clip_b.close()
+
+        let spec = CanvasSpec {
+            width_px: EvenPx(128u32), height_px: EvenPx(64u32),
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60()
+        }
+        let scene = Scene<HeldVideoRig> {
+            title: "Video bind cache"
+            spec
+            duration_ns: ms(200)
+            rig: HeldVideoRig { plate: clip_b.plate(), clip_t_ns: 0u64, drift: false }
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(200) }
+            audio: []
+        }
+        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+        defer sh.close()
+        let h = EvalHarness.new(scene)
+        let lx = PostScratch.new()
+        let one = SubSamples(1u8)
+        let eight = SubSamples(8u8)
+        let blur1 = BlurConfig { mode: ShutterMode.Fixed { samples: one }, kernel: ShutterKernel.Box, dither: false }
+        let blur8 = BlurConfig { mode: ShutterMode.Fixed { samples: eight }, kernel: ShutterKernel.Box, dither: false }
+        let buf = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let out = std.buf.slice_mut<u8>(mut buf, 0, spec.frame_bytes())
+        let ref_buf = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let ref_out = std.buf.slice_mut<u8>(mut ref_buf, 0, spec.frame_bytes())
+        let center: u64 = (32 * 128 + 32) * 4
+
+        let prev: Option<FrameHash> = .None
+        {
+            let clip_a = VideoSource.open(path_a)?
+            defer clip_a.close()
+            scene.rig.plate = clip_a.plate()
+
+            // 1. Repeated video_bind of the same held picture across 8 shutter samples stays exact.
+            scene.rig.clip_t_ns = ms(70) // 30 fps frame 2
+            scene.rig.drift = true
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 1, n_sub: eight, blur: blur8 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut ref_out)?
+            assert picture_number(ref_out) == 2
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 1, n_sub: eight, blur: blur8 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            for i in 0..spec.frame_bytes() { assert out[i] == ref_out[i] }
+            scene.rig.drift = false
+
+            // 2. Forward advance and backward seek both update slot 1.
+            let order: [u64; 6] = [0, 2, 5, 3, 1, 0]
+            for i in 0..6 {
+                let k = order[i]
+                scene.rig.clip_t_ns = k * 33_333_334u64 + 5_000_000u64
+                prev = .None
+                let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+                canvas_read_into(spec, mut out)?
+                assert picture_number(out) == k
+            }
+
+            // 3. Clip A -> clip B -> clip A on the same external slot shows A, then B, then A.
+            scene.rig.plate = clip_a.plate()
+            scene.rig.clip_t_ns = ms(105) // frame 3
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            assert picture_number(out) == 3
+
+            scene.rig.plate = clip_b.plate()
+            scene.rig.clip_t_ns = 0u64
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            assert out[center + 1] > 200u8 && out[center] < 50u8 && out[center + 2] < 50u8
+
+            scene.rig.plate = clip_a.plate()
+            scene.rig.clip_t_ns = ms(105) // exact same frame 3 (reuses cached RGBA, must re-upload)
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            assert picture_number(out) == 3
+
+            // 4. Overwriting slot 1 with an EXR plate invalidates the cached video binding.
+            let abs_root = std.sys.Fs.resolve(root)?
+            let exr_path = std.path.join_in(std.path.host_flavor(), abs_root, "plate_000001.exr")
+            let exr_pat = std.path.join_in(std.path.host_flavor(), abs_root, "plate_%06d.exr")
+            std.sys.Fs.write(exr_path, build_beauty_rle_exr(16, 8, false, [1.0, 0.0, 0.0, 1.0], false))?
+            let exr = ExrPlateSource.open_pattern(exr_pat, 1i64, 1, "beauty")?
+            defer exr.close()
+            scene.rig.plate = exr_video_plate(exr)
+            scene.rig.clip_t_ns = 0u64
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            assert out[center + 2] > 230u8 && out[center + 1] < 20u8 && out[center] < 20u8
+
+            scene.rig.plate = clip_a.plate()
+            scene.rig.clip_t_ns = ms(105)
+            prev = .None
+            let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+            canvas_read_into(spec, mut out)?
+            assert picture_number(out) == 3
+
+            // 5. 4x target overwrite and close invalidate the 4x slot cache.
+            let t4 = Host.canvas_4x_open(16u32, 16u32)
+            assert t4 != 0u64
+            assert Host.video_bind(clip_a.handle, ms(105), 0u64, t4, 1u64, 0u32) == 1u64
+            assert Host.video_bind(clip_a.handle, ms(105), 0u64, t4, 1u64, 0u32) == 1u64
+            assert Host.canvas_4x_image(t4, 0x8000_0001u32, [255u8, 0u8, 0u8, 255u8], 1u32, 1u32) == 1u64
+            assert Host.video_bind(clip_a.handle, ms(105), 0u64, t4, 1u64, 0u32) == 1u64
+            Host.canvas_4x_close(t4)
+            assert Host.video_bind(clip_a.handle, ms(105), 0u64, t4, 1u64, 0u32) == 0u64
+        }
+
+        // 6. Reopening a different clip into the freed reader slot shows new pixels.
+        let clip_c = VideoSource.open(path_c)?
+        defer clip_c.close()
+        scene.rig.plate = clip_c.plate()
+        scene.rig.clip_t_ns = 0u64
+        prev = .None
+        let _ = render_frame_gpu(scene, FrameRenderSpec { output: spec, frame: 0, n_sub: one, blur: blur1 }, mut sh, mut h, mut lx, mut prev)?
+        canvas_read_into(spec, mut out)?
+        assert out[center] > 200u8 && out[center + 1] < 50u8 && out[center + 2] < 50u8
+    }
+}

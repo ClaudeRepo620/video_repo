@@ -1,0 +1,90 @@
+/// Hermetic tests for tag-18 `LayerEffect.surface_grid` projection under `CameraPose`.
+namespace bloodshot
+
+test "bloodshot.effects: apply_layers projects tag-18 surface_grid aperture and vertices and keeps identity bit-identical" {
+    let rest = CameraPose.identity(960.0, 540.0)
+    let p = CameraPose { x: 400.0, y: 250.0, zoom: 1.5, shake_dx: 4.0, shake_dy: -2.0, ..rest }
+    let scales: [f32; 2] = [1.0, 2.0]
+    for s in scales {
+        let src = ui.Rect.new(300.0 * s, 200.0 * s, 120.0 * s, 80.0 * s)
+        let fx = bloodshot.gpu.LayerEffect.surface_grid(src, 4.0, 16.0, 0.25)
+            .with_print(bloodshot.gpu.PrintMaterial { finish: 2u32, strength: 0.5, light: 30.0, scale: 1.25 })
+        let stack = bloodshot.gpu.EffectStack {}
+        assert stack.push(fx)
+        let before = stack.words
+        let layers: Vec<bloodshot.gpu.LayerInst> = []
+        layers.push(bloodshot.gpu.LayerInst { effects: stack, ..bloodshot.gpu.LayerInst.zero() })
+
+        // Identity pose is strictly bit-identical.
+        rest.apply_layers(mut layers, s)
+        for i in 0..before.len {
+            assert layers[0].effects.words[i].to_bits() == before[i].to_bits()
+        }
+
+        // Non-identity pose maps the source aperture by C(q) = z * q + t, preserves bank/print
+        // words, and packs (zoom - 1, tx_px, ty_px, 0) into words[12..15].
+        p.apply_layers(mut layers, s)
+        let want = p.point(300.0, 200.0)
+        let origin = p.point(0.0, 0.0)
+        let w = layers[0].effects.words
+        assert w[0] == 18.0 && w[1] == 4.0 && w[2] == 16.0 && w[3] == 0.25
+        assert (w[4] - want.x * s).abs() < 1.0e-3
+        assert (w[5] - want.y * s).abs() < 1.0e-3
+        assert (w[6] - 120.0 * s * 1.5).abs() < 1.0e-3
+        assert (w[7] - 80.0 * s * 1.5).abs() < 1.0e-3
+        for i in 8..12 { assert w[i].to_bits() == before[i].to_bits() }
+        assert (w[12] - 0.5).abs() < 1.0e-6
+        assert (w[13] - origin.x * s).abs() < 1.0e-3
+        assert (w[14] - origin.y * s).abs() < 1.0e-3
+        assert w[15] == 0.0
+
+        // Applying words[12..14] to a backing-pixel vertex agrees with CameraPose.point.
+        let vx = 420.5 * s
+        let vy = 260.5 * s
+        let vp = p.point(420.5, 260.5)
+        assert (vx * (1.0 + w[12]) + w[13] - vp.x * s).abs() < 1.0e-3
+        assert (vy * (1.0 + w[12]) + w[14] - vp.y * s).abs() < 1.0e-3
+
+        // A second apply_layers composes C2(C1(v)) instead of overwriting C1.
+        let p2 = CameraPose { x: 500.0, y: 280.0, zoom: 2.0, ..rest }
+        p2.apply_layers(mut layers, s)
+        let w2 = layers[0].effects.words
+        let vp2 = p2.point(vp.x, vp.y)
+        assert (w2[12] - 2.0).abs() < 1.0e-6
+        assert (vx * (1.0 + w2[12]) + w2[13] - vp2.x * s).abs() < 1.0e-2
+        assert (vy * (1.0 + w2[12]) + w2[14] - vp2.y * s).abs() < 1.0e-2
+        assert w2[15] == 0.0
+    }
+
+    // Off-canvas left/top origins stay signed (not clamped to 0) so native validators fail closed.
+    let pan_right = CameraPose { x: 800.0, y: 500.0, zoom: 2.0, ..rest }
+    let off_stack = bloodshot.gpu.EffectStack {}
+    assert off_stack.push(bloodshot.gpu.LayerEffect.surface_grid(ui.Rect.new(10.0, 20.0, 100.0, 50.0), 0.0, 0.0, 0.0))
+    let off_layers: Vec<bloodshot.gpu.LayerInst> = [
+        bloodshot.gpu.LayerInst { effects: off_stack, ..bloodshot.gpu.LayerInst.zero() },
+    ]
+    pan_right.apply_layers(mut off_layers, 1.0)
+    assert off_layers[0].effects.words[4] < 0.0 && off_layers[0].effects.words[5] < 0.0
+    assert off_layers[0].effects.words[6] == 200.0 && off_layers[0].effects.words[7] == 100.0
+    assert off_layers[0].effects.words[12] == 1.0
+    assert off_layers[0].effects.words[13] == 480.0 - 1600.0
+    assert off_layers[0].effects.words[14] == 270.0 - 1000.0
+    assert off_layers[0].effects.words[15] == 0.0
+
+    // Non-finite or non-positive zoom (or non-finite pan) clears aperture and transform so native validators reject it.
+    let bad_poses: [CameraPose; 3] = [
+        CameraPose { zoom: std.f32.NAN, ..rest },
+        CameraPose { zoom: 0.0, ..rest },
+        CameraPose { x: std.f32.INFINITY, ..rest },
+    ]
+    for bp in bad_poses {
+        let bs = bloodshot.gpu.EffectStack {}
+        assert bs.push(bloodshot.gpu.LayerEffect.surface_grid(ui.Rect.new(10.0, 20.0, 100.0, 50.0), 0.0, 0.0, 0.0))
+        let bl: Vec<bloodshot.gpu.LayerInst> = [
+            bloodshot.gpu.LayerInst { effects: bs, ..bloodshot.gpu.LayerInst.zero() },
+        ]
+        bp.apply_layers(mut bl, 1.0)
+        for i in 4..8 { assert bl[0].effects.words[i] == 0.0 }
+        for i in 12..16 { assert bl[0].effects.words[i] == 0.0 }
+    }
+}

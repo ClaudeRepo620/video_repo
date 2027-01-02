@@ -1,0 +1,600 @@
+/// Outside parity check for `bloodshot frames` against `bloodshot review`.
+/// Requires FFmpeg 8+ (with libx264) and ffprobe (plus FreeType on Linux to build `bloodshot-frames`).
+/// Run from the checkout root: `blood run tools.frames_parity.main`.
+namespace tools.frames_parity
+
+priv const MAX_CAPTURE: u64 = 67_108_864
+// macOS uses AVFoundation/VideoToolbox, AudioToolbox and CoreText instead of
+// FFmpeg swscale, libavcodec AAC and FreeType. Keep Linux pictures and audio
+// peaks exact; on macOS bound decoder deltas. Caption bars render directly via
+// FreeType (Linux) or CoreText (macOS), so bound label MAE against `magick`.
+priv const MAC_PEAK_TOL: f64 = 0.0005
+priv const MAC_PIC_MAE_MAX: f64 = 6.0
+priv const LABEL_MAE_MAX: f64 = 10.0
+
+priv struct Fail { msg: str }
+priv fn err(msg: str) -> Fail { Fail { msg: msg.clone() } }
+
+priv struct Context {
+    cli: str,
+    binary: str,
+    font: str,
+    dir: str,
+    clip: str,
+    silent: str,
+    has_magick: bool,
+}
+
+priv fn check(cond: bool, msg: str) fails { Fail } {
+    if !cond { fail err(msg) }
+}
+
+priv fn join_path(base: str, child: str) -> str { std.path.join_in(std.path.host_flavor(), base, child) }
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }).kind is .File
+}
+
+priv fn is_wsl_bash(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(std.path.normalize_in(.Windows, path))
+    let end = lower.len()
+    while end > 0 && (lower.byte(end - 1) == '.' || lower.byte(end - 1) == ' ') { end -= 1 }
+    let trimmed = lower[0..end]
+    let is_bash = trimmed.ends_with("\\bash.exe") || trimmed.ends_with("\\bash")
+    is_bash && (trimmed.contains("\\system32\\") || trimmed.contains("\\syswow64\\")
+        || trimmed.contains("\\sysnative\\") || trimmed.contains("\\windowsapps\\"))
+}
+
+priv fn find_git_bash() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for key in ["BLOODSHOT_BASH", "BLOOD_BASH"] {
+        if std.sys.Env.var(key) is .Some(v) && v.len() > 0 {
+            let bare = !v.contains("/") && !v.contains("\\") && !std.path.has_win_prefix(v)
+            let resolved: Option<str> = if bare {
+                std.sys.which(v, .BinaryOnly)
+            } else if std.path.is_fully_qualified_win(v) {
+                .Some(v)
+            } else {
+                .None
+            }
+            if resolved is .Some(cand) && !is_wsl_bash(cand) { return .Some(cand) }
+        }
+    }
+    let flavor = std.path.PathFlavor.Windows
+    for (key, rel) in [
+        ("ProgramFiles", "Git\\bin\\bash.exe"),
+        ("ProgramFiles(x86)", "Git\\bin\\bash.exe"),
+        ("LOCALAPPDATA", "Programs\\Git\\bin\\bash.exe"),
+    ] {
+        if std.sys.Env.var(key) is .Some(base) && std.path.is_fully_qualified_win(base) {
+            let cand = std.path.join_in(flavor, base, rel)
+            if !is_wsl_bash(cand) && is_regular_file(cand) { return .Some(cand) }
+        }
+    }
+    if std.sys.which("git", .BinaryOnly) is .Some(git) {
+        let dir = std.path.parent_in(flavor, git) ?? ""
+        for _ in 0u64..2 {
+            if dir.len() == 0 { break }
+            let up = std.path.parent_in(flavor, dir) ?? ""
+            if up.len() == 0 || up == dir { break }
+            let cand = std.path.join_in(flavor, up, "bin\\bash.exe")
+            if !is_wsl_bash(cand) && is_regular_file(cand) { return .Some(cand) }
+            dir = up
+        }
+    }
+    if std.sys.Env.var("PATH") is .Some(raw) {
+        for dir in std.path.split_paths_in(.Windows, raw) {
+            if !std.path.is_fully_qualified_win(dir) { continue }
+            let cand = std.path.join_in(flavor, dir, "bash.exe")
+            if !is_wsl_bash(cand) && is_regular_file(cand) { return .Some(cand) }
+        }
+    }
+    .None
+}
+
+priv fn env_without_path(font: str) -> Vec<str> needs { std.sys.Env } {
+    let fold = std.os.target() is .Windows
+    let out: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        let is_path = if fold { std.text.eq_ignore_ascii_case(k, "PATH") } else { k == "PATH" }
+        let is_font = if fold { std.text.eq_ignore_ascii_case(k, "BLOODSHOT_FRAMES_FONT") } else { k == "BLOODSHOT_FRAMES_FONT" }
+        if !is_path && !is_font {
+            out.push("$k=$v")
+        }
+    }
+    out.push("PATH=")
+    out.push("BLOODSHOT_FRAMES_FONT=$font")
+    out
+}
+
+priv fn has_on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    std.sys.which(name, .BinaryOnly).is_some()
+}
+
+priv fn run_raw(prog: str, args: [str], cwd: str, env: Option<Vec<str>>) -> std.sys.BytesOutput
+    needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let cmd = std.sys.command(prog)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = env.clone()
+    let out = std.sys.run_bytes(cmd, MAX_CAPTURE)?
+    if out.spawn is .Some(e) { fail e.clone() }
+    if out.truncated { fail err("$prog output exceeded $MAX_CAPTURE bytes") }
+    out
+}
+
+priv fn run_ok(prog: str, args: [str], cwd: str, env: Option<Vec<str>>) -> Vec<u8>
+    needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let out = run_raw(prog, args, cwd, env)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let se = std.text.from_utf8_lossy(out.stderr.view_of())
+        fail err("$prog failed (${std.text.show(out.status)}): $se")
+    }
+    out.stdout
+}
+
+priv fn ffmpeg(args: [str]) -> Vec<u8> needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    let full: Vec<str> = ["-nostdin", "-v", "error", "-xerror"]
+    for a in args { full.push(a.clone()) }
+    run_ok("ffmpeg", full.view_of(), "", .None)?
+}
+
+priv fn pixels(path: str, vf: str) -> Vec<u8> needs { std.sys.Process } fails { Fail, std.sys.IoError } {
+    ffmpeg(["-i", path.clone(), "-map", "0:V:0", "-vf", vf.clone(), "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"])?
+}
+
+priv fn extent(png: str) -> (u64, u64) needs { std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let b = std.sys.Fs.read(png)?
+    check(b.len() >= 24, "short PNG header: $png")?
+    let w = std.bytes.load_u32_be(b.view_of(), 16).to_u64()
+    let h = std.bytes.load_u32_be(b.view_of(), 20).to_u64()
+    (w, h)
+}
+
+@derive(Copy) priv struct CropSpec { x: u64, y: u64, w: u64, h: u64 }
+priv fn crop(rgb: [u8], stride: u64, rect: CropSpec) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rect.w * rect.h * 3)
+    for r in rect.y..(rect.y + rect.h) {
+        let lo = (r * stride + rect.x) * 3
+        let hi = lo + rect.w * 3
+        for i in lo..hi { out.push(rgb[i]) }
+    }
+    out
+}
+
+priv fn parse_json(bytes: [u8], label: str) -> std.json.Value fails { Fail } {
+    std.json.Value.parse_bytes(bytes) catch {
+        std.json.Bad { .. } => fail err("invalid JSON from $label: ${std.text.from_utf8_lossy(bytes)}")
+    }
+}
+
+priv fn rgb_mae(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() {
+        let av = a[i].to_u64()
+        let bv = b[i].to_u64()
+        sum += if av > bv { av - bv } else { bv - av }
+    }
+    sum.to_f64() / a.len().to_f64()
+}
+
+priv fn check_rgb(a: [u8], b: [u8], mac_max_mae: f64, label: str) fails { Fail } {
+    check(a.len() == b.len(), "$label: byte length ${a.len()} vs ${b.len()}")?
+    if std.os.target() is .MacOs {
+        let mae = rgb_mae(a, b)
+        check(mae <= mac_max_mae, "$label: MAE ${std.text.fmt_f64_fixed(mae, 4)} exceeds $mac_max_mae")?
+    } else {
+        check(a == b, label)?
+    }
+}
+
+priv fn json_eq(a: view std.json.Value, b: view std.json.Value, skip_key: str, peak_tol: f64) -> bool {
+    match a {
+        .Null => b.is_null(),
+        .Bool { value } => b.as_bool() == .Some(value),
+        .Str { value } => b.as_str() == .Some(value.clone()),
+        .Number { .. } => {
+            if a.as_i64() is .Some(ai) && b.as_i64() is .Some(bi) { return ai == bi }
+            if a.as_f64() is .Some(af) && b.as_f64() is .Some(bf) {
+                return if peak_tol > 0.0 { (af - bf).abs() <= peak_tol } else { af == bf }
+            }
+            false
+        },
+        .List { items } => {
+            if !b.is_array() || b.len() != items.len() { return false }
+            for i in 0..items.len() {
+                let .Some(bv) = b.at_view(i) else { return false }
+                let .Some(av) = a.at_view(i) else { return false }
+                if !json_eq(av, bv, "", 0.0) { return false }
+            }
+            true
+        },
+        .Object { keys, .. } => {
+            if !b.is_object() { return false }
+            let ac: u64 = 0
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                if !skip_key.is_empty() && k == skip_key { continue }
+                ac += 1
+                let .Some(av) = a.get_view(k) else { return false }
+                let .Some(bv) = b.get_view(k) else { return false }
+                let tol = if k == "peak" && std.os.target() is .MacOs { MAC_PEAK_TOL } else { 0.0 }
+                if !json_eq(av, bv, "", tol) { return false }
+            }
+            let bc = if !skip_key.is_empty() && b.get_view(skip_key).is_some() { b.len() - 1 } else { b.len() }
+            ac == bc
+        },
+    }
+}
+
+priv fn run_frames(ctx: Context, movie: str, out: str, extra: [str]) -> std.json.Value
+    needs { std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    // The built command must finish with no ffmpeg, magick or Python on PATH.
+    let args: Vec<str> = [movie.clone()]
+    for a in extra { args.push(a.clone()) }
+    args.push("--out")
+    args.push(out.clone())
+    args.push("--json")
+    let raw = run_ok(ctx.binary, args.view_of(), ctx.dir, .Some(env_without_path(ctx.font)))?
+    parse_json(raw.view_of(), "bloodshot-frames")?
+}
+
+priv fn run_cli(cli: str, args: [str]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    if std.os.target() is .Windows {
+        let .Some(bash) = find_git_bash() else {
+            fail err("Git Bash not found; set BLOODSHOT_BASH to Git for Windows bin\\bash.exe")
+        }
+        let full: Vec<str> = ["--noprofile", "--norc", cli.clone()]
+        for a in args { full.push(a.clone()) }
+        return run_ok(bash, full.view_of(), "", .None)?
+    }
+    run_ok(cli, args, "", .None)?
+}
+
+priv fn compare(ctx: Context, movie: str, extra: [str], picture_height: u64) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let native = join_path(ctx.dir, "native.png")
+    let reference = join_path(ctx.dir, "reference.png")
+    let got = run_frames(ctx, movie, native, extra)?
+    let rargs: Vec<str> = ["review", movie.clone()]
+    for a in extra { rargs.push(a.clone()) }
+    rargs.push("--out")
+    rargs.push(reference.clone())
+    rargs.push("--json")
+    let exp_raw = run_cli(ctx.cli, rargs.view_of())?
+    let expected = parse_json(exp_raw.view_of(), "bloodshot review")?
+
+    let got_out = if got.get_view("out") is .Some(v) { v.as_str() ?? "" } else { "" }
+    check(got_out == native, "expected out=$native, got $got_out")?
+    check(expected.get_view("out").is_some(), "review JSON missing out")?
+    check(json_eq(got, expected, "out", 0.0), "JSON mismatch:\n  got:      ${got.encode()}\n  expected: ${expected.encode()}")?
+
+    let (w, h) = extent(native)?
+    let (rw, rh) = extent(reference)?
+    check(w == rw && h == rh, "extent mismatch: ${w}x${h} vs ${rw}x${rh}")?
+    let actual_rgb = pixels(native, "format=rgb24")?
+    let expected_rgb = pixels(reference, "format=rgb24")?
+    // The legacy command falls back to a bitmap font without ImageMagick 7.
+    // Keep picture rows exact on Linux (bounded MAE on macOS) and compare
+    // native FreeType/CoreText label rows against `magick` within LABEL_MAE_MAX.
+    let y: u64 = 4
+    while y + 4 < h {
+        let a = crop(actual_rgb.view_of(), w, CropSpec { x: 0, y, w, h: picture_height })
+        let b = crop(expected_rgb.view_of(), w, CropSpec { x: 0, y, w, h: picture_height })
+        check_rgb(a.view_of(), b.view_of(), MAC_PIC_MAE_MAX, "review picture row at y=$y differs")?
+        if ctx.has_magick {
+            let la = crop(actual_rgb.view_of(), w, CropSpec { x: 0, y: y + picture_height, w, h: 40 })
+            let lb = crop(expected_rgb.view_of(), w, CropSpec { x: 0, y: y + picture_height, w, h: 40 })
+            check(la.len() == lb.len(), "review label row at y=$y: byte length ${la.len()} vs ${lb.len()}")?
+            let mae = rgb_mae(la.view_of(), lb.view_of())
+            check(mae <= LABEL_MAE_MAX, "review label row at y=$y: MAE ${std.text.fmt_f64_fixed(mae, 4)} exceeds $LABEL_MAE_MAX")?
+        }
+        y += picture_height + 44
+    }
+    got
+}
+
+priv fn frames_list(doc: std.json.Value) -> std.json.Value fails { Fail } {
+    let .Some(v) = doc.get_view("frames") else { fail err("missing frames array") }
+    check(v.is_array(), "frames is not an array")?
+    doc.get("frames") catch { NotFound => fail err("missing frames array") }
+}
+
+priv fn tile_of(f: view std.json.Value) -> (u64, u64, u64, u64) fails { Fail } {
+    let .Some(t) = f.get_view("tile") else { fail err("missing tile") }
+    check(t.is_array() && t.len() == 4, "tile must have 4 elements")?
+    let x = if t.at_view(0) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let y = if t.at_view(1) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let w = if t.at_view(2) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    let h = if t.at_view(3) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+    (x, y, w, h)
+}
+
+priv fn is_symlink(p: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.stat(p) catch { std.sys.IoError { .. } => return false }).kind is .Symlink
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { std.sys.IoError { .. } => return false }
+    let sb = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { std.sys.IoError { .. } => return false }
+    sa.file_id() is .Some(fa) && sb.file_id() is .Some(fb) && fa == fb
+}
+
+priv fn test_center_step_and_boundaries(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    for center in [0u64, 12u64, 35u64] {
+        let got = compare(ctx, ctx.clip, ["--around", "f$center", "--span", "6", "--step", "2"], 288)?
+        let fs = frames_list(got)?
+        let found = false
+        for i in 0..fs.len() {
+            let .Some(f) = fs.at_view(i) else { fail err("missing frame $i") }
+            if f.get_view("index") is .Some(iv) && iv.as_u64() == .Some(center) { found = true }
+            let peak = if f.get_view("peak") is .Some(pv) { pv.as_f64() ?? 0.0 } else { 0.0 }
+            check(peak > 0.1, "center=$center frame $i peak $peak <= 0.1")?
+        }
+        check(found, "center $center missing from returned frames")?
+    }
+}
+
+priv fn test_portrait_no_audio(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let got = compare(ctx, ctx.silent, ["--around", "f5"], 768)?
+    let fs = frames_list(got)?
+    for i in 0..fs.len() {
+        let .Some(f) = fs.at_view(i) else { fail err("missing frame $i") }
+        check(f.get_view("peak").is_none(), "silent frame $i unexpectedly has peak")?
+    }
+}
+
+priv fn test_downscale_with_explicit_chroma_location(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    // The scale filter's use of H.264 chroma siting changed in FFmpeg 9.1.
+    // Compare to the installed filter, including when it honors the metadata.
+    let movie = join_path(ctx.dir, "chroma.mp4")
+    let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=960x540:r=24:d=0.25", "-c:v", "libx264",
+        "-colorspace", "bt709", "-chroma_sample_location", "topleft", movie.clone()])?
+    let _ = compare(ctx, movie, ["--around", "f2", "--span", "1"], 288)?
+}
+
+priv fn test_full_range_with_nearby_keyframes(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let movie = join_path(ctx.dir, "full-range.mp4")
+    let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=480x200:r=24:d=1",
+        "-c:v", "libx264", "-color_range", "pc", "-bf", "3", "-keyint_min", "1",
+        "-force_key_frames", "expr:eq(n,2)+eq(n,12)+eq(n,13)", movie.clone()])?
+    let _ = compare(ctx, movie, ["--around", "f2"], 288)?
+    let out = join_path(ctx.dir, "before-key.png")
+    let _ = run_frames(ctx, movie, out, ["--at", "f12"])?
+    check_rgb(pixels(out, "format=rgb24")?.view_of(), pixels(movie, "select=eq(n\\,12),format=rgb24")?.view_of(),
+        MAC_PIC_MAE_MAX, "full-range f12 pixels differ")?
+}
+
+priv fn test_delayed_audio_and_caption_rounding(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let movie = join_path(ctx.dir, "delayed.mov")
+    let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=480x278:r=32:d=1",
+        "-itsoffset", "0.25", "-f", "lavfi", "-i", "sine=sample_rate=44100:duration=0.5",
+        "-c:v", "libx264", "-c:a", "aac", movie.clone()])?
+    let fs = frames_list(compare(ctx, movie, ["--around", "f7"], 288)?)?
+    check(fs.len() >= 3, "expected at least 3 frames for delayed.mov")?
+    let .Some(f2) = fs.at_view(2) else { fail err("missing frame 2") }
+    let .Some(fl) = fs.at_view(fs.len() - 1) else { fail err("missing last frame") }
+    let t2 = if f2.get_view("time_s") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+    let p2 = if f2.get_view("peak") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+    let pl = if fl.get_view("peak") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+    check(t2 == 0.15625, "expected frames[2].time_s == 0.15625, got $t2")?
+    check(p2 == 0.0, "expected frames[2].peak == 0, got $p2")?
+    check(pl > 0.1, "expected last frame peak > 0.1, got $pl")?
+}
+
+priv fn test_full_size_still(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let out = join_path(join_path(ctx.dir, "nested"), "still.png")
+    let fs = frames_list(run_frames(ctx, ctx.clip, out, ["--at", "f11"])?)?
+    let .Some(f0) = fs.at_view(0) else { fail err("missing frame 0") }
+    let (tx, ty, tw, th) = tile_of(f0)?
+    check(tx == 0 && ty == 0 && tw == 320 && th == 180, "unexpected tile ($tx,$ty,$tw,$th)")?
+    let (w, h) = extent(out)?
+    check(w == 320 && h == 180, "unexpected still extent ${w}x${h}")?
+    check_rgb(pixels(out, "format=rgb24")?.view_of(), pixels(ctx.clip, "select=eq(n\\,11),format=rgb24")?.view_of(),
+        MAC_PIC_MAE_MAX, "full-size still f11 pixels differ")?
+}
+
+priv fn test_sparse_order_and_duplicates(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    let out = join_path(ctx.dir, "picks.png")
+    let fs = frames_list(run_frames(ctx, ctx.clip, out, ["--at", "35,f0,11,35", "--no-audio"])?)?
+    let want: [u64; 4] = [35, 0, 11, 35]
+    check(fs.len() == 4, "expected 4 picked frames, got ${fs.len()}")?
+    let rgb = pixels(out, "format=rgb24")?
+    let (stride, _) = extent(out)?
+    for i in 0..4 {
+        let .Some(f) = fs.at_view(i) else { fail err("missing frame $i") }
+        let idx = if f.get_view("index") is .Some(v) { v.as_u64() ?? 999 } else { 999 }
+        check(idx == want[i], "pick $i: expected index ${want[i]}, got $idx")?
+        check(f.get_view("peak").is_none(), "pick $i unexpectedly has peak with --no-audio")?
+        let (tx, ty, tw, th) = tile_of(f)?
+        let vf = "select=eq(n\\,$idx),scale=512:288,format=rgb24"
+        check_rgb(crop(rgb.view_of(), stride, CropSpec { x: tx, y: ty, w: tw, h: th }).view_of(), pixels(ctx.clip, vf)?.view_of(),
+            MAC_PIC_MAE_MAX, "pick $i (frame $idx) tile pixels differ")?
+        check_label_bar(rgb.view_of(), stride, CropSpec { x: tx, y: ty + th, w: tw, h: 40 }, "pick $i (frame $idx) label")?
+    }
+}
+
+priv fn check_label_bar(rgb: [u8], stride: u64, rect: CropSpec, label: str) fails { Fail } {
+    let ink: u64 = 0
+    let bright: u64 = 0
+    let min_x = rect.w
+    let max_x: u64 = 0
+    let min_y = rect.h
+    let max_y: u64 = 0
+    for row in 0..rect.h {
+        for col in 0..rect.w {
+            let at = ((rect.y + row) * stride + rect.x + col) * 3
+            let r = rgb[at]
+            let g = rgb[at + 1]
+            let b = rgb[at + 2]
+            let is_bg = r == 0x19 && g == 0x1a && b == 0x1c
+            let is_corner = (row == 0 || row + 1 == rect.h) && (col == 0 || col + 1 == rect.w)
+            if is_corner { check(is_bg, "$label: corner ($col,$row) is ($r,$g,$b), expected #191a1c")? }
+            if !is_bg {
+                ink += 1
+                if r >= 200 && g >= 200 && b >= 200 { bright += 1 }
+                if col < min_x { min_x = col }
+                if col > max_x { max_x = col }
+                if row < min_y { min_y = row }
+                if row > max_y { max_y = row }
+            }
+        }
+    }
+    check(bright > 50, "$label: expected crisp white text, got $bright bright pixels")?
+    check(ink * 4 < rect.w * rect.h, "$label: caption bar overfilled ($ink of ${rect.w * rect.h} pixels)")?
+    check(min_x > 0 && max_x + 1 < rect.w && min_y > 0 && max_y + 1 < rect.h,
+        "$label: ink touches border [$min_x..$max_x]x[$min_y..$max_y] in ${rect.w}x${rect.h}")?
+    let cx = (min_x + max_x).to_i64() - (rect.w - 1).to_i64()
+    let cy = (min_y + max_y).to_i64() - (rect.h - 1).to_i64()
+    check(cx.abs() <= 10 && cy.abs() <= 10, "$label: ink off-center (dx2=$cx, dy2=$cy)")?
+}
+
+priv struct GuardFiles { previous: str, link: Option<str>, alias: str, uncreated: str }
+
+priv fn check_rejected(ctx: Context, g: GuardFiles, src: str, out: str, extra: [str])
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let args: Vec<str> = [src.clone()]
+    for a in extra { args.push(a.clone()) }
+    args.push("--out")
+    args.push(out.clone())
+    args.push("--json")
+    let res = run_raw(ctx.binary, args.view_of(), "", .None)?
+    let nonzero = res.status is .Code { code } && code > 0
+    check(nonzero, "expected nonzero exit for out=$out, got ${std.text.show(res.status)}")?
+    check(res.stderr.len() > 0, "expected stderr for rejected out=$out")?
+    check(res.stdout.len() == 0, "expected empty stdout for rejected out=$out")?
+    check(std.sys.Fs.read(g.previous)? == std.bytes.of_str("previous"), "previous.png was modified")?
+    let link_ok = if g.link is .Some(lp) { is_symlink(lp) } else { true }
+    check(link_ok && same_file(g.alias, ctx.clip), "symlink or hardlink was disturbed")?
+    check(!std.sys.Fs.exists(g.uncreated)?, "uncreated directory was created")?
+}
+
+priv fn test_rejections_leave_files_intact(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process } fails { Fail, std.sys.IoError } {
+    let vfr = join_path(ctx.dir, "vfr.mp4")
+    let _ = ffmpeg(["-i", ctx.clip.clone(), "-an", "-vf", "select=not(eq(n\\,5))",
+        "-fps_mode", "vfr", "-c:v", "libx264", vfr.clone()])?
+    let previous = join_path(ctx.dir, "previous.png")
+    std.sys.Fs.write(previous, std.bytes.of_str("previous"))?
+    let link: Option<str> = if std.os.target() is .Windows {
+        .None
+    } else {
+        let lp = join_path(ctx.dir, "symlink.png")
+        std.sys.Fs.symlink(previous, lp)?
+        .Some(lp)
+    }
+    let rotated = join_path(ctx.dir, "rotated.mp4")
+    let _ = ffmpeg(["-display_rotation", "90", "-i", ctx.clip.clone(), "-c", "copy", rotated.clone()])?
+    let alias = join_path(ctx.dir, "alias.png")
+    std.sys.Fs.link_os(std.path.OsPath.from_str(ctx.clip), std.path.OsPath.from_str(alias))?
+    let uncreated = join_path(ctx.dir, "uncreated")
+    let g = GuardFiles { previous, link, alias, uncreated }
+
+    check_rejected(ctx, g, vfr, g.previous, ["--around", "f10"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--at", "f36"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--at", "1,,3"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--at", "1", "--around", "2"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--around", "2", "--step", "0"])?
+    check_rejected(ctx, g, ctx.clip, g.previous, ["--around", "2", "--span", "61"])?
+    check_rejected(ctx, g, rotated, g.previous, ["--at", "0"])?
+    if g.link is .Some(lp) { check_rejected(ctx, g, ctx.clip, lp, ["--at", "0"])? }
+    check_rejected(ctx, g, ctx.clip, g.alias, ["--at", "0"])?
+    check_rejected(ctx, g, ctx.clip, "${g.previous}/", ["--at", "0"])?
+    check_rejected(ctx, g, ctx.clip, "${g.uncreated}/out.png/", ["--at", "0"])?
+}
+
+priv fn test_rounded_movie_timescale_edits(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fail, std.sys.IoError } {
+    // FFmpeg's MP4 muxer rounds elst durations onto mvhd's 1000 Hz clock when
+    // requested (or by default on FFmpeg 8), e.g. 36036/30000 s -> 1202/1000 s.
+    let cases: [(str, str, u64, f64); 4] = [
+        ("ntsc30", "30000/1001", 36u64, 36036.0 / 30000.0),
+        ("ntsc24", "24000/1001", 36u64, 36036.0 / 24000.0),
+        ("ntsc60", "60000/1001", 36u64, 36036.0 / 60000.0),
+        ("cfr30", "30", 10u64, 10.0 / 30.0),
+    ]
+    let out = join_path(ctx.dir, "mt1000.png")
+    let previous = join_path(ctx.dir, "mt1000-prev.png")
+    std.sys.Fs.write(previous, std.bytes.of_str("previous"))?
+    let alias = join_path(ctx.dir, "mt1000-alias.png")
+    std.sys.Fs.link_os(std.path.OsPath.from_str(ctx.clip), std.path.OsPath.from_str(alias))?
+    let g = GuardFiles { previous, link: .None, alias, uncreated: join_path(ctx.dir, "mt1000-uncreated") }
+    let ntsc30 = join_path(ctx.dir, "mt1000-ntsc30.mp4")
+    for (tag, rate, count, want_end) in cases {
+        let movie = join_path(ctx.dir, "mt1000-$tag.mp4")
+        let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=160x90:r=$rate",
+            "-frames:v", "$count", "-c:v", "libx264", "-g", "12", "-bf", "3",
+            "-sc_threshold", "0", "-movie_timescale", "1000", movie.clone()])?
+        let last = count - 1
+        let fs = frames_list(run_frames(ctx, movie, out, ["--at", "f0,f$last", "--no-audio"])?)?
+        check(fs.len() == 2, "$tag: expected 2 frames, got ${fs.len()}")?
+        let .Some(fl) = fs.at_view(1) else { fail err("$tag: missing last frame") }
+        let idx = if fl.get_view("index") is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+        let end_s = if fl.get_view("end_s") is .Some(v) { v.as_f64() ?? -1.0 } else { -1.0 }
+        check(idx == last, "$tag: expected last index $last, got $idx")?
+        check((end_s - want_end).abs() < 0.000000000001, "$tag: expected end_s $want_end, got $end_s")?
+        check_rejected(ctx, g, movie, g.previous, ["--at", "f$count", "--no-audio"])?
+    }
+    let vfr = join_path(ctx.dir, "mt1000-vfr.mp4")
+    let _ = ffmpeg(["-i", ntsc30.clone(), "-an", "-vf", "select=not(eq(n\\,5))",
+        "-fps_mode", "vfr", "-c:v", "libx264", "-movie_timescale", "1000", vfr.clone()])?
+    check_rejected(ctx, g, vfr, g.previous, ["--around", "f10", "--no-audio"])?
+    let trimmed = join_path(ctx.dir, "mt1000-trimmed.mp4")
+    let _ = ffmpeg(["-ss", "0.2", "-i", ntsc30.clone(), "-t", "0.5", "-an",
+        "-c:v", "copy", "-movie_timescale", "1000", trimmed.clone()])?
+    check_rejected(ctx, g, trimmed, g.previous, ["--at", "f0", "--no-audio"])?
+}
+
+priv fn run_all() needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fail, std.sys.IoError } {
+    let root = std.sys.Fs.resolve(".")?
+    let cli = join_path(join_path(root, "scripts"), "bloodshot")
+    let binary = join_path(join_path(root, "target"), "bloodshot-frames${std.os.os_names(std.os.target()).exe_suffix}")
+    let font = join_path(root, "assets/fonts/ibm-plex-mono-400.ttf")
+    let _ = run_cli(cli, ["frames", "--help"])?
+
+    let (pid, nonce) = std.sys.Fs.temp_seed("frames-parity")
+    let dir = join_path(join_path(root, "target"), "frames $pid-$nonce")
+    std.sys.Fs.make_dir_all(dir)?
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+    let clip = join_path(dir, "reordered video.mp4")
+    // Thirty-six fractional-rate pictures with B-frames, independent stereo
+    // levels, AAC priming and a partial final audio packet.
+    let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30000/1001:duration=1.2012",
+        "-f", "lavfi", "-i", "aevalsrc=0.1*sin(781*t)|0.3*sin(1009*t):s=48000:d=1.2012",
+        "-c:v", "libx264", "-g", "12", "-bf", "3", "-sc_threshold", "0",
+        "-colorspace", "bt709", "-c:a", "aac", clip.clone()])?
+    let silent = join_path(dir, "silent.mp4")
+    let _ = ffmpeg(["-f", "lavfi", "-i", "testsrc2=s=144x256:r=24:d=0.5", "-c:v", "libx264", silent.clone()])?
+
+    let ctx = Context { cli, binary, font, dir: dir.clone(), clip, silent, has_magick: has_on_path("magick") }
+    test_center_step_and_boundaries(ctx)?
+    test_portrait_no_audio(ctx)?
+    test_downscale_with_explicit_chroma_location(ctx)?
+    test_full_range_with_nearby_keyframes(ctx)?
+    test_delayed_audio_and_caption_rounding(ctx)?
+    test_full_size_still(ctx)?
+    test_sparse_order_and_duplicates(ctx)?
+    test_rejections_leave_files_intact(ctx)?
+    test_rounded_movie_timescale_edits(ctx)?
+    std.sys.Stdio.write_out("frames_parity: 9 tests passed\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            run_all()?
+            0
+        } catch {
+            Fail { msg } => { std.sys.Stdio.eprintln("frames_parity: $msg"); 1 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("frames_parity: I/O error"); 1 },
+        }
+    }
+}

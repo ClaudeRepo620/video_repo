@@ -1,0 +1,431 @@
+/// Shared image buffer, resizing, background estimation, and fixed-point formatting for
+/// `bloodshot.measure`.
+namespace bloodshot.measure
+
+/// Tightly packed sRGB RGB8 raster (`rgb.len() == width * height * 3`).
+pub struct RgbImage {
+    pub width: u32
+    pub height: u32
+    pub rgb: Vec<u8>
+}
+
+/// Inclusive-start, exclusive-end integer pixel rectangle.
+@derive(Copy)
+pub struct RectI {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+}
+
+/// Normalized rectangle (`0..1`) relative to the frame width and height.
+@derive(Copy)
+pub struct RectF {
+    pub u0: f64
+    pub v0: f64
+    pub u1: f64
+    pub v1: f64
+}
+
+/// Named measurement patch or crop in either normalized (`0..1`) or pixel (`px: true`) coords.
+pub struct PatchSpec {
+    pub name: str
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub px: bool
+}
+
+/// Allocates a solid-color RGB8 image.
+pub fn RgbImage.filled(w: u32, h: u32, r: u8, g: u8, b: u8) -> RgbImage {
+    let n: u64 = w.to_u64().wrapping_mul(h.to_u64())
+    let rgb: Vec<u8> = Vec.filled(n.wrapping_mul(3), 0u8)
+    for i in 0..n {
+        let o = i.wrapping_mul(3)
+        rgb[o] = r
+        rgb[o + 1] = g
+        rgb[o + 2] = b
+    }
+    RgbImage { width: w, height: h, rgb }
+}
+
+@inline
+pub fn luma_u8(r: u8, g: u8, b: u8) -> f64 {
+    bloodshot.luma709_f64(r.to_f64(), g.to_f64(), b.to_f64())
+}
+
+@inline
+pub fn clamp_u8_f64(v: f64) -> u8 {
+    if !(v > 0.0) { 0u8 } else if v >= 255.0 { 255u8 } else { (v + 0.5).to_u8() }
+}
+
+@inline
+pub fn clamp_u32_i64(v: i64, lo: i64, hi: i64) -> u32 {
+    if v < lo { lo.to_u32() } else if v > hi { hi.to_u32() } else { v.to_u32() }
+}
+
+@inline
+priv fn is_fg_rgb(px: Rgb8, bg: Rgb8, tol: u32) -> bool {
+    let dr = if px.r >= bg.r { (px.r - bg.r).to_u32() } else { (bg.r - px.r).to_u32() }
+    if dr > tol { return true }
+    let dg = if px.g >= bg.g { (px.g - bg.g).to_u32() } else { (bg.g - px.g).to_u32() }
+    if dg > tol { return true }
+    let db = if px.b >= bg.b { (px.b - bg.b).to_u32() } else { (bg.b - px.b).to_u32() }
+    db > tol
+}
+
+@inline
+pub fn is_fg(r: u8, g: u8, b: u8, bgr: u8, bgg: u8, bgb: u8, tol: u32) -> bool {
+    is_fg_rgb(rgb8(r, g, b), rgb8(bgr, bgg, bgb), tol)
+}
+
+/// Converts a `PatchSpec` into a clamped non-empty pixel rectangle.
+pub fn resolve_patch_rect(spec: PatchSpec, w: u32, h: u32) -> RectI {
+    if w == 0u32 || h == 0u32 { return RectI { x0: 0u32, y0: 0u32, x1: 0u32, y1: 0u32 } }
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let rx0 = if spec.px { spec.a } else { spec.a * wf }
+    let ry0 = if spec.px { spec.b } else { spec.b * hf }
+    let rx1 = if spec.px { spec.c } else { spec.c * wf }
+    let ry1 = if spec.px { spec.d } else { spec.d * hf }
+    let lo_x = if rx0 <= rx1 { rx0 } else { rx1 }
+    let hi_x = if rx0 <= rx1 { rx1 } else { rx0 }
+    let lo_y = if ry0 <= ry1 { ry0 } else { ry1 }
+    let hi_y = if ry0 <= ry1 { ry1 } else { ry0 }
+    let x0 = clamp_u32_i64(std.f64.floor(lo_x).to_i64(), 0i64, (w - 1u32).to_i64())
+    let y0 = clamp_u32_i64(std.f64.floor(lo_y).to_i64(), 0i64, (h - 1u32).to_i64())
+    let x1_raw = clamp_u32_i64(std.f64.ceil(hi_x).to_i64(), 0i64, w.to_i64())
+    let y1_raw = clamp_u32_i64(std.f64.ceil(hi_y).to_i64(), 0i64, h.to_i64())
+    let x1 = if x1_raw > x0 { x1_raw } else { x0 + 1u32 }
+    let y1 = if y1_raw > y0 { y1_raw } else { y0 + 1u32 }
+    RectI { x0, y0, x1, y1 }
+}
+
+/// Precomputed contiguous 1D resampling taps for one axis.
+priv struct AxisFilter {
+    starts: Vec<u64>
+    offsets: Vec<u64>
+    weights: Vec<f32>
+}
+
+priv fn build_axis_filter(src: u64, dst: u64) -> AxisFilter {
+    let starts: Vec<u64> = Vec.filled(dst, 0)
+    let offsets: Vec<u64> = Vec.filled(dst + 1, 0)
+    let weights: Vec<f32> = Vec.with_capacity(if dst < src { src + dst } else { dst * 2 })
+    let max_s = (src - 1).to_i64()
+    if dst == src {
+        for d in 0..dst {
+            starts[d] = d
+            offsets[d] = weights.len()
+            weights.push(1.0f32)
+        }
+    } else if dst < src {
+        // Exact coverage-weighted box filter so thin features never vanish between taps.
+        let scale = src.to_f64() / dst.to_f64()
+        let src_f = src.to_f64()
+        for d in 0..dst {
+            let s0 = d.to_f64() * scale
+            let s1 = if d + 1 == dst { src_f } else { (d + 1).to_f64() * scale }
+            let i0 = clamp_u32_i64(std.f64.floor(s0).to_i64(), 0i64, max_s).to_u64()
+            let i1_raw = clamp_u32_i64(std.f64.ceil(s1).to_i64(), 0i64, src.to_i64()).to_u64()
+            let i1 = if i1_raw > i0 { i1_raw } else { i0 + 1 }
+            let base = weights.len()
+            starts[d] = i0
+            offsets[d] = base
+            let sum: f64 = 0.0
+            for i in i0..i1 {
+                let lo = if s0 > i.to_f64() { s0 } else { i.to_f64() }
+                let hi = if s1 < (i + 1).to_f64() { s1 } else { (i + 1).to_f64() }
+                let cov = if hi > lo { hi - lo } else { 0.0 }
+                weights.push(cov.to_f32())
+                sum += cov
+            }
+            if sum > 0.0 {
+                let inv = (1.0 / sum).to_f32()
+                for k in base..weights.len() {
+                    weights[k] = weights[k] * inv
+                }
+            } else {
+                weights[base] = 1.0f32
+            }
+        }
+    } else {
+        let scale = src.to_f64() / dst.to_f64()
+        for d in 0..dst {
+            let fx = (d.to_f64() + 0.5) * scale - 0.5
+            let xi = std.f64.floor(fx).to_i64()
+            let t_raw = fx - xi.to_f64()
+            let t = if t_raw < 0.0 { 0.0 } else if t_raw > 1.0 { 1.0 } else { t_raw }
+            let x0 = clamp_u32_i64(xi, 0i64, max_s).to_u64()
+            let x1 = clamp_u32_i64(xi + 1i64, 0i64, max_s).to_u64()
+            starts[d] = x0
+            offsets[d] = weights.len()
+            if x0 == x1 {
+                weights.push(1.0f32)
+            } else {
+                weights.push((1.0 - t).to_f32())
+                weights.push(t.to_f32())
+            }
+        }
+    }
+    offsets[dst] = weights.len()
+    AxisFilter { starts, offsets, weights }
+}
+
+/// Linear-light rounding thresholds halfway between consecutive sRGB bytes `k` and `k + 1`.
+priv fn build_srgb_midpoints() -> Vec<f32> {
+    let mid: Vec<f32> = Vec.filled(256, 2.0f32)
+    for k in 0..255 {
+        let s = (k.to_f64() + 0.5) / 255.0
+        let lin = if s <= 0.04045 { s / 12.92 } else { std.f64.pow((s + 0.055) / 1.055, 2.4) }
+        mid[k] = lin.to_f32()
+    }
+    mid
+}
+
+/// Exact linear-to-sRGB byte encoding via 8 comparisons against `build_srgb_midpoints` (no `pow`).
+@inline
+priv fn linear_to_srgb_lut(v: f32, mid: [f32]) -> u8 {
+    if !(v > 0.0f32) { return 0u8 }
+    if v >= mid[254] { return 255u8 }
+    let lo: u64 = 0
+    if v >= mid[lo + 127] { lo += 128 }
+    if v >= mid[lo + 63] { lo += 64 }
+    if v >= mid[lo + 31] { lo += 32 }
+    if v >= mid[lo + 15] { lo += 16 }
+    if v >= mid[lo + 7] { lo += 8 }
+    if v >= mid[lo + 3] { lo += 4 }
+    if v >= mid[lo + 1] { lo += 2 }
+    if v >= mid[lo] { lo += 1 }
+    lo.to_u8()
+}
+
+priv fn resample_row_linear(rgb: [u8], sw: u64, sy: u64, xf: AxisFilter, mut dst: Vec<f32>) {
+    let row = sy.wrapping_mul(sw)
+    let dw = xf.starts.len()
+    for dx in 0..dw {
+        let s0 = xf.starts[dx]
+        let k0 = xf.offsets[dx]
+        let k1 = xf.offsets[dx + 1]
+        let r: f32 = 0.0f32
+        let g: f32 = 0.0f32
+        let b: f32 = 0.0f32
+        for k in k0..k1 {
+            let w = xf.weights[k]
+            let si = row.wrapping_add(s0 + (k - k0)).wrapping_mul(3)
+            r += color.from_srgb_u8(rgb[si]) * w
+            g += color.from_srgb_u8(rgb[si + 1]) * w
+            b += color.from_srgb_u8(rgb[si + 2]) * w
+        }
+        let o = dx.wrapping_mul(3)
+        dst[o] = r
+        dst[o + 1] = g
+        dst[o + 2] = b
+    }
+}
+
+priv fn accumulate_row(src: [f32], wy: f32, mut acc: Vec<f32>) {
+    for i in 0..acc.len() {
+        acc[i] = acc[i] + src[i] * wy
+    }
+}
+
+priv fn resize_rgb_linear(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let xf = build_axis_filter(sw, dw)
+    let yf = build_axis_filter(sh, dh)
+    let mid = build_srgb_midpoints()
+    let mid_v = mid.view_of()
+    let rgb = img.rgb.view_of()
+    let row_len = dw.wrapping_mul(3)
+    // Two-slot parity cache keeps consecutive shared boundary rows without a full-frame buffer.
+    let slot0: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let slot1: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let tag0: Option<u64> = .None
+    let tag1: Option<u64> = .None
+    let acc: Vec<f32> = Vec.filled(row_len, 0.0f32)
+    let out: Vec<u8> = Vec.filled(row_len.wrapping_mul(dh), 0u8)
+    for dy in 0..dh {
+        for i in 0..row_len { acc[i] = 0.0f32 }
+        let y0 = yf.starts[dy]
+        let k0 = yf.offsets[dy]
+        let k1 = yf.offsets[dy + 1]
+        for k in k0..k1 {
+            let sy = y0 + (k - k0)
+            let wy = yf.weights[k]
+            if (sy & 1) == 0 {
+                if !(tag0 == .Some(sy)) {
+                    resample_row_linear(rgb, sw, sy, xf, mut slot0)
+                    tag0 = .Some(sy)
+                }
+                accumulate_row(slot0.view_of(), wy, mut acc)
+            } else {
+                if !(tag1 == .Some(sy)) {
+                    resample_row_linear(rgb, sw, sy, xf, mut slot1)
+                    tag1 = .Some(sy)
+                }
+                accumulate_row(slot1.view_of(), wy, mut acc)
+            }
+        }
+        let dst_off = dy.wrapping_mul(row_len)
+        for i in 0..row_len {
+            out[dst_off + i] = linear_to_srgb_lut(acc[i], mid_v)
+        }
+    }
+    RgbImage { width: dst_w, height: dst_h, rgb: out }
+}
+
+priv fn resize_rgb_bilinear(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    let sw = img.width.to_u64()
+    let sh = img.height.to_u64()
+    let dw = dst_w.to_u64()
+    let dh = dst_h.to_u64()
+    let out: Vec<u8> = Vec.filled(dw.wrapping_mul(dh).wrapping_mul(3), 0u8)
+    let sx_scale = sw.to_f64() / dw.to_f64()
+    let sy_scale = sh.to_f64() / dh.to_f64()
+    let max_x = (sw - 1).to_i64()
+    let max_y = (sh - 1).to_i64()
+    // Precompute horizontal indices and weights once per call.
+    let x0s: Vec<u64> = Vec.filled(dw, 0)
+    let x1s: Vec<u64> = Vec.filled(dw, 0)
+    let fxs: Vec<f64> = Vec.filled(dw, 0.0)
+    for x in 0..dw {
+        let fx_full = (x.to_f64() + 0.5) * sx_scale - 0.5
+        let xi = std.f64.floor(fx_full).to_i64()
+        let t = fx_full - xi.to_f64()
+        x0s[x] = clamp_u32_i64(xi, 0i64, max_x).to_u64()
+        x1s[x] = clamp_u32_i64(xi + 1i64, 0i64, max_x).to_u64()
+        fxs[x] = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+    }
+    for y in 0..dh {
+        let fy_full = (y.to_f64() + 0.5) * sy_scale - 0.5
+        let yi = std.f64.floor(fy_full).to_i64()
+        let ty = fy_full - yi.to_f64()
+        let wy = if ty < 0.0 { 0.0 } else if ty > 1.0 { 1.0 } else { ty }
+        let y0 = clamp_u32_i64(yi, 0i64, max_y).to_u64()
+        let y1 = clamp_u32_i64(yi + 1i64, 0i64, max_y).to_u64()
+        let row0 = y0.wrapping_mul(sw)
+        let row1 = y1.wrapping_mul(sw)
+        let dst_row = y.wrapping_mul(dw)
+        for x in 0..dw {
+            let wx = fxs[x]
+            let i00 = row0.wrapping_add(x0s[x]).wrapping_mul(3)
+            let i10 = row0.wrapping_add(x1s[x]).wrapping_mul(3)
+            let i01 = row1.wrapping_add(x0s[x]).wrapping_mul(3)
+            let i11 = row1.wrapping_add(x1s[x]).wrapping_mul(3)
+            let o = dst_row.wrapping_add(x).wrapping_mul(3)
+            for c in 0..3 {
+                let v00 = img.rgb[i00 + c].to_f64()
+                let v10 = img.rgb[i10 + c].to_f64()
+                let v01 = img.rgb[i01 + c].to_f64()
+                let v11 = img.rgb[i11 + c].to_f64()
+                let top = v00 + (v10 - v00) * wx
+                let bot = v01 + (v11 - v01) * wx
+                out[o + c] = clamp_u8_f64(top + (bot - top) * wy)
+            }
+        }
+    }
+    RgbImage { width: dst_w, height: dst_h, rgb: out }
+}
+
+/// Resizes `img` to `dst_w x dst_h` (exact clone when dimensions match). Uses separable
+/// linear-light coverage-weighted area averaging on any shrinking axis (with bilinear taps on a
+/// growing axis for mixed resizes) and bilinear filtering for pure upscales.
+pub fn resize_rgb(img: RgbImage, dst_w: u32, dst_h: u32) -> RgbImage {
+    if img.width == dst_w && img.height == dst_h {
+        return RgbImage { width: img.width, height: img.height, rgb: img.rgb.clone() }
+    }
+    if img.width == 0u32 || img.height == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+        return RgbImage { width: dst_w, height: dst_h, rgb: Vec.filled(dst_w.to_u64().wrapping_mul(dst_h.to_u64()).wrapping_mul(3), 0u8) }
+    }
+    if dst_w < img.width || dst_h < img.height {
+        resize_rgb_linear(img, dst_w, dst_h)
+    } else {
+        resize_rgb_bilinear(img, dst_w, dst_h)
+    }
+}
+
+priv fn hist_quantile(h: [u64; 256], total: u64, num: u64, den: u64) -> u8 {
+    if total == 0 { return 0u8 }
+    let target = ((total.wrapping_sub(1)).wrapping_mul(num)) / den
+    let acc: u64 = 0
+    for i in 0..256 {
+        acc = acc.wrapping_add(h[i])
+        if acc > target { return i.to_u8() }
+    }
+    255u8
+}
+
+/// Computes a quantile `num/den` (`0..=1`) from a 256-bin histogram in `O(256)`.
+pub fn hist_pct(h: [u64; 256], total: u64, num: u64, den: u64) -> f64 {
+    hist_quantile(h, total, num, den).to_f64()
+}
+
+/// Per-channel median of the outer `max(2, min(w, h) / 64)` border ring.
+pub fn auto_border_bg(img: RgbImage) -> [u8; 3] {
+    if img.width == 0u32 || img.height == 0u32 { return [0u8, 0u8, 0u8] }
+    let w = img.width.to_u64()
+    let h = img.height.to_u64()
+    let mn = if w < h { w } else { h }
+    let ring = if mn / 64 > 2 { mn / 64 } else { 2 }
+    let t = if ring > mn { mn } else { ring }
+    let hr: [u64; 256] = [0u64; 256]
+    let hg: [u64; 256] = [0u64; 256]
+    let hb: [u64; 256] = [0u64; 256]
+    let count: u64 = 0
+    for y in 0..h {
+        let on_y = y < t || y + t >= h
+        let row = y.wrapping_mul(w)
+        for x in 0..w {
+            if !on_y && x >= t && x + t < w { continue }
+            let o = row.wrapping_add(x).wrapping_mul(3)
+            let ir = img.rgb[o].to_u64()
+            let ig = img.rgb[o + 1].to_u64()
+            let ib = img.rgb[o + 2].to_u64()
+            hr[ir] = hr[ir] + 1
+            hg[ig] = hg[ig] + 1
+            hb[ib] = hb[ib] + 1
+            count += 1
+        }
+    }
+    [hist_quantile(hr, count, 1, 2), hist_quantile(hg, count, 1, 2), hist_quantile(hb, count, 1, 2)]
+}
+
+/// Deterministic fixed-decimal formatter (half away from zero, no `-0.00`, no exponent).
+pub fn fmt_f(v: f64, decimals: u32) -> str {
+    if !std.f64.is_finite(v) { return "0.0" }
+    let dec = if decimals <= 6u32 { decimals } else { 6u32 }
+    let scale: u64 = 1
+    for _ in 0..dec.to_u64() { scale = scale.wrapping_mul(10) }
+    let neg = v < 0.0
+    let av = if neg { -v } else { v }
+    let scaled = std.f64.floor(av * scale.to_f64() + 0.5).to_u64()
+    if scaled == 0 {
+        if dec == 0u32 { return "0" }
+        let z: str = "0."
+        for _ in 0..dec.to_u64() { z.push("0") }
+        return z
+    }
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let out: str = if neg { "-$whole" } else { "$whole" }
+    if dec == 0u32 { return out }
+    out.push(".")
+    let div = scale / 10
+    for _ in 0..dec.to_u64() {
+        let d = (frac / div) % 10
+        out.push("$d")
+        div = if div > 1 { div / 10 } else { 1 }
+    }
+    out
+}
+
+/// Fixed-decimal formatter prefixing `+` on non-negative values.
+pub fn fmt_signed(v: f64, decimals: u32) -> str {
+    let s = fmt_f(v, decimals)
+    if s.len() > 0 && s.byte(0) == '-' { s } else { "+$s" }
+}

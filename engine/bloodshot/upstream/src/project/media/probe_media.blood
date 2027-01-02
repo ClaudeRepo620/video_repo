@@ -1,0 +1,373 @@
+/// Media probes for LUTs, linear EXR plates, and JPEG stills, plus source
+/// duration, movie-bounds, and texture-budget checks. `ffprobe` movie probing
+/// lives in `probe_ffprobe.blood`.
+namespace bloodshot
+
+priv const PROJ_PM_LUT_BYTES: u64 = 12 * 1024 * 1024
+priv const PROJ_PM_MAX_IMAGE_SLOTS: u64 = 64
+priv const PROJ_PM_MAX_TEXTURE_BYTES: i64 = 512 << 20
+
+@derive(Copy)
+priv struct ProjStillGeomSpec { rw: i64, rh: i64, orient: i64 }
+
+priv fn proj_make_still_info(id: str, path: str, codec: str, geom: ProjStillGeomSpec, extra: [PJsonEntry]) -> ProjMediaMetadata {
+    let w = geom.rw; let h = geom.rh
+    let orient = geom.orient
+    if orient >= 5 { w = geom.rh; h = geom.rw }
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "path", PJson.Str(path.clone())); pjson_obj_push(mut e, "still", PJson.Bool(true))
+    pjson_obj_push(mut e, "video", PJson.Bool(true)); pjson_obj_push(mut e, "audio", PJson.Bool(false))
+    pjson_obj_push(mut e, "width", PJson.Int(w)); pjson_obj_push(mut e, "height", PJson.Int(h))
+    pjson_obj_push(mut e, "rotation", PJson.Int(0)); pjson_obj_push(mut e, "orientation", PJson.Int(orient))
+    pjson_obj_push(mut e, "duration", PJson.Str("0.000000000000")); pjson_obj_push(mut e, "seconds", PJson.Str("0"))
+    pjson_obj_push(mut e, "frames", PJson.Int(1)); pjson_obj_push(mut e, "rate", PJson.Str("0/1"))
+    pjson_obj_push(mut e, "nominal_rate", PJson.Str("0/1"))
+    pjson_obj_push(mut e, "video_codec", PJson.Str(codec.clone()))
+    pjson_obj_push(mut e, "audio_codec", PJson.Null); pjson_obj_push(mut e, "sample_rate", PJson.Int(0))
+    for i in 0..extra.len() { pjson_obj_push(mut e, extra[i].key.clone(), pjson_clone(extra[i].value)) }
+    ProjMediaMetadata {
+        id: id.clone(), video: true, audio: false, still: true,
+        is_generator: false, is_comp: false, is_lut: false,
+        width: w, height: h, rotation: 0, frames: .Some(1),
+        rate: "0/1", seconds: "0", path: path.clone(),
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+    }
+}
+
+priv fn proj_probe_lut(id: str, path: str) -> ProjMediaMetadata needs { std.sys.Fs } fails { ProjError } {
+    let valid = false
+    let st_opt: Option<std.sys.Stat> = try { Option.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option.None }
+    if st_opt is .Some(st) {
+        if (st.kind is .File) && st.len > 0 && st.len <= PROJ_PM_LUT_BYTES { valid = true }
+    }
+    if !valid { fail proj_problem("invalid", path, "expected a local .cube file up to 12 MiB") }
+    let seen: Vec<std.sys.Stat> = []
+    let edge: u64 = 0
+    try {
+        let (side, _, _, _) = project_lut(path, 0, mut seen)?
+        edge = side
+    } catch {
+        Error { detail, .. } => fail proj_problem("probe_failed", path, "project_render: $detail")
+    }
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "path", PJson.Str(path.clone())); pjson_obj_push(mut e, "lut_edge", PJson.Int(edge.to_i64()))
+    pjson_obj_push(mut e, "video", PJson.Bool(false)); pjson_obj_push(mut e, "audio", PJson.Bool(false))
+    ProjMediaMetadata {
+        id: id.clone(), video: false, audio: false, still: false,
+        is_generator: false, is_comp: false, is_lut: true,
+        width: 0, height: 0, rotation: 0, frames: .None,
+        rate: "", seconds: "", path: path.clone(),
+        sha256: "", font_sha256: "", needs_layout: false, json: PJson.Obj(move e),
+    }
+}
+
+priv fn proj_probe_exr(id: str, path: str, layer: str) -> ProjMediaMetadata needs { Host } fails { ProjError } {
+    let words = std.buf.filled<u64>(6, 0)
+    let meta = std.buf.slice_mut<u64>(mut words, 0, 6)
+    if Host.linear_probe_layer(path, layer, mut meta) == 0 {
+        let detail = host_err_text(HostErrorChannel.Media, "cannot probe linear plate")
+        fail proj_problem("probe_failed", path, "project_render: $detail")
+    }
+    let width = words.get(0); let height = words.get(1)
+    if width == 0 || height == 0 { fail proj_problem("probe_failed", path, "invalid EXR probe result") }
+    let compression = if words.get(2) == 0 { "none" } else if words.get(2) == 1 { "rle" } else if words.get(2) == 2 { "zips" } else { "zip" }
+    let tagged = words.get(3) != 0
+    let pixel_type = if words.get(4) == 2 { "float" } else { "half" }
+    let has_alpha = words.get(5) != 0
+    let extra: Vec<PJsonEntry> = []
+    pjson_obj_push(mut extra, "alpha_capable", PJson.Bool(has_alpha))
+    pjson_obj_push(mut extra, "pixel_format", PJson.Str("rgba16f"))
+    pjson_obj_push(mut extra, "exr_compression", PJson.Str(compression.clone()))
+    pjson_obj_push(mut extra, "exr_tagged", PJson.Bool(tagged))
+    pjson_obj_push(mut extra, "exr_pixel_type", PJson.Str(pixel_type.clone()))
+    let geom = ProjStillGeomSpec { rw: width.to_i64(), rh: height.to_i64(), orient: 1 }
+    proj_make_still_info(id, path, "exr", geom, extra.view_of())
+}
+
+priv fn proj_pm_next_jpeg_marker(data: [u8], start: u64) -> Option<u64> {
+    let n = data.len(); let i = start
+    while i + 1 < n {
+        if data[i] == 0xffu8 {
+            let b = data[i + 1]
+            if b != 0x00u8 && b != 0xffu8 && !(b >= 0xd0u8 && b <= 0xd7u8) { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn proj_probe_jpeg_bytes(id: str, path: str, data: [u8], st: std.sys.Stat)
+    -> ProjMediaMetadata needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let n = data.len(); let pos: u64 = 2
+    let have_size = false
+    let frame_w: i64 = 0
+    let frame_h: i64 = 0
+    let components: u64 = 0
+    let orientation: Option<i64> = .None
+    let scanned = false; let quantized = false; let huffman = false
+    while pos < n {
+        if data[pos] != 255u8 { fail proj_problem("probe_failed", path, "invalid JPEG marker") }
+        while pos < n && data[pos] == 255u8 { pos += 1 }
+        if pos >= n { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+        let marker = data[pos]; pos += 1
+        if marker == 0xd9u8 {
+            if !scanned || pos != n { fail proj_problem("probe_failed", path, "expected one complete JPEG image") }
+            let cmd = std.sys.command("ffprobe")
+            cmd.args = [
+                "-v", "quiet", "-protocol_whitelist", "file", "-f", "image2pipe",
+                "-c:v", "mjpeg", "-threads", "1", "-max_pixels", "67108864",
+                "-err_detect", "explode", "-count_frames", "-show_entries", "stream=nb_read_frames",
+                "-of", "default=nw=1:nk=1", "-i", path.clone(),
+            ]
+            cmd.timeout_ns = 25_000_000_000u64
+            let ran = try { std.sys.Process.run_status(cmd)? } catch {
+                std.sys.IoError { .. } => fail proj_problem("probe_failed", path, "cannot run ffprobe")
+            }
+            let st2 = try { std.sys.Fs.stat(path)? } catch {
+                std.sys.IoError { .. } => fail proj_problem("probe_failed", path, "image changed during probe")
+            }
+            if st2 != st { fail proj_problem("probe_failed", path, "image changed during probe") }
+            let ok = false
+            if ran.status is std.sys.Exit.Code { code: 0u8 } { ok = true }
+            let out_s = ran.stdout.trim()
+            if !ok || out_s != "1" { fail proj_problem("probe_failed", path, "invalid JPEG pixel data") }
+            let geom = ProjStillGeomSpec { rw: frame_w, rh: frame_h, orient: orientation ?? 1 }
+            return proj_make_still_info(id, path, "mjpeg", geom, [])
+        }
+        if pos + 2 > n { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+        let length = proj_be_u16(data, pos).to_u64()
+        if length < 2 || length > n - pos { fail proj_problem("probe_failed", path, "invalid JPEG segment size") }
+        let seg_start = pos + 2; let seg_end = pos + length
+        let segment = data[seg_start..seg_end]; pos = seg_end
+        if marker == 0xe1u8 && segment.len() >= 6
+            && segment[0] == 'E' && segment[1] == 'x' && segment[2] == 'i' && segment[3] == 'f'
+            && segment[4] == 0u8 && segment[5] == 0u8 {
+            if orientation.is_some() { fail proj_problem("probe_failed", path, "multiple JPEG EXIF headers") }
+            orientation = .Some(proj_exif_orientation(segment[6..segment.len()], path)?)
+        } else if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 {
+            if segment.len() < 6 { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+            let bits = segment[0]
+            let h = proj_be_u16(segment, 1).to_i64(); let w = proj_be_u16(segment, 3).to_i64()
+            let comp = segment[5].to_u64()
+            if have_size || bits != 8u8 || (comp != 1 && comp != 3 && comp != 4) || length != 8u64 + 3u64 * comp {
+                fail proj_problem("probe_failed", path, "invalid or unsupported JPEG frame")
+            }
+            if w <= 0 || h <= 0 || w > 16384 || h > 16384 || w * h > 67_108_864 {
+                fail proj_problem("probe_failed", path,
+                    "unsupported image size ${w}x${h}: maximum 16384 per side and 67108864 pixels")
+            }
+            have_size = true
+            frame_w = w
+            frame_h = h
+            components = comp
+        } else if marker == 0xdbu8 {
+            if length < 67 { fail proj_problem("probe_failed", path, "invalid JPEG quantization table") }
+            quantized = true
+        } else if marker == 0xc4u8 {
+            if length < 20 { fail proj_problem("probe_failed", path, "invalid JPEG Huffman table") }
+            huffman = true
+        } else if marker == 0xdau8 {
+            if !have_size || !quantized || !huffman { fail proj_problem("probe_failed", path, "invalid JPEG scan header") }
+            if segment.len() == 0 { fail proj_problem("probe_failed", path, "invalid or truncated still image") }
+            let ncomp = segment[0].to_u64()
+            if ncomp < 1 || ncomp > components || length != 6u64 + 2u64 * ncomp {
+                fail proj_problem("probe_failed", path, "invalid JPEG scan header")
+            }
+            let ms = proj_pm_next_jpeg_marker(data, pos) ?? 0u64
+            if ms <= pos { fail proj_problem("probe_failed", path, "empty or truncated JPEG scan") }
+            pos = ms; scanned = true
+        } else if !((marker >= 0xe0u8 && marker <= 0xefu8) || marker == 0xddu8 || marker == 0xfeu8) {
+            fail proj_problem("probe_failed", path, "unsupported JPEG marker")
+        }
+    }
+    fail proj_problem("probe_failed", path, "missing JPEG end marker")
+}
+
+priv fn proj_full_frames(src: ProjMediaMetadata, rate: Rational) -> i64 fails { ProjError } {
+    let secs = try { rat_from_str(src.seconds)? } catch {
+        RationalError { .. } => fail proj_failed("invalid media duration")
+    }
+    let product = try { rat_mul(secs, rate)? } catch {
+        RationalError { .. } => fail proj_failed("media duration overflow")
+    }
+    rat_floor(product)
+}
+
+priv fn proj_comp_duration(src: ProjMediaMetadata, rate: Rational) -> i64 fails { ProjError } {
+    let secs = try { rat_from_str(src.seconds)? } catch {
+        RationalError { .. } => fail proj_failed("invalid comp duration")
+    }
+    let ns_r = try { rat_mul(secs, rat_from_i64(1_000_000_000))? } catch {
+        RationalError { .. } => fail proj_failed("comp duration overflow")
+    }
+    let scaled = try { rat_mul(rat_from_i64(rat_trunc(ns_r)), rate)? } catch {
+        RationalError { .. } => fail proj_failed("comp duration overflow")
+    }
+    let q = try { rat_div(scaled, rat_from_i64(1_000_000_000))? } catch {
+        RationalError { .. } => fail proj_failed("comp duration overflow")
+    }
+    rat_ceil(q)
+}
+
+priv fn proj_check_movie_bounds(clip: PJson, i: u64, src: ProjMediaMetadata, rate: Rational, speed: Rational)
+    needs { std.sys.Fs, Host } fails { ProjError } {
+    let field_in = "clips[${i}].in"; let field_dur = "clips[${i}].duration"
+    let cid = pjson_get_str(clip, "id") ?? ""; let src_id = pjson_get_str(clip, "src") ?? ""
+    let cin = pjson_get_i64(clip, "in") ?? 0; let dur = pjson_get_i64(clip, "duration") ?? 1
+    let clock = pjson_get_str(clip, "clock") ?? "time"
+    let exr_seq = pjson_truthy(pjson_get(src.json, "exr_sequence") ?? PJson.Null)
+    let img_seq = media_is_image_sequence(src.json)
+    let remaining: Rational = rat_zero()
+    if clock == "pictures" {
+        if exr_seq || img_seq { remaining = rat_from_i64((src.frames ?? 0) - cin) }
+        else {
+            let tl = proj_pic_timeline(src, "clips[${i}].clock", .None)?
+            remaining = rat_from_i64(tl.starts.len().to_i64() - cin)
+        }
+    } else if pjson_has(clip, "ramp") || src.is_generator || src.still {
+        return
+    } else if exr_seq {
+        remaining = rat_from_i64((src.frames ?? 0) - cin)
+    } else {
+        let secs = try { rat_from_str(src.seconds)? } catch {
+            RationalError { .. } => fail proj_failed("invalid media duration")
+        }
+        let scaled = try { rat_mul(secs, rate)? } catch {
+            RationalError { .. } => fail proj_failed("media duration overflow")
+        }
+        remaining = try { rat_sub(scaled, rat_from_i64(cin))? } catch {
+            RationalError { .. } => fail proj_failed("media duration overflow")
+        }
+    }
+    if src.is_comp {
+        let dur_m1 = rat_from_i64(dur - 1)
+        let pos_speed = if rat_gt(speed, rat_zero()) { speed } else { rat_zero() }
+        let latest = try {
+            let prod = rat_mul(pos_speed, dur_m1)?
+            rat_add(rat_from_i64(cin), prod)?
+        } catch {
+            RationalError { .. } => fail proj_failed("comp sample bounds overflow")
+        }
+        let latest_sec = try { rat_div(latest, rate)? } catch {
+            RationalError { .. } => fail proj_failed("comp sample bounds overflow")
+        }
+        let pic = proj_comp_picture(src.rate, latest_sec)?
+        let earliest = try { rat_add(rat_from_i64(cin), rat_mul(speed, dur_m1)?)? } catch {
+            RationalError { .. } => fail proj_failed("comp sample bounds overflow")
+        }
+        if pic >= (src.frames ?? 0) || rat_lt(earliest, rat_zero()) {
+            let p = proj_problem("source_bounds", field_dur, "sample outside child project")
+            fail proj_problem_with(move p, "clip", PJson.Str(cid.clone()))
+        }
+        return
+    }
+    if rat_le(speed, rat_zero()) {
+        if exr_seq {
+            if cin >= (src.frames ?? 0) {
+                let p = proj_problem("source_bounds", field_in, "first picture is beyond the take")
+                fail proj_problem_with(move p, "clip", PJson.Str(cid.clone()))
+            }
+        } else if rat_le(remaining, rat_zero()) {
+            let p = proj_problem("source_bounds", field_in, "first picture is beyond the movie")
+            fail proj_problem_with(move p, "clip", PJson.Str(cid.clone()))
+        }
+        if rat_eq(speed, rat_zero()) { return }
+        let neg_speed = try { rat_neg(speed)? } catch { RationalError { .. } => fail proj_failed("speed overflow") }
+        let avail_r = try { rat_div(rat_from_i64(cin), neg_speed)? } catch {
+            RationalError { .. } => fail proj_failed("movie bounds overflow")
+        }
+        let available = rat_floor(avail_r) + 1
+        if dur > available {
+            let msg = if rat_lt(speed, rat_zero()) {
+                "${cid} reverses before frame zero; shorten it or increase source in"
+            } else { "${cid} runs past ${src_id}; reduce duration or source in" }
+            let p1 = proj_problem("source_bounds", field_dur, msg)
+            let p2 = proj_problem_with(move p1, "clip", PJson.Str(cid.clone()))
+            let p3 = proj_problem_with(move p2, "requested", PJson.Int(dur))
+            let max_d = if available > 0 { available } else { 0 }
+            fail proj_problem_with(move p3, "max_duration", PJson.Int(max_d))
+        }
+        return
+    }
+    let avail_r = try { rat_div(remaining, speed)? } catch {
+        RationalError { .. } => fail proj_failed("movie bounds overflow")
+    }
+    let available = rat_floor(avail_r)
+    if rat_eq(speed, rat_one()) && dur > available && rat_gt(remaining, rat_from_i64(available)) {
+        if proj_pic_partial_tail(clip, src, rate)? {
+            available = proj_pic_sample_count(src, rate, field_dur)? - cin
+        }
+    }
+    if dur > available {
+        let msg = "${cid} runs past ${src_id}; reduce duration or source in"
+        let p1 = proj_problem("source_bounds", field_dur, msg)
+        let p2 = proj_problem_with(move p1, "clip", PJson.Str(cid.clone()))
+        let p3 = proj_problem_with(move p2, "requested", PJson.Int(dur))
+        let max_d = if available > 0 { available } else { 0 }
+        fail proj_problem_with(move p3, "max_duration", PJson.Int(max_d))
+    }
+}
+
+priv fn proj_check_texture_budget(sources: [ProjMediaMetadata]) fails { ProjError } {
+    let sizes = Map.new<str, i64>()
+    for i in 0..sources.len() {
+        if !sources[i].still { continue }
+        sizes.insert(sources[i].path.clone(), sources[i].width * sources[i].height * 4)
+    }
+    if sizes.len() > PROJ_PM_MAX_IMAGE_SLOTS {
+        fail proj_problem("invalid", "clips", "render range uses more than 64 distinct stills")
+    }
+    let total: i64 = 0
+    let ks = sizes.keys_view()
+    for i in 0..ks.len() { total += sizes.lookup(ks[i].clone()) ?? 0 }
+    if total > PROJ_PM_MAX_TEXTURE_BYTES {
+        fail proj_problem("invalid", "clips", "still textures exceed 512 MiB; resize images or split the range")
+    }
+}
+
+priv fn proj_source_info(paths: [str]) -> Vec<ProjMediaMetadata>
+    needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
+    let seen = Set.new<str>(); let unique: Vec<str> = []
+    for i in 0..paths.len() {
+        let resolved = std.sys.Fs.resolve(paths[i]) ?? std.path.normalize_in(std.path.host_flavor(), paths[i])
+        if !seen.contains(resolved) {
+            let _ = seen.insert(resolved.clone())
+            unique.push(resolved)
+        }
+    }
+    let files = Map.new<str, ProjMediaMetadata>()
+    for i in 0..unique.len() {
+        if !proj_ascii_lower(unique[i].clone()).ends_with(".json") {
+            let info = proj_probe_file_media(unique[i].clone(), unique[i].clone())?
+            files.insert(unique[i].clone(), move info)
+        }
+    }
+    let out: Vec<ProjMediaMetadata> = []
+    for i in 0..unique.len() {
+        let path = unique[i]
+        if proj_ascii_lower(path).ends_with(".json") {
+            let check_take = try {
+                let st = std.sys.Fs.stat(path)?
+                (st.kind is .File) && st.len <= PROJ_COMP_MAX_BYTES
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if check_take {
+                let doc = proj_read_json_file(path)?
+                if pjson_str_eq(pjson_get(doc, "schema") ?? PJson.Null, "motion.take/1") {
+                    fail proj_delegate("live take source")
+                }
+            }
+            let entries: Vec<PJsonEntry> = []
+            pjson_obj_push(mut entries, "type", PJson.Str("comp"))
+            pjson_obj_push(mut entries, "path", PJson.Str(path.clone()))
+            let children = Map.new<str, ProjMediaMetadata>(); let child_comps: Vec<ProjChildComp> = []
+            let info = proj_resolve_comp(path, PJson.Obj(move entries), "", path,
+                mut children, mut child_comps)?
+            out.push(move info)
+        } else if files.lookup(path) is .Some(cached) {
+            out.push(proj_media_clone(cached))
+        }
+    }
+    out
+}

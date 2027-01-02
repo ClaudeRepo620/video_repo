@@ -1,0 +1,126 @@
+/// Euclidean Worley noise, delegated to `pkg/noise`. One uniformly jittered site
+/// per lattice cell; `f1`, `f2` and `f2_minus_f1` are distances in cell units.
+namespace bloodshot
+
+@derive(Copy, Eq)
+pub struct NoiseCell {
+    pub f1: NoiseSample
+    pub f2: NoiseSample
+    pub f2_minus_f1: NoiseSample
+}
+
+@inline
+priv fn from_pkg_cell(c: noise.Cell) -> NoiseCell {
+    NoiseCell {
+        f1: from_pkg_sample(c.f1)
+        f2: from_pkg_sample(c.f2)
+        f2_minus_f1: from_pkg_sample(c.f2_minus_f1)
+    }
+}
+
+/// Two jitter coordinates per word. Bin centres avoid coincident sites on cell edges.
+@inline @budget(max_heap_allocs: 0)
+priv fn noise_jitter(h: u32) -> f32 { ((h & 65535).to_f32() + 0.5) * (1.0 / 65536.0) }
+
+/// Nearest-first 1D slab `(offset, gap^2)` around fractional position `f` (used by `tex2d_worley`).
+@inline @budget(max_heap_allocs: 0)
+priv fn noise_slab(k: u64, f: f32) -> (i32, f32) {
+    if k == 0 { return (0i32, 0.0f32) }
+    let step = ((k + 1) >> 1).to_i32()
+    let left = (f < 0.5) == ((k & 1) == 1)
+    let offset = if left { 0 - step } else { step }
+    let gap = if left { (step - 1).to_f32() + f } else { step.to_f32() - f }
+    (offset, gap * gap)
+}
+
+@inline
+pub fn Noise.worley2(n: Noise, x: f32, y: f32) -> NoiseCell { from_pkg_cell(to_pkg_noise(n).worley2(x, y)) }
+
+@inline
+pub fn Noise.worley3(n: Noise, x: f32, y: f32, z: f32) -> NoiseCell { from_pkg_cell(to_pkg_noise(n).worley3(x, y, z)) }
+
+@inline
+pub fn Noise.worley4(n: Noise, x: f32, y: f32, z: f32, w: f32) -> NoiseCell {
+    from_pkg_cell(to_pkg_noise(n).worley4(x, y, z, w))
+}
+
+@derive(Copy)
+priv struct NoiseGrid4 { x: i32, y: i32, z: i32 = 0, w: i32 = 0 }
+
+priv fn noise_site(n: Noise, dim: NoiseDim, c: NoiseGrid4) -> NoisePoint {
+    let xy = n.hash(c.x, c.y, c.z, c.w)
+    let has_z = match dim { NoiseDim.D2 => false, NoiseDim.D3 | NoiseDim.D4 => true }
+    let has_w = match dim { NoiseDim.D4 => true, NoiseDim.D2 | NoiseDim.D3 => false }
+    let zw = if has_z { Noise { seed: n.seed ^ 0xb5297a4d }.hash(c.x, c.y, c.z, c.w) } else { 0u32 }
+    NoisePoint {
+        x: noise_jitter(xy), y: noise_jitter(xy >> 16)
+        z: if has_z { noise_jitter(zw) } else { 0.0 }
+        w: if has_w { noise_jitter(zw >> 16) } else { 0.0 }
+    }
+}
+
+test "Worley at a site has zero distance and a defined gradient" {
+    let n = Noise { seed: 47 }
+    let p = noise_site(n, NoiseDim.D4, NoiseGrid4 { x: -2, y: 1, z: 0, w: -1 })
+    let c = n.worley4(p.x - 2.0, p.y + 1.0, p.z, p.w - 1.0)
+    assert c.f1 == NoiseSample {}
+    assert c.f2.value > 0.0
+    assert c.f2_minus_f1 == c.f2
+    assert (c.f2.gradient.dot(c.f2.gradient) - 1.0).abs() < 0.00001
+}
+
+test "pruned Worley search agrees with exhaustive distances including sites outside the adjacent cells" {
+    let outer = false
+    // Seed 3483 places F2 in (-2, 0), just past the left neighbour.
+    for seed in 3472..3504 {
+        let n = Noise { seed: seed.to_u32() }
+        let c = n.worley2(0.003, 0.45)
+        let a: f32 = 10.0
+        let b: f32 = 10.0
+        let near: f32 = 10.0
+        let far: f32 = 10.0
+        for i in 0..7 {
+            for j in 0..7 {
+                let x = i.to_i32() - 3
+                let y = j.to_i32() - 3
+                let p = noise_site(n, NoiseDim.D2, NoiseGrid4 { x, y })
+                let dx = x.to_f32() + p.x - 0.003
+                let dy = y.to_f32() + p.y - 0.45
+                let r = std.f32.sqrt(dx * dx + dy * dy)
+                b = std.num.min<f32>(b, std.num.max<f32>(a, r))
+                a = std.num.min<f32>(a, r)
+                if x >= -1 && x <= 1 && y >= -1 && y <= 1 {
+                    far = std.num.min<f32>(far, std.num.max<f32>(near, r))
+                    near = std.num.min<f32>(near, r)
+                }
+            }
+        }
+        if b < far { outer = true }
+        assert (a - c.f1.value).abs() < 0.000001
+        assert (b - c.f2.value).abs() < 0.000001
+        assert (b - a - c.f2_minus_f1.value).abs() < 0.000001
+    }
+    assert outer
+}
+
+test "Worley distances have unit slopes off bisectors and meet across cell faces" {
+    let n = Noise { seed: 82 }
+    let h: f32 = 0.0005
+    let a = n.worley3(-1.0 - h, 0.253, 2.47)
+    let c = n.worley3(-1.0, 0.253, 2.47)
+    let b = n.worley3(-1.0 + h, 0.253, 2.47)
+    assert (b.f1.value - a.f1.value).abs() <= 2.01 * h
+    assert (b.f2.value - a.f2.value).abs() <= 2.01 * h
+    assert (c.f1.gradient.x - (b.f1.value - a.f1.value) / (2.0 * h)).abs() < 0.001
+    assert (c.f2.gradient.x - (b.f2.value - a.f2.value) / (2.0 * h)).abs() < 0.001
+    let edge = (b.f2_minus_f1.value - a.f2_minus_f1.value) / (2.0 * h)
+    assert (c.f2_minus_f1.gradient.x - edge).abs() < 0.001
+    assert (c.f1.gradient.dot(c.f1.gradient) - 1.0).abs() < 0.000001
+    for i in 0..512 {
+        let x = i.to_f32() / 17.0 - 3.0
+        for sample in [n.worley2(x, 0.25), n.worley3(x, 0.25, -0.76), n.worley4(x, 0.25, -0.76, 0.132)] {
+            assert sample.f1.value >= 0.0 && sample.f1.value <= sample.f2.value
+            assert sample.f2.value <= 2.0 && sample.f2_minus_f1.value >= 0.0
+        }
+    }
+}

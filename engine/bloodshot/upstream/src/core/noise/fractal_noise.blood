@@ -1,0 +1,225 @@
+/// After Effects Fractal Noise parameter model, one pixel in layer space.
+/// `FractalNoise { seed: 7 }.pixel(x, y)` returns grey; `.sample(x, y)` also
+/// gives the analytic screen gradient. Offsets are pixels, clockwise rotation
+/// is degrees, scales/influence/contrast/brightness are percentages. At 100%
+/// a grid cell spans 64 px. Evolution is in revolutions, NOT degrees or time.
+///
+/// The 17 fractal recipes below are original mathematical approximations of
+/// the AE looks, not Adobe's private random sequence. Every interpolation mode
+/// visits the same evolving knots. Block holds spatially but still animates
+/// smoothly. Clip and WrapBack report zero slope at a clipping/folding cusp.
+namespace bloodshot
+
+@derive(Copy, Eq)
+pub enum FractalKind {
+    Basic
+    TurbulentSmooth
+    TurbulentBasic
+    TurbulentSharp
+    Dynamic
+    DynamicProgressive
+    DynamicTwist
+    Max
+    Smeary
+    Swirly
+    Rocky
+    Cloudy
+    Terrain
+    Subscale
+    SmallBumps
+    Strings
+    Threads
+}
+
+@derive(Copy, Eq)
+pub enum NoiseKind { Block, Linear, SoftLinear, Spline }
+
+@derive(Copy, Eq)
+pub enum NoiseOverflow { Clip, SoftClamp, WrapBack, AllowHdr }
+
+pub struct FractalNoise {
+    pub seed: u32 = 0
+    pub fractal_type: FractalKind = FractalKind.Basic
+    pub noise_type: NoiseKind = NoiseKind.SoftLinear
+    pub invert: bool = false
+    pub contrast: f32 = 100.0
+    pub brightness: f32 = 0.0
+    pub overflow: NoiseOverflow = NoiseOverflow.AllowHdr
+    pub rotation: f32 = 0.0
+    pub scale_x: f32 = 100.0
+    pub scale_y: f32 = 100.0
+    pub offset_x: f32 = 0.0
+    pub offset_y: f32 = 0.0
+    pub complexity: f32 = 6.0
+    pub sub_influence: f32 = 70.0
+    pub sub_scaling: f32 = 56.0
+    pub sub_rotation: f32 = 0.0
+    pub sub_offset_x: f32 = 0.0
+    pub sub_offset_y: f32 = 0.0
+    pub evolution: f64 = 0.0
+    pub cycle_evolution: bool = false
+    pub cycle_revolutions: u32 = 1
+}
+
+@inline
+priv fn to_pkg_layer_fractal(s: FractalNoise) -> noise.LayerFractal {
+    let fractal_type = match s.fractal_type {
+        .Basic => noise.FractalType.Basic
+        .TurbulentSmooth => noise.FractalType.TurbulentSmooth
+        .TurbulentBasic => noise.FractalType.TurbulentBasic
+        .TurbulentSharp => noise.FractalType.TurbulentSharp
+        .Dynamic => noise.FractalType.Dynamic
+        .DynamicProgressive => noise.FractalType.DynamicProgressive
+        .DynamicTwist => noise.FractalType.DynamicTwist
+        .Max => noise.FractalType.Max
+        .Smeary => noise.FractalType.Smeary
+        .Swirly => noise.FractalType.Swirly
+        .Rocky => noise.FractalType.Rocky
+        .Cloudy => noise.FractalType.Cloudy
+        .Terrain => noise.FractalType.Terrain
+        .Subscale => noise.FractalType.Subscale
+        .SmallBumps => noise.FractalType.SmallBumps
+        .Strings => noise.FractalType.Strings
+        .Threads => noise.FractalType.Threads
+    }
+    let noise_type = match s.noise_type {
+        .Block => noise.Type.Block
+        .Linear => noise.Type.Linear
+        .SoftLinear => noise.Type.SoftLinear
+        .Spline => noise.Type.Spline
+    }
+    let overflow = match s.overflow {
+        .Clip => noise.Overflow.Clip
+        .SoftClamp => noise.Overflow.SoftClamp
+        .WrapBack => noise.Overflow.WrapBack
+        .AllowHdr => noise.Overflow.AllowHdr
+    }
+    noise.LayerFractal {
+        seed: s.seed, fractal_type, noise_type, invert: s.invert,
+        contrast: s.contrast, brightness: s.brightness, overflow,
+        rotation: s.rotation, scale_x: s.scale_x, scale_y: s.scale_y,
+        offset_x: s.offset_x, offset_y: s.offset_y, complexity: s.complexity,
+        sub_influence: s.sub_influence, sub_scaling: s.sub_scaling,
+        sub_rotation: s.sub_rotation, sub_offset_x: s.sub_offset_x,
+        sub_offset_y: s.sub_offset_y, evolution: s.evolution,
+        cycle_evolution: s.cycle_evolution, cycle_revolutions: s.cycle_revolutions,
+    }
+}
+
+/// A fractional last layer fades in with its fraction of the normal weight.
+/// A zero-layer field is neutral grey. `Max` takes the brighter layer, with the
+/// same fractional/influence control over the incoming difference.
+@inline
+pub fn FractalNoise.sample(s: FractalNoise, x: f32, y: f32) -> NoiseSample {
+    from_pkg_sample(to_pkg_layer_fractal(s).sample(x, y))
+}
+
+@inline
+pub fn FractalNoise.pixel(s: FractalNoise, x: f32, y: f32) -> f32 {
+    to_pkg_layer_fractal(s).pixel(x, y)
+}
+
+test "Fractal Noise modes share 64 px knots but use distinct interpolation" {
+    let base = FractalNoise { seed: 81, complexity: 1.0, noise_type: NoiseKind.Block }
+    let a = base.pixel(-64.0, 0.0)
+    let b = base.pixel(0.0, 0.0)
+    assert a == base.pixel(-0.25, 63.0)
+    let linear = FractalNoise { noise_type: NoiseKind.Linear, ..base }
+    let soft = FractalNoise { noise_type: NoiseKind.SoftLinear, ..base }
+    let spline = FractalNoise { noise_type: NoiseKind.Spline, ..base }
+    assert a == linear.pixel(-64.0, 0.0) && a == soft.pixel(-64.0, 0.0) && a == spline.pixel(-64.0, 0.0)
+    assert (linear.pixel(-48.0, 0.0) - (a + 0.25 * (b - a))).abs() < 0.000001
+    assert (soft.pixel(-48.0, 0.0) - (a + 0.15625 * (b - a))).abs() < 0.000001
+    assert spline.pixel(-48.0, 0.0) != soft.pixel(-48.0, 0.0)
+}
+
+test "cycle evolution wraps the spline and its neighbours exactly at positive and negative phases" {
+    for mode in [NoiseKind.Block, NoiseKind.Linear, NoiseKind.SoftLinear, NoiseKind.Spline] {
+        let base = FractalNoise { seed: 77, noise_type: mode, cycle_evolution: true, cycle_revolutions: 3, complexity: 4.5 }
+        for t in [-3.0f64, -0.113, 0.0, 0.1, 0.25, 2.994] {
+            let a = FractalNoise { evolution: t, ..base }.sample(347.5, -62.0)
+            let b = FractalNoise { evolution: t + 3.0, ..base }.sample(347.5, -62.0)
+            assert a == b
+        }
+        let start = base.pixel(47.5, 23.0)
+        assert start == FractalNoise { evolution: -3000000000.0, ..base }.pixel(47.5, 23.0)
+        let end = FractalNoise { evolution: 2.999999, ..base }.pixel(47.5, 23.0)
+        assert (start - end).abs() < 0.00001
+        assert start != FractalNoise { evolution: 1.0, ..base }.pixel(47.5, 23.0)
+        assert start != FractalNoise { cycle_evolution: false, evolution: 3.0, ..base }.pixel(47.5, 23.0)
+    }
+}
+
+test "Fractal Noise transform, subsettings and fractional complexity have layer-relative units" {
+    let base = FractalNoise { seed: 71, complexity: 1.0, evolution: 0.31 }
+    let moved = FractalNoise { scale_x: 200.0, scale_y: 50.0, offset_x: 14.0, offset_y: 31.0, ..base }
+    assert moved.pixel(36.0, 41.0) == base.pixel(11.0, 20.0)
+    let rotated = FractalNoise { rotation: 90.0, ..base }
+    assert (rotated.pixel(-20.0, 11.0) - base.pixel(11.0, 20.0)).abs() < 0.000001
+    let detail = FractalNoise {
+        complexity: 2.0, sub_influence: 50.0, sub_scaling: 50.0, sub_rotation: 90.0
+        sub_offset_x: 4.0, sub_offset_y: 6.0, ..base
+    }
+    let a = base.pixel(11.0, 20.0)
+    let b = detail.pixel(11.0, 20.0)
+    let c = FractalNoise { complexity: 1.5, ..detail }.pixel(11.0, 20.0)
+    assert a != b && (c - (a + 0.6 * (b - a))).abs() < 0.000001
+    assert a == FractalNoise { sub_influence: 0.0, complexity: 20.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_rotation: 0.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_offset_x: 0.0, ..detail }.pixel(11.0, 20.0)
+    assert b != FractalNoise { sub_scaling: 80.0, ..detail }.pixel(11.0, 20.0)
+    assert FractalNoise { complexity: 0.0 }.pixel(11.0, 20.0) == 0.5
+}
+
+test "Fractal Noise contrast, brightness, polarity and overflow have distinct transfer curves" {
+    let base = FractalNoise { seed: 1 }
+    let grey = base.pixel(45.0, 18.0)
+    let rev = FractalNoise { invert: true, ..base }.pixel(45.0, 18.0)
+    assert (grey + rev - 1.0).abs() < 0.000001
+    let s = FractalNoise { contrast: 0.0, brightness: 75.0 }
+    assert s.pixel(0.0, 0.0) == 1.25
+    assert FractalNoise { overflow: NoiseOverflow.Clip, ..s }.pixel(0.0, 0.0) == 1.0
+    assert FractalNoise { overflow: NoiseOverflow.WrapBack, ..s }.pixel(0.0, 0.0) == 0.75
+    assert FractalNoise { overflow: NoiseOverflow.WrapBack, brightness: -75.0, ..s }.pixel(0.0, 0.0) == 0.25
+    let soft = FractalNoise { overflow: NoiseOverflow.SoftClamp, ..s }.pixel(0.0, 0.0)
+    assert soft > 0.75 && soft < 1.0
+}
+
+test "every Fractal Noise recipe is finite, has screen-space gradients and loops for fractional complexity" {
+    let profile = FractalNoise {
+        seed: 173, complexity: 2.36, rotation: 28.0, scale_x: 117.0, scale_y: 79.0
+        sub_rotation: 18.0, sub_offset_y: 57.0, sub_influence: 60.0
+        evolution: -0.78, cycle_evolution: true, cycle_revolutions: 2
+    }
+    let h: f32 = 0.00390625
+    for kind in [
+        FractalKind.Basic, FractalKind.TurbulentSmooth, FractalKind.TurbulentBasic, FractalKind.TurbulentSharp,
+        FractalKind.Dynamic, FractalKind.DynamicProgressive, FractalKind.DynamicTwist, FractalKind.Max,
+        FractalKind.Smeary, FractalKind.Swirly, FractalKind.Rocky, FractalKind.Cloudy, FractalKind.Terrain,
+        FractalKind.Subscale, FractalKind.SmallBumps, FractalKind.Strings, FractalKind.Threads
+    ] {
+        for mode in [NoiseKind.Block, NoiseKind.Linear, NoiseKind.SoftLinear, NoiseKind.Spline] {
+            let s = FractalNoise { fractal_type: kind, noise_type: mode, ..profile }
+            let a = s.sample(31.5, -63.25)
+            let b = FractalNoise { evolution: 1.22, ..s }.sample(31.5, -63.25)
+            assert a == b && std.f32.is_finite(a.value)
+            let fd = (s.pixel(31.5 + h, -63.25) - s.pixel(31.5 - h, -63.25)) / (2.0 * h)
+            assert (a.gradient.x - fd).abs() < 0.001
+        }
+    }
+}
+
+test "degenerate Fractal Noise controls and 8K coordinates are bounded" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let huge = std.f32.from_bits(0x7f7fffff)
+    let s = FractalNoise {
+        seed: 0xffffffff, scale_x: 0.0, scale_y: nan, rotation: huge, offset_x: nan
+        sub_influence: huge, sub_scaling: 0.0, complexity: huge, evolution: -1.0e100
+        cycle_evolution: true, cycle_revolutions: 0, overflow: NoiseOverflow.Clip
+    }
+    let a = s.sample(7680.0, 4320.0)
+    assert a.value >= 0.0 && a.value <= 1.0 && std.f32.is_finite(a.gradient.x)
+    assert s.sample(nan, huge) == s.sample(0.0, 268435456.0)
+    let inf = std.f64.from_bits(0x7ff0000000000000)
+    assert FractalNoise { evolution: inf }.pixel(0.0, 0.0) == FractalNoise {}.pixel(0.0, 0.0)
+}

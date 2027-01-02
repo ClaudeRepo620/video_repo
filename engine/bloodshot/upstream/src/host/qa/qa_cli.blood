@@ -1,0 +1,341 @@
+/// Offline `qa` CLI driver combining WCAG 2.3.1 photosensitivity / picture-health scanning over
+/// rendered image sequences with extended signal-level WAV audio QA. Exposed via `src/cli/qa.blood`.
+namespace bloodshot
+
+priv fn qa_chroma_json(name: str, ch: [f32; 12]) -> str {
+    let s: str = "{\"name\":${std.json.encode(name)},\"bins\":["
+    for i in 0..12 {
+        if i > 0 { s.push(",") }
+        s.push(ff(ch[i].to_f64(), 4u32))
+    }
+    s.push("]}")
+    s
+}
+
+priv struct QaRunResults {
+    pic_rep: Option<PictureQaReport> = .None
+    flash_map: Option<FlashMapReport> = .None
+    flash_trace: Option<FlashTraceReport> = .None
+    strict_peak: Option<StrictPeakReport> = .None
+    sync_rep: Option<SyncReport> = .None
+    seam_json: str = ""
+    seam_text: str = ""
+    join_json: str = ""
+    join_text: str = ""
+    flicker_rep: Option<QaFlickerSummary> = .None
+    aud_rep: Option<AudioQaReport> = .None
+    video_audio: Option<VideoAudioReport> = .None
+    sec_reps: Vec<SectionReport> = []
+    chroma_json: str = ""
+    loop_rep: Option<AudioLoopReport> = .None
+    cue_reps: Vec<QaCueResult> = []
+    stem_reps: Vec<StemReport> = []
+    dialogue_snr: Option<DialogueSnrReport> = .None
+}
+
+/// FFmpeg cannot backpatch RIFF or data lengths on stdout. Only accept the
+/// paired markers, walking padded chunks so a tag inside metadata never matches.
+priv fn streamed_data_size_offset(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 44 || bytes.len() - 8 > std.u32.MAX.to_u64()
+        || !std.bytes.eq(bytes[0..4], b"RIFF") || !std.bytes.eq(bytes[8..12], b"WAVE")
+        || std.bytes.load_u32_le(bytes, 4) != std.u32.MAX {
+        return .None
+    }
+    let pos = 12u64
+    while pos + 8 <= bytes.len() {
+        let size = std.bytes.load_u32_le(bytes, pos + 4)
+        if std.bytes.eq(bytes[pos..pos + 4], b"data") {
+            if size == std.u32.MAX && pos + 8 < bytes.len() { return .Some(pos + 4) }
+            return .None
+        }
+        pos += 8 + size.to_u64() + (size.to_u64() & 1u64)
+    }
+    .None
+}
+
+priv fn qa_run_audio(
+    opts: QaCliOptions, frame_lumas: [f64], pic_fps: f64, frame_starts_ns: [u64], mut out: QaRunResults,
+) needs { std.sys.Fs, Host } fails { Error } {
+    let bytes = try { std.sys.Fs.read(opts.audio_path)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Audio, "failed to read audio file '${opts.audio_path}'")
+    }
+    if streamed_data_size_offset(bytes.view_of()) is .Some(offset) {
+        let end = bytes.len()
+        std.bytes.store_u32_le(mut bytes.items, 4, (end - 8).to_u32())
+        std.bytes.store_u32_le(mut bytes.items, offset, (end - offset - 4).to_u32())
+    }
+    let buf = decode_wav(bytes.view_of())?
+    qa_run_audio_buffer(opts, buf, frame_lumas, pic_fps, frame_starts_ns, mut out)?
+}
+
+priv fn qa_run_audio_buffer(
+    opts: QaCliOptions, buf: audio.Buffer, frame_lumas: [f64], pic_fps: f64, frame_starts_ns: [u64],
+    mut out: QaRunResults,
+) needs { std.sys.Fs, Host } fails { Error } {
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    let sv = buf.samples.view_of()
+    if opts.section_marks.len() > 0 {
+        out.sec_reps = analyze_sections(sv, sr, opts.section_marks.view_of())
+    }
+    if opts.want_chroma {
+        let cs: str = "["
+        if opts.section_marks.len() > 0 {
+            for mi in 0..opts.section_marks.len() {
+                if mi > 0 { cs.push(",") }
+                let m = opts.section_marks[mi]
+                cs.push(qa_chroma_json(m.name, chroma_profile(sv, sr, m.start_s, m.end_s)))
+            }
+        } else {
+            let dur_s = buf.frames().to_f64() / sr.to_f64()
+            cs.push(qa_chroma_json("full", chroma_profile(sv, sr, 0.0, dur_s)))
+        }
+        cs.push("]")
+        out.chroma_json = cs
+    }
+    if opts.want_loop_audio {
+        out.loop_rep = .Some(check_audio_loop_seam(sv, sr))
+    }
+    if opts.spec_out.len() > 0 {
+        qa_write_spectrogram(opts.spec_out, sv, sr)?
+    }
+    if opts.seam_wave_out.len() > 0 {
+        qa_write_seam_waveform(opts.seam_wave_out, sv, sr)?
+    }
+    if opts.cue_specs.len() > 0 {
+        out.cue_reps = qa_analyze_cues(opts.cue_specs.view_of(), frame_lumas, pic_fps, frame_starts_ns, sv, sr)
+    }
+    out.aud_rep = .Some(analyze_audio_qa(buf, AudioGateConfig.default(), opts.acfg))
+}
+
+priv fn qa_run_stems(opts: QaCliOptions) -> Vec<StemReport> needs { std.sys.Fs } fails { Error } {
+    let inputs_v: Vec<StemInput> = Vec.with_capacity(opts.stem_specs.len())
+    let stem_sr: u32 = 0u32
+    let max_f: u64 = 0
+    for si in 0..opts.stem_specs.len() {
+        let (sname, spath) = (opts.stem_specs[si].0.clone(), opts.stem_specs[si].1.clone())
+        let sbuf = read_wav(spath)?
+        let sr = if sbuf.sample_rate == 0u32 { audio.SR } else { sbuf.sample_rate }
+        if stem_sr == 0u32 {
+            stem_sr = sr
+        } else if sr != stem_sr {
+            fail err(ErrorKind.Verify, "stem '$sname' is ${sr} Hz, expected ${stem_sr} Hz")
+        }
+        if sbuf.frames() > max_f { max_f = sbuf.frames() }
+        inputs_v.push(StemInput { name: sname, samples: move sbuf.samples })
+    }
+    let marks_use: Vec<SectionMark> = if opts.section_marks.len() > 0 {
+        opts.section_marks.clone()
+    } else {
+        [SectionMark { name: "full", start_s: 0.0, end_s: max_f.to_f64() / stem_sr.to_f64() }]
+    }
+    analyze_stems(inputs_v.view_of(), stem_sr, marks_use.view_of())
+}
+
+priv fn execute_qa_checks(opts: QaCliOptions) -> (QaRunResults, QaPictureContext)
+    needs { std.sys.Fs, Host } fails { Error } {
+    let out = QaRunResults {}
+    let frame_starts_ns: Vec<u64> = []
+    let frame_lumas: Vec<f64> = []
+    let frame_mads: Vec<f64> = []
+    let pic_fps = opts.fps
+    let pic_duration_s: f64 = 0.0
+    if opts.video_path.len() > 0 || opts.frame_paths.len() > 0 {
+        let ps = if opts.video_path.len() > 0 {
+            scan_qa_video(opts)?
+        } else {
+            scan_qa_frame_paths(opts)?
+        }
+        pic_fps = ps.fps
+        pic_duration_s = ps.duration_s
+        out.pic_rep = .Some(move ps.report)
+        out.flash_map = move ps.flash_map
+        out.flash_trace = move ps.flash_trace
+        out.strict_peak = move ps.strict_peak
+        out.seam_json = move ps.seam_json
+        out.seam_text = move ps.seam_text
+        out.flicker_rep = move ps.flicker
+        frame_starts_ns = move ps.starts_ns
+        frame_lumas = move ps.lumas
+        frame_mads = move ps.mads
+    }
+    if opts.join_pair is .Some((ja, jb)) {
+        let j_out = if opts.want_seam { "" } else { opts.seam_out.clone() }
+        let jr_rep = qa_run_seam_pair(ja, jb, j_out)?
+        out.join_json = qa_seam_json(jr_rep, ja, jb, j_out)
+        out.join_text = qa_seam_summary("join", jr_rep, j_out)
+    }
+    if opts.sync_path.len() > 0 {
+        out.sync_rep = .Some(run_cut_sync_file(
+            opts.sync_path, frame_mads.view_of(), pic_fps, frame_starts_ns.view_of(), opts.sync_window_ms,
+        )?)
+    }
+    if opts.audio_path.len() > 0 {
+        qa_run_audio(opts, frame_lumas.view_of(), pic_fps, frame_starts_ns.view_of(), mut out)?
+    }
+    if opts.stem_specs.len() > 0 {
+        out.stem_reps = qa_run_stems(opts)?
+    }
+    if opts.dialogue_path.len() > 0 {
+        out.dialogue_snr = .Some(run_dialogue_snr_files(opts.dialogue_path, opts.bed_path, opts.snr_opts)?)
+    }
+    let pic_ctx = QaPictureContext {
+        duration_s: pic_duration_s,
+        fps: pic_fps,
+        starts_ns: move frame_starts_ns,
+        lumas: move frame_lumas,
+    }
+    (out, pic_ctx)
+}
+
+priv fn format_qa_json(opts: QaCliOptions, res: QaRunResults, passed: bool, pic_out: str, aud_out: str) -> str {
+    let out: str = "{\"passed\":$passed,\"picture\":$pic_out,\"audio\":$aud_out"
+    if opts.section_marks.len() > 0 && res.aud_rep.is_some() {
+        out.push(",\"sections\":[")
+        for si in 0..res.sec_reps.len() {
+            if si > 0 { out.push(",") }
+            out.push(res.sec_reps[si].to_json())
+        }
+        out.push("]")
+    }
+    if res.stem_reps.len() > 0 {
+        out.push(",\"stems\":[")
+        for si in 0..res.stem_reps.len() {
+            if si > 0 { out.push(",") }
+            out.push(res.stem_reps[si].to_json())
+        }
+        out.push("]")
+    }
+    if opts.want_chroma && res.chroma_json.len() > 0 { out.push(",\"chroma\":${res.chroma_json}") }
+    if res.loop_rep is .Some(lr) { out.push(",\"loop_seam\":${lr.to_json()}") }
+    if res.seam_json.len() > 0 { out.push(",\"seam\":${res.seam_json}") }
+    if res.join_json.len() > 0 { out.push(",\"join\":${res.join_json}") }
+    if res.flicker_rep is .Some(fr) { out.push(",\"flicker\":${qa_flicker_json(fr)}") }
+    if opts.spec_out.len() > 0 { out.push(",\"spec_out\":${std.json.encode(opts.spec_out)}") }
+    if opts.seam_wave_out.len() > 0 { out.push(",\"seam_wave_out\":${std.json.encode(opts.seam_wave_out)}") }
+    if opts.cue_specs.len() > 0 { out.push(",\"cues\":${qa_cues_json(res.cue_reps.view_of())}") }
+    if res.flash_map is .Some(fm) { out.push(",\"flash_map\":${flash_map_json(fm)}") }
+    if res.flash_trace is .Some(ft) { out.push(",\"flash_trace\":${flash_trace_json(ft)}") }
+    if res.strict_peak is .Some(sp) { out.push(",\"strict_peak\":${strict_peak_json(sp)}") }
+    if res.sync_rep is .Some(sr) { out.push(",\"sync\":${sync_report_json(sr)}") }
+    if res.dialogue_snr is .Some(ds) { out.push(",\"dialogue_snr\":${dialogue_snr_json(ds)}") }
+    if res.video_audio is .Some(va) { out.push(",\"video_audio\":${video_audio_json(va)}") }
+    out.push("}\n")
+    out
+}
+
+priv fn write_qa_text(
+    opts: QaCliOptions, res: QaRunResults, pic_out: str, aud_out: str,
+) needs { std.sys.Stdio } fails { Error } {
+    if pic_out.len() > 0 { measure_stdout("$pic_out\n")? }
+    if aud_out.len() > 0 { measure_stdout("$aud_out\n")? }
+    if res.seam_text.len() > 0 { measure_stdout("${res.seam_text}\n")? }
+    if res.join_text.len() > 0 { measure_stdout("${res.join_text}\n")? }
+    if res.flicker_rep is .Some(fr) { measure_stdout("${qa_flicker_summary(fr)}\n")? }
+    if opts.spec_out.len() > 0 { measure_stdout("spec_out: ${opts.spec_out}\n")? }
+    if opts.seam_wave_out.len() > 0 { measure_stdout("seam_wave_out: ${opts.seam_wave_out}\n")? }
+    for ci in 0..res.cue_reps.len() {
+        measure_stdout("${qa_cue_summary(res.cue_reps[ci])}\n")?
+    }
+    for si in 0..res.sec_reps.len() {
+        let r = res.sec_reps[si]
+        let lufs = ff(r.integrated_lufs.to_f64(), 2u32)
+        let rms = ff(r.rms_dbfs.to_f64(), 2u32)
+        measure_stdout("section ${r.name} [${r.start_s}..${r.end_s}s]: LUFS=$lufs rms=${rms}dBFS clicks=${r.click_count}\n")?
+    }
+    for si in 0..res.stem_reps.len() {
+        measure_stdout("stem ${res.stem_reps[si].name}: ${res.stem_reps[si].to_json()}\n")?
+    }
+    if opts.want_chroma && res.chroma_json.len() > 0 { measure_stdout("chroma: ${res.chroma_json}\n")? }
+    if res.loop_rep is .Some(lr) { measure_stdout("loop_seam: ${lr.to_json()}\n")? }
+    if res.flash_map is .Some(fm) { measure_stdout("${flash_map_summary(fm)}\n")? }
+    if res.flash_trace is .Some(ft) { measure_stdout("${flash_trace_summary(ft)}\n")? }
+    if res.strict_peak is .Some(sp) { measure_stdout("${strict_peak_summary(sp)}\n")? }
+    if res.sync_rep is .Some(sr) { measure_stdout("${sync_report_summary(sr)}\n")? }
+    if res.dialogue_snr is .Some(ds) { measure_stdout("${dialogue_snr_summary(ds)}\n")? }
+    if res.video_audio is .Some(va) { measure_stdout("${video_audio_summary(va)}\n")? }
+}
+
+priv fn emit_qa_results(opts: QaCliOptions, run: QaRunResults) -> u8
+    needs { std.sys.Stdio } fails { Error } {
+    let (pic_ok, pic_out) = match run.pic_rep {
+        .Some(p) => (p.passed, if opts.as_json { p.to_json() } else { p.summary() })
+        .None => (true, if opts.as_json { "null" } else { "" })
+    }
+    let (aud_ok, aud_out) = match run.aud_rep {
+        .Some(a) => (a.passed, if opts.as_json { a.to_json() } else { a.summary() })
+        .None => (true, if opts.as_json { "null" } else { "" })
+    }
+    let loop_ok = match run.loop_rep { .Some(lr) => lr.ok, .None => true }
+    let flicker_ok = match run.flicker_rep { .Some(fr) => flicker_passed(fr), .None => true }
+    let snr_ok = match run.dialogue_snr { .Some(ds) => ds.passed, .None => true }
+    let peak_ok = match run.strict_peak { .Some(sp) => sp.passed, .None => true }
+    let video_audio_ok = match run.video_audio { .Some(va) => va.passed, .None => true }
+    let passed = pic_ok && aud_ok && loop_ok && flicker_ok && snr_ok && peak_ok && video_audio_ok
+    if opts.as_json {
+        measure_stdout(format_qa_json(opts, run, passed, pic_out, aud_out))?
+    } else {
+        write_qa_text(opts, run, pic_out, aud_out)?
+    }
+    if passed { 0u8 } else { 1u8 }
+}
+
+priv fn finish_qa_exit(res: Result<u8, Error>) -> u8 needs { std.sys.Stdio } {
+    match res {
+        Result.Ok(code) => code
+        Result.Err(e) => {
+            std.sys.Stdio.eprintln("qa: ${e.detail}")
+            if e.kind == ErrorKind.Cli { 2u8 } else { 1u8 }
+        }
+    }
+}
+
+priv fn run_qa_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, Host } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(qa_usage_text())
+        return 2u8
+    }
+    let res: Result<u8, Error> = try {
+        let .Some(opts) = parse_qa_args(args)? else {
+            measure_stdout(qa_usage_text())?
+            return 0u8
+        }
+        validate_qa_options(mut opts)?
+        if opts.check_audio {
+            fail err(ErrorKind.Host, "--check-audio requires run_qa_cli_args (Process and Env capabilities)")
+        }
+        let (run, _) = execute_qa_checks(opts)?
+        Result.Ok(emit_qa_results(opts, run)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    finish_qa_exit(res)
+}
+
+/// Entry point invoked by `src/cli/qa.blood`.
+pub fn run_qa_cli() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } {
+    run_qa_cli_args(std.os.args())
+}
+
+/// Entry point invoked by `src/cli/bloodshot.blood` with pre-sliced arguments.
+pub fn run_qa_cli_args(args: Vec<str>) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, Host } {
+    if args.len() == 0 {
+        std.sys.Stdio.eprintln(qa_usage_text())
+        return 2u8
+    }
+    let res: Result<u8, Error> = try {
+        let .Some(opts) = parse_qa_args(args)? else {
+            measure_stdout(qa_usage_text())?
+            return 0u8
+        }
+        validate_qa_options(mut opts)?
+        let (run, pic_ctx) = execute_qa_checks(opts)?
+        if opts.check_audio {
+            apply_video_audio_check(opts, pic_ctx, mut run)?
+        }
+        Result.Ok(emit_qa_results(opts, run)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    finish_qa_exit(res)
+}

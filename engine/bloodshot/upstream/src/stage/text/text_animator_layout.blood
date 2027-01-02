@@ -1,0 +1,295 @@
+/// Rest layout for text animators. Build once, off the frame path: `SfText` supplies baseline
+/// and leading, CoreText supplies the actual kerned edges. The safety margin used to size a
+/// text box never stretches the line. Indices stay in source order, even in an RTL line.
+namespace bloodshot
+
+/// One extended grapheme, addressed by its UTF-8 byte range in the original paragraph.
+/// `x, y` are its left edge and baseline in points. Spaces have no word or non-space rank.
+@derive(Copy)
+pub struct TextCluster {
+    pub at: u64
+    pub len: u64
+    pub x: f32
+    pub y: f32
+    pub advance: f32
+    pub line: u64
+    pub word: u64
+    pub non_space: u64
+    pub space: bool
+    pub rtl: bool
+}
+
+/// Face-resolved, baseline-local outline triangle. The native bridge uses the same 32-byte
+/// record; flags are the internal edges for `ui.engine.tri_solid`'s top-left coverage rule.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct TextInkTri {
+    pub ax: f32
+    pub ay: f32
+    pub bx: f32
+    pub by: f32
+    pub cx: f32
+    pub cy: f32
+    pub cluster: u32
+    pub flags: u32
+}
+
+/// Exact tight ink bounds (y-down: negative `it` is above the baseline, positive `ib` is below).
+@derive(Copy, Eq)
+pub struct GlyphInkBounds {
+    pub il: f32
+    pub ir: f32
+    pub it: f32
+    pub ib: f32
+}
+
+priv fn triangles_ink_bounds(tris: [TextInkTri]) -> GlyphInkBounds {
+    if tris.len == 0 { return GlyphInkBounds { il: 0.0, ir: 0.0, it: 0.0, ib: 0.0 } }
+    let t0 = tris[0]
+    let il = std.f32.min(t0.ax, std.f32.min(t0.bx, t0.cx))
+    let ir = std.f32.max(t0.ax, std.f32.max(t0.bx, t0.cx))
+    let it = std.f32.min(t0.ay, std.f32.min(t0.by, t0.cy))
+    let ib = std.f32.max(t0.ay, std.f32.max(t0.by, t0.cy))
+    for k in 1..tris.len {
+        let t = tris[k]
+        il = std.f32.min(il, std.f32.min(t.ax, std.f32.min(t.bx, t.cx)))
+        ir = std.f32.max(ir, std.f32.max(t.ax, std.f32.max(t.bx, t.cx)))
+        it = std.f32.min(it, std.f32.min(t.ay, std.f32.min(t.by, t.cy)))
+        ib = std.f32.max(ib, std.f32.max(t.ay, std.f32.max(t.by, t.cy)))
+    }
+    GlyphInkBounds { il, ir, it, ib }
+}
+
+/// Shaped input to `weight`, `animate_into` and `Stage.animated_text`. No source string or
+/// native handles needed for drawing. A non-drawable paragraph can still be evaluated.
+pub struct TextAnimatorLayout {
+    pub style: TypeStyle
+    pub clusters: Vec<TextCluster>
+    pub non_spaces: u64 = 0
+    pub words: u64 = 0
+    pub lines: u64 = 0
+    pub triangles: Vec<TextInkTri> = []
+    pub draw_error: Option<TextAnimatorError> = .None
+}
+
+/// Returns the baseline-local outline triangles belonging to `cluster` (empty for spaces or
+/// out-of-range indices). Triangles in a shaped layout are sorted by logical cluster index.
+pub fn TextAnimatorLayout.cluster_triangles(l: TextAnimatorLayout, cluster: u64) -> [TextInkTri] {
+    let n = l.triangles.len()
+    if cluster >= l.clusters.len() || n == 0 { return l.triangles[0..0] }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.triangles[mid].cluster.to_u64() < cluster { lo = mid + 1 } else { hi = mid }
+    }
+    let end = lo
+    while end < n && l.triangles[end].cluster.to_u64() == cluster { end += 1 }
+    l.triangles[lo..end]
+}
+
+/// Exact ink bounds of `cluster` in cluster-local baseline coordinates, or `.None` if uninked.
+pub fn TextAnimatorLayout.cluster_ink_bounds(l: TextAnimatorLayout, cluster: u64) -> Option<GlyphInkBounds> {
+    let tris = l.cluster_triangles(cluster)
+    if tris.len == 0 { .None } else { .Some(triangles_ink_bounds(tris)) }
+}
+
+/// Exact ink bounds across the entire layout in paragraph coordinates, or `.None` if uninked.
+pub fn TextAnimatorLayout.ink_bounds(l: TextAnimatorLayout) -> Option<GlyphInkBounds> {
+    let has = false
+    let il: f32 = 0.0
+    let ir: f32 = 0.0
+    let it: f32 = 0.0
+    let ib: f32 = 0.0
+    for i in 0..l.clusters.len() {
+        let tris = l.cluster_triangles(i)
+        if tris.len == 0 { continue }
+        let c = l.clusters[i]
+        let b = triangles_ink_bounds(tris)
+        if !has {
+            il = c.x + b.il
+            ir = c.x + b.ir
+            it = c.y + b.it
+            ib = c.y + b.ib
+            has = true
+        } else {
+            il = std.f32.min(il, c.x + b.il)
+            ir = std.f32.max(ir, c.x + b.ir)
+            it = std.f32.min(it, c.y + b.it)
+            ib = std.f32.max(ib, c.y + b.ib)
+        }
+    }
+    if has { .Some(GlyphInkBounds { il, ir, it, ib }) } else { .None }
+}
+
+@derive(Copy, Eq, Show)
+pub enum TextAnimatorError {
+    InvalidMetrics
+    MissingOffsets
+    ShortBuffer
+    SelectorCount
+    InvalidProperty
+    MissingOutline
+    TriangleBudget
+}
+
+/// Pass the paragraph's actual grapheme boundaries to CoreText in its native UTF-16 units.
+/// A single shape supplies both carets (including RTL endpoints) and the drawable mesh.
+priv fn animator_line(
+    mut layout: TextAnimatorLayout, text: str, from: u64, to: u64, y: f32, mut mesh: [TextInkTri],
+) needs { TextHost } fails { TextAnimatorError } {
+    if from == to { return }
+    let line = text[from..to]
+    if line.len > 1048576 { fail TextAnimatorError.MissingOffsets }
+    let style = layout.style
+    let base = layout.clusters.len()
+    let at: u64 = 0
+    let in_word = false
+    let bounds: Vec<u32> = [0u32]
+    let units: u32 = 0u32
+    while at < line.len {
+        let end = line.next_grapheme(at)
+        let space = std.text.is_whitespace(line.decode_char(at).c)
+        let i = at
+        while i < end {
+            let bytes = std.text.scalar_len(line.byte(i))
+            units += if bytes == 4 { 2u32 } else { 1u32 }
+            i += bytes
+        }
+        bounds.push(units)
+        if !space && !in_word { layout.words += 1 }
+        in_word = !space
+        layout.clusters.push(TextCluster {
+            at: from + at, len: end - at, x: 0.0, y, advance: 0.0,
+            line: layout.lines, word: if space { 0 } else { layout.words - 1 },
+            non_space: layout.non_spaces, space, rtl: false,
+        })
+        if !space { layout.non_spaces += 1 }
+        at = end
+    }
+    provide { Arena } {
+        let edges = std.slice.new<f32>((bounds.len() - 1) * 2, 0.0)
+        let result = TextHost.text_anim_line(line, face_set_pt(style.size_pt), style.face.to_u32(), bounds, mut edges, mut mesh)
+        if result == 0 { fail TextAnimatorError.MissingOffsets }
+        let gap: f32 = 0.0
+        for k in 0..(bounds.len() - 1) {
+            let left = edges[2 * k]
+            let right = edges[2 * k + 1]
+            let rtl = right < left
+            let c = layout.clusters[base + k]
+            layout.clusters[base + k] = TextCluster {
+                x: std.f32.min(left, right) + gap, advance: (right - left).abs(), rtl, ..c
+            }
+            gap += if rtl { 0.0 - style.tracking_pt() } else { style.tracking_pt() }
+        }
+        if layout.draw_error is .Some(_) { return }
+        if result == 0xffffffffffffffff {
+            layout.draw_error = .Some(TextAnimatorError.MissingOutline)
+        } else if result - 1 + layout.triangles.len() > mesh.len {
+            layout.draw_error = .Some(TextAnimatorError.TriangleBudget)
+        } else {
+            layout.triangles.reserve(result - 1)
+            for k in 0..(result - 1) {
+                let tri = mesh[k]
+                layout.triangles.push(TextInkTri { cluster: base.to_u32() + tri.cluster, ..tri })
+            }
+        }
+    }
+}
+
+/// Split at explicit line breaks (CRLF is one). Empty lines consume a line rank and a line
+/// height, not a character. Words are runs separated by Unicode whitespace. A failed measure
+/// never substitutes guessed glyph widths. The native size bucket tops out at 65535/64 pt.
+pub fn SfText.animator_layout(m: SfText, text: str, style: TypeStyle) -> TextAnimatorLayout
+    needs { TextHost } fails { TextAnimatorError } {
+    m.animator_layout_bounded(text, style, bloodshot.gpu.GPU_MAX_TRIS)?
+}
+
+// Maximum outline scratch for the native project-layer upload (PROJECT_MAX_TRIS).
+pub const TEXT_MESH_MAX_TRIS: u64 = 32768
+
+pub fn SfText.animator_layout_bounded(m: SfText, text: str, style: TypeStyle, cap: u64) -> TextAnimatorLayout
+    needs { TextHost } fails { TextAnimatorError } {
+    if cap > TEXT_MESH_MAX_TRIS { fail TextAnimatorError.TriangleBudget }
+    if !(style.size_pt > 0.0 && style.size_pt <= 1023.984375 && m.line > 0.0 && m.line <= 1024.0
+        && m.ascent >= 0.0 && m.ascent <= 1024.0 && style.tracking_em.abs() <= 1024.0) {
+        fail TextAnimatorError.InvalidMetrics
+    }
+    let layout = TextAnimatorLayout { style, clusters: [] }
+    if text.len == 0 { return layout }
+    if style.face >= ui.FACE_USER && !face_registered(style.face) { fail TextAnimatorError.InvalidMetrics }
+    layout.clusters.reserve(text.grapheme_count())
+    provide { Arena } {
+        let zero = TextInkTri { ax: 0.0, ay: 0.0, bx: 0.0, by: 0.0, cx: 0.0, cy: 0.0, cluster: 0u32, flags: 0u32 }
+        let mesh = std.slice.new<TextInkTri>(cap, zero)
+        let from: u64 = 0
+        let at: u64 = 0
+        while at <= text.len {
+            let cp = if at == text.len { 10u32 } else { text.scalar_at(at) }
+            if cp == 10u32 || cp == 13u32 || cp == 0x2028u32 || cp == 0x2029u32 {
+                let y = (m.ascent + layout.lines.to_f32() * m.line) * style.size_pt
+                animator_line(mut layout, text, from, at, y, mut mesh)?
+                layout.lines += 1
+                if at == text.len { break }
+                at = text.next_grapheme(at)
+                from = at
+            } else {
+                at += std.text.scalar_len(text.byte(at))
+            }
+        }
+    }
+    // CoreText enumerates runs in visual order. Stream their ink in logical cluster order
+    // with one pose at a time, even for descending or mixed-direction runs.
+    for i in 1..layout.triangles.len() {
+        if layout.triangles[i].cluster < layout.triangles[i - 1].cluster {
+            layout.triangles.sort_by { a: TextInkTri, b: TextInkTri =>
+                if a.cluster < b.cluster { Ordering.Less } else if a.cluster > b.cluster { Ordering.Greater }
+                else { Ordering.Equal }
+            }
+            break
+        }
+    }
+    layout
+}
+
+test "bloodshot.textanim: kerned edges, SF baseline and static tracking are measured once" {
+    provide { TextHost } {
+        let m = SfText { line: 1.5, ascent: 0.75 }
+        let style = TypeStyle { size_pt: 40.0, tracking_em: 0.05 }
+        let l = m.animator_layout("AV b\r\n\nTo", style)?
+        let edges = exact_char_offsets("AV b", 40.0, ui.FACE_REGULAR)
+        assert l.clusters.len() == 6 && l.words == 3 && l.lines == 3 && l.non_spaces == 5
+        assert l.clusters[0].x == 0.0 && l.clusters[0].y == 30.0
+        assert l.clusters[0].advance == edges[1]
+        assert l.clusters[1].x == edges[1] + 2.0 && l.clusters[3].x == edges[3] + 6.0
+        assert l.clusters[4].at == 7 && l.clusters[4].x == 0.0 && l.clusters[4].y == 150.0
+        assert l.clusters[4].line == 2 && l.clusters[4].word == 2
+    }
+}
+
+test "bloodshot.textanim: combining marks and ZWJ emoji do not get separate transforms" {
+    provide { TextHost } {
+        let s = "e\u{0301}👨‍👩‍👧b"
+        let m = SfText {}
+        let l = m.animator_layout(s, TypeStyle { size_pt: 24.0 })?
+        let edges = exact_char_offsets(s, 24.0, ui.FACE_REGULAR)
+        assert l.clusters.len() == 3
+        assert l.clusters[0].at == 0 && l.clusters[0].len == 3
+        assert l.clusters[1].at == 3 && l.clusters[1].len == 18
+        assert l.clusters[1].x == edges[2] && l.clusters[2].x == edges[7]
+        assert l.clusters[2].at == 21 && l.clusters[2].len == 1
+    }
+}
+
+test "bloodshot.textanim: Hebrew source order walks backward over the measured line" {
+    provide { TextHost } {
+        let s = "אבג"
+        let m = SfText {}
+        let l = m.animator_layout(s, TypeStyle { size_pt: 24.0 })?
+        let edges = exact_char_offsets(s, 24.0, ui.FACE_REGULAR)
+        assert l.clusters.len() == 3 && l.clusters[2].at == 4
+        assert l.clusters[0].rtl && l.clusters[1].rtl && l.clusters[2].rtl
+        assert l.clusters[0].x == edges[1] && l.clusters[1].x == edges[2]
+        assert l.clusters[2].x == 0.0 && l.clusters[0].x > l.clusters[1].x
+        assert (l.clusters[0].x + l.clusters[0].advance - edges[3]).abs() < 0.001
+    }
+}

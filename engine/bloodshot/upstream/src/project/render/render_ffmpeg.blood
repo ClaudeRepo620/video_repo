@@ -1,0 +1,640 @@
+/// Project FFmpeg rendering: frame-grid analysis, filter graph assembly, and output encoding.
+///
+/// Handles chroma selection, quantized FFV1 checks, video filter graph assembly, and render execution.
+namespace bloodshot
+
+priv fn proj_rf_rat_mul_o(a: Rational, b: Rational) -> Option<Rational> {
+    try { .Some(rat_mul(a, b)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_div_o(a: Rational, b: Rational) -> Option<Rational> {
+    try { .Some(rat_div(a, b)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_new_o(n: i64, d: i64) -> Option<Rational> {
+    try { .Some(rat_new(n, d)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_parse(s: str) -> Option<Rational> {
+    try { .Some(rat_from_str(s)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_rat_limit_o(a: Rational, max_den: i64) -> Option<Rational> {
+    try { .Some(rat_limit_denominator(a, max_den)?) } catch { RationalError { .. } => .None }
+}
+
+priv fn proj_rf_size(doc: PJson) -> (i64, i64) fails { ProjError } {
+    let size_v = pjson_get(doc, "size") ?? PJson.Null
+    let .Arr(items) = size_v else {
+        fail proj_problem("invalid", "size", "expected [width,height]")
+    }
+    if items.len() != 2 { fail proj_problem("invalid", "size", "expected [width,height]") }
+    (proj_scene_rect_comp(items[0], 0), proj_scene_rect_comp(items[1], 0))
+}
+
+priv fn proj_rf_num_str(v: PJson) -> str fails { ProjError } {
+    match v {
+        .Int(n) => "${n}",
+        .Float(x) => proj_py_float(x)?,
+        .BigInt(s) => s.clone(),
+        _ => "",
+    }
+}
+
+priv fn proj_rf_sub_int_str(x: i64, v: PJson) -> str fails { ProjError } {
+    match v {
+        .Int(n) => "${x - n}",
+        .Float(f) => {
+            let r = x.to_f64() - f
+            proj_py_float(r)?
+        }
+        _ => "",
+    }
+}
+
+priv fn proj_rf_align_fields(aligned: Option<PJson>) -> (bool, PJson, PJson, PJson, PJson) {
+    if aligned is .Some(v) {
+        if v is .Arr(items) && items.len() == 4 {
+            return (true, pjson_clone(items[0]), pjson_clone(items[1]),
+                    pjson_clone(items[2]), pjson_clone(items[3]))
+        }
+    }
+    (false, PJson.Null, PJson.Null, PJson.Null, PJson.Null)
+}
+
+priv fn proj_rf_rect_is_full(clip: PJson, width: i64, height: i64) -> bool {
+    if pjson_get(clip, "rect") is .Some(rv) {
+        if rv is .Arr(items) && items.len() == 4 {
+            return pjson_eq_py(items[0], PJson.Int(0)) && pjson_eq_py(items[1], PJson.Int(0))
+                && pjson_eq_py(items[2], PJson.Int(width)) && pjson_eq_py(items[3], PJson.Int(height))
+        }
+        return false
+    }
+    true
+}
+
+/// Exact `render._chroma`: decide full versus 4:2:0 chroma once per project.
+priv fn proj_rf_chroma(project: PJson, media: [ProjMediaMetadata]) -> str fails { ProjError } {
+    let (width, height) = proj_rf_size(project)?
+    let clips = proj_rf_clips(project)
+    for i in 0..clips.len() {
+        let clip = clips[i]
+        let mi = proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0
+        let item = media[mi]
+        if !item.video || !pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            || !pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1)) { continue }
+        let rc = proj_scene_rect_i64(clip, width, height)
+        let x = rc[0]
+        let y = rc[1]
+        let w = rc[2]
+        let h = rc[3]
+        let odd = ((x | y | w | h) & 1) != 0
+        let (aw, ah) = media_display_aspect(item)
+        let aspect = aw * h != ah * w
+        let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
+        if odd || aspect || aligned is .Some(_) { return "444" }
+    }
+    "420"
+}
+
+/// Convert non-BT.709 or full-range inputs to limited-range BT.709 during `scale`,
+/// leaving already-limited-range BT.709 clips untouched.
+priv fn scale_bt709_suffix(item: ProjMediaMetadata) -> str {
+    let pix = pjson_get_str(item.json, "pixel_format") ?? ""
+    let full_pix = pix.starts_with("yuvj")
+    if item.color_space == "bt709" && item.color_range == "tv" && !full_pix { return "" }
+    let in_mat = match item.color_space {
+        "bt709" => "bt709",
+        "smpte170m" | "bt470bg" => "bt601",
+        "fcc" => "fcc",
+        "smpte240m" => "smpte240m",
+        "bt2020nc" | "bt2020c" => "bt2020",
+        _ => "auto",
+    }
+    let in_rng = if item.color_range == "pc" || full_pix { "pc" }
+        else if item.color_range == "tv" { "tv" }
+        else { "auto" }
+    ":in_color_matrix=${in_mat}:in_range=${in_rng}:out_color_matrix=bt709:out_range=tv"
+}
+
+priv fn colorspace_primaries(raw: str) -> str {
+    match raw {
+        "bt709" | "bt470m" | "bt470bg" | "smpte170m" | "smpte240m" | "film"
+        | "bt2020" | "smpte428" | "smpte431" | "smpte432" | "jedec-p22" | "ebu3213" => raw.clone(),
+        _ => "bt709",
+    }
+}
+
+/// Normalize a video source's `color_transfer` tag for BT.709 SDR rendering, rejecting
+/// unsupported HDR/log transfers instead of silently relabeling them as BT.709.
+priv fn bt709_input_transfer(item: ProjMediaMetadata) -> str fails { ProjError } {
+    if item.still || !item.video { return "bt709" }
+    match item.color_transfer {
+        "" | "unknown" | "unspecified" | "bt709" | "smpte170m"
+        | "bt2020-10" | "bt2020-12" => "bt709",
+        "iec61966-2-1" | "srgb" => "iec61966-2-1",
+        "gamma22" | "bt470m" => "gamma22",
+        "gamma28" | "bt470bg" => "gamma28",
+        "smpte240m" => "smpte240m",
+        "linear" => "linear",
+        "iec61966-2-4" | "xvycc" => "iec61966-2-4",
+        _ => fail proj_problem(
+            "unsupported_color_transfer",
+            item.id,
+            "unsupported color_transfer '${item.color_transfer}' for BT.709 render; convert or tone-map to BT.709 first",
+        ),
+    }
+}
+
+/// Build an FFmpeg `colorspace` filter converting supported non-BT.709 SDR transfers
+/// and primaries to BT.709 after `scale_bt709_suffix` normalizes matrix and range.
+/// Returns `""` only when both transfer and primaries are already BT.709-compatible.
+priv fn bt709_transfer_filter(item: ProjMediaMetadata) -> str fails { ProjError } {
+    if item.still { return "" }
+    let itrc = bt709_input_transfer(item)?
+    let iprim = colorspace_primaries(item.color_primaries)
+    if itrc == "bt709" && iprim == "bt709" { return "" }
+    "colorspace=all=bt709:range=tv:ispace=bt709:irange=tv:iprimaries=${iprim}:itrc=${itrc}"
+}
+
+/// Integer pixel rect covered by the native engine's float32 fitted quad under
+/// the GPU top-left pixel-center rule (pixel `p` covered iff `e0 <= p + 0.5 < e1`).
+priv fn fitted_pixel_rect(clip: PJson, item: ProjMediaMetadata, size_w: i64, size_h: i64)
+    -> Option<PJson> {
+    let fit = pjson_get_str(clip, "fit") ?? "contain"
+    if fit == "stretch" { return .None }
+    let (sw, sh) = media_display_aspect(item)
+    if sw <= 0 || sh <= 0 { return .None }
+    let rc = proj_scene_rect_i64(clip, size_w, size_h)
+    let a = rc[2].to_f64() / sw.to_f64()
+    let b = rc[3].to_f64() / sh.to_f64()
+    let s = if fit == "contain" { if a < b { a } else { b } } else { if a > b { a } else { b } }
+    let dw = sw.to_f64() * s
+    let dh = sh.to_f64() * s
+    let fx = (rc[0].to_f64() + (rc[2].to_f64() - dw) / 2.0).to_f32()
+    let fy = (rc[1].to_f64() + (rc[3].to_f64() - dh) / 2.0).to_f32()
+    let dw32 = dw.to_f32()
+    let dh32 = dh.to_f32()
+    let x0 = std.f64.ceil(fx.to_f64() - 0.5).to_i64()
+    let x1 = std.f64.ceil((fx + dw32).to_f64() - 0.5).to_i64()
+    let y0 = std.f64.ceil(fy.to_f64() - 0.5).to_i64()
+    let y1 = std.f64.ceil((fy + dh32).to_f64() - 0.5).to_i64()
+    if fit == "cover" {
+        if x0 > rc[0] { x0 = rc[0] }
+        if x1 < rc[0] + rc[2] { x1 = rc[0] + rc[2] }
+        if y0 > rc[1] { y0 = rc[1] }
+        if y1 < rc[1] + rc[3] { y1 = rc[1] + rc[3] }
+    } else {
+        if x0 < rc[0] { x0 = rc[0] }
+        if x1 > rc[0] + rc[2] { x1 = rc[0] + rc[2] }
+        if y0 < rc[1] { y0 = rc[1] }
+        if y1 > rc[1] + rc[3] { y1 = rc[1] + rc[3] }
+    }
+    let pw = if x1 - x0 < 1 { 1 } else { x1 - x0 }
+    let ph = if y1 - y0 < 1 { 1 } else { y1 - y0 }
+    .Some(PJson.Arr([PJson.Int(x0), PJson.Int(y0), PJson.Int(pw), PJson.Int(ph)]))
+}
+
+priv struct ProjRfVideoSpec {
+    rate: Rational
+    speed: Rational
+    source: Rational
+    bias: Rational
+    offset: i64
+    length: i64
+    size_w: i64
+    size_h: i64
+    direct: bool
+    color_suffix: str
+    transfer_filter: str
+    has_alpha: bool
+    pad_index: i64
+}
+
+/// Exact `render._video`: per-picture filter chain and optional overlay, or a direct base.
+priv fn proj_rf_video(clip: PJson, spec: ProjRfVideoSpec, chroma: str,
+    aligned: Option<PJson>, rounding: str) -> (str, Option<str>) fails { ProjError } {
+    let .Some(speed_rate) = proj_rf_rat_div_o(spec.speed, spec.rate) else {
+        fail proj_failed("rational overflow")
+    }
+    let g = gcd_u64(spec.rate.num.unsigned_abs(), speed_rate.den.unsigned_abs())
+    let lcm = ((spec.rate.num.unsigned_abs() / g) * speed_rate.den.unsigned_abs()).to_i64()
+    let per = 1_000_000_000 / lcm
+    let ticks0 = lcm * (if per < 1 { 1 } else { per })
+    let ticks = if ticks0 > 2_147_483_647 { 1_000_000_000 } else { ticks0 }
+    let .Some(source_ticks) = proj_rf_rat_mul_o(spec.source, rat_from_i64(ticks)) else {
+        fail proj_failed("rational overflow")
+    }
+    let bias_i: i64 = if rat_gt(spec.bias, rat_zero()) {
+        let .Some(bias_ticks) = proj_rf_rat_mul_o(spec.bias, rat_from_i64(ticks)) else {
+            fail proj_failed("rational overflow")
+        }
+        rat_ceil(bias_ticks) + 1
+    } else { 0 }
+    let rounded = rat_round(source_ticks) + bias_i
+    let filters: Vec<str> = []
+    filters.push("settb=1/${ticks}")
+    filters.push("setpts=round((PTS-${rounded})*${spec.speed.den}/${spec.speed.num})")
+    filters.push("fps=${rat_to_str(spec.rate)}:round=${rounding}")
+    filters.push("trim=start_pts=0:end_pts=${spec.length}")
+    filters.push("setpts=PTS+${spec.offset}")
+    let rc = proj_scene_rect_i64(clip, spec.size_w, spec.size_h)
+    let x_i = rc[0]
+    let y_i = rc[1]
+    let w_i = rc[2]
+    let h_i = rc[3]
+    let fit = pjson_get_str(clip, "fit") ?? "contain"
+    let (has_aligned, left_v, top_v, dw_v, dh_v) = proj_rf_align_fields(aligned)
+    let left_s = if has_aligned { proj_rf_num_str(pjson_clone(left_v))? } else { "${x_i}" }
+    let top_s = if has_aligned { proj_rf_num_str(pjson_clone(top_v))? } else { "${y_i}" }
+    let dw_s = if has_aligned { proj_rf_num_str(pjson_clone(dw_v))? } else { "${w_i}" }
+    let dh_s = if has_aligned { proj_rf_num_str(pjson_clone(dh_v))? } else { "${h_i}" }
+    let ox_s = if has_aligned && fit != "cover" { left_s.clone() } else { "${x_i}" }
+    let oy_s = if has_aligned && fit != "cover" { top_s.clone() } else { "${y_i}" }
+    let ow_s = if has_aligned && fit != "cover" { dw_s.clone() } else { "${w_i}" }
+    let oh_s = if has_aligned && fit != "cover" { dh_s.clone() } else { "${h_i}" }
+    let scale = "scale=${dw_s}:${dh_s}:reset_sar=1"
+    let scale_out = scale.clone()
+    if !has_aligned && fit != "stretch" {
+        let aspect = if fit == "cover" { "increase" } else { "decrease" }
+        scale_out = "${scale}:force_original_aspect_ratio=${aspect}"
+    }
+    if spec.color_suffix.len() > 0 {
+        scale_out = "${scale_out}${spec.color_suffix}"
+    }
+    filters.push(scale_out)
+    let need_even = chroma == "444" && (has_aligned || fit == "stretch")
+    if spec.transfer_filter.len() > 0 && !spec.has_alpha {
+        if need_even {
+            filters.push("format=yuv444p|yuv444p10le|yuv444p12le,pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${dw_s}:${dh_s}:0:0:exact=1")
+        } else {
+            filters.push(spec.transfer_filter.clone())
+        }
+    }
+    if fit == "cover" {
+        let origin = ""
+        if has_aligned {
+            let dx = proj_rf_sub_int_str(x_i, pjson_clone(left_v))?
+            let dy = proj_rf_sub_int_str(y_i, pjson_clone(top_v))?
+            origin = ":${dx}:${dy}"
+        }
+        filters.push("crop=${w_i}:${h_i}${origin}:exact=1")
+    }
+    if spec.direct {
+        if fit == "contain" {
+            filters.push("crop@full_canvas=${ow_s}:${oh_s}:exact=1")
+        }
+        // Bound trailing pad frames so a zero-frame decoder EOF cannot spin `tpad` indefinitely.
+        let stop_pad = if spec.length >= 2_147_483_646 { 2_147_483_647 } else { spec.length + 1 }
+        proj_rf_push_strs(mut filters, [
+            "format=yuv420p",
+            "setparams=field_mode=prog:color_primaries=unknown:color_trc=unknown:chroma_location=unknown",
+            "tpad=start=1:stop=${stop_pad}", "setpts='max(PTS-1,0)'",
+            "fps=${rat_to_str(spec.rate)}", "trim=end_frame=${spec.length}",
+        ])
+        return (proj_rf_join(filters.view_of(), ","), .None)
+    }
+    if spec.transfer_filter.len() > 0 && spec.has_alpha {
+        let t = spec.pad_index
+        let cw = if fit == "cover" { "${w_i}" } else { dw_s.clone() }
+        let ch = if fit == "cover" { "${h_i}" } else { dh_s.clone() }
+        let cs = if need_even {
+            "pad=ceil(iw/2)*2:ceil(ih/2)*2,${spec.transfer_filter},crop=${cw}:${ch}:0:0:exact=1"
+        } else {
+            spec.transfer_filter.clone()
+        }
+        filters.push("format=yuva${chroma}p,split[csc${t}][csa${t}];[csc${t}]format=yuv${chroma}p,${cs}[csy${t}];[csa${t}]alphaextract[csm${t}];[csy${t}][csm${t}]alphamerge,format=yuva${chroma}p")
+    } else {
+        filters.push("format=yuva${chroma}p")
+    }
+    let opacity = pjson_py_num(pjson_get(clip, "opacity") ?? PJson.Int(1)) ?? 1.0
+    if opacity != 1.0 {
+        let opacity_s = proj_py_float(opacity)?
+        filters.push("lut=a=val*${opacity_s}")
+    }
+    let overlay = "overlay=x=${ox_s}+floor((${ow_s}-w)/2):y=${oy_s}+floor((${oh_s}-h)/2):eval=init:format=yuv${chroma}:eof_action=pass"
+    (proj_rf_join(filters.view_of(), ","), .Some(overlay))
+}
+
+/// Active input count at which FFmpeg caps per-input decoders and the filtergraph to one thread.
+priv const FFMPEG_SINGLE_THREAD_INPUTS: u64 = 16u64
+
+/// Append one clip's FFmpeg input flags, optionally capping decoder threads to 1 and keeping
+/// `-c:v <decoder>` immediately before `-i`.
+priv fn push_input_args(mut inputs: Vec<str>, args: [str], decoder: Option<str>,
+    single_thread: bool) {
+    if (decoder.is_some() || single_thread) && args.len() >= 2 && args[args.len() - 2] == "-i" {
+        let split = args.len() - 2
+        let i: u64 = 0
+        while i < split {
+            if single_thread && args[i] == "-threads:v" && i + 1 < split { i += 2; continue }
+            inputs.push(args[i].clone())
+            i += 1
+        }
+        if single_thread { proj_rf_push_strs(mut inputs, ["-threads", "1"]) }
+        if decoder is .Some(dec) { proj_rf_push_strs(mut inputs, ["-c:v", dec.clone()]) }
+        proj_rf_push_strs(mut inputs, ["-i", args[split + 1].clone()])
+        return
+    }
+    proj_rf_push_strs(mut inputs, args)
+}
+
+/// Inspection-only `render._graph`: assemble one FFmpeg input and filter_complex command tail.
+/// Any temporary `gain_db` envelope directory referenced by `-i` is removed before return, so
+/// the returned argv is expired and must not be executed; use `build_ffmpeg_graph_with_envs` to run it.
+priv fn proj_rf_graph(project: PJson, media: [ProjMediaMetadata], start: i64, end: i64,
+    audio: bool, direct_base: bool) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let (args, env_dir) = build_ffmpeg_graph_with_envs(project, media, start, end, audio, direct_base, ".")?
+    if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    args
+}
+
+priv fn build_ffmpeg_graph_with_envs(project: PJson, media: [ProjMediaMetadata], start: i64,
+    end: i64, audio: bool, direct_base: bool, stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let envs = new_gain_envelope_sink(stage_parent)
+    let args = try {
+        build_ffmpeg_graph_inner(project, media, start, end, audio, direct_base, mut envs)?
+    } catch {
+        ProjError { code, field, message, extra } => {
+            cleanup_gain_envelope_sink(mut envs)
+            fail ProjError { code, field, message, extra }
+        }
+    }
+    (args, take_gain_envelope_dir(mut envs))
+}
+
+priv fn build_ffmpeg_graph_inner(project: PJson, media: [ProjMediaMetadata], start: i64, end: i64,
+    audio: bool, direct_base: bool, mut envs: GainEnvelopeSink) -> Vec<str>
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let rate = proj_rate_of(project)?
+    let (width, height) = proj_rf_size(project)?
+    let chroma = proj_rf_chroma(project, media)?
+    let inputs: Vec<str> = []
+    let canvas = "color=black:s=${width}x${height}:r=${rat_to_str(rate)},trim=end_frame=${end - start},setparams=range=tv:colorspace=bt709[base]"
+    let graph: Vec<str> = []
+    let video = "[base]"
+    let sounds: Vec<str> = []
+    let quantized = Map.new<str, bool>()
+    let ms_quantized = Map.new<str, bool>()
+    let index: i64 = 0
+    let zero: Option<str> = .None
+    let planned = proj_rf_plan_clips(project, media, audio)
+    let env_inputs: u64 = if audio {
+        let (ef, _) = plan_gain_envelope_budget(planned.view_of(), media, rate, start, end)?
+        ef
+    } else { 0u64 }
+    let active_inputs: u64 = env_inputs
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        if at + (pjson_get_i64(clip, "duration") ?? 0) <= start || at >= end { continue }
+        let item = media[proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0]
+        let pic = item.video && pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            && pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1))
+        let snd = audio && item.audio && pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+        if pic || snd { active_inputs += 1 }
+    }
+    let single_thread = active_inputs >= FFMPEG_SINGLE_THREAD_INPUTS
+    for ci in 0..planned.len() {
+        let clip = planned[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        let begin = if start > at { start } else { at }
+        let finish = if end < clip_end { end } else { clip_end }
+        if begin >= finish { continue }
+        let mi = proj_media_index(media, pjson_get_str(clip, "src") ?? "") ?? 0
+        let item = media[mi]
+        let picture = item.video && pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true))
+            && pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1))
+        let sound = audio && item.audio && pjson_truthy(pjson_get(clip, "audio") ?? PJson.Bool(true))
+        if !picture && !sound { continue }
+
+        let speed = proj_rf_speed(clip)?
+        let source = try {
+            let delta = begin - at
+            let prod = rat_mul(rat_from_i64(delta), speed)?
+            let sum = rat_add(rat_from_i64(pjson_get_i64(clip, "in") ?? 0), prod)?
+            rat_div(sum, rate)?
+        } catch {
+            RationalError { .. } => fail proj_failed("rational overflow")
+        }
+        let video_start = media_video_start(item)
+        let has_video_start = rat_gt(video_start, rat_zero())
+        let pic_source = if has_video_start {
+            try { rat_add(source, video_start)? } catch {
+                RationalError { .. } => fail proj_failed("rational overflow")
+            }
+        } else { source }
+        // Decode unindexed MPEG-TS/PS video from stream start so `-ss` cannot land mid-GOP
+        // past the preceding keyframe; `trim` stops decoding once the target window ends.
+        let seek = if picture && is_unindexed_stream_container(item) {
+            0
+        } else {
+            proj_rf_seek(pic_source)?
+        }
+        let audio_seek = if sound {
+            proj_rf_audio_seek(clip, item, rate, speed, begin)?
+        } else { seek }
+        let args = proj_rf_input(item, if picture { seek } else { audio_seek })
+        let sync_picture = picture && !proj_slice_has(args.view_of(), "-nofind_stream_info")
+        if sync_picture || has_video_start {
+            if zero is .None {
+                zero = .Some("${index}")
+                push_input_args(mut inputs, ["-f", "lavfi", "-i", "nullsrc=s=16x16:r=1:d=1"],
+                    .None, single_thread)
+                index += 1
+            }
+            if zero is .Some(z) {
+                proj_rf_push_strs(mut inputs, ["-seek_timestamp", "1", "-isync", z.clone()])
+            }
+        }
+        let decoder: Option<str> = if picture { vp_alpha_decoder(item) } else { .None }
+        push_input_args(mut inputs, args.view_of(), decoder, single_thread)
+        if picture {
+            let rounding = "up"
+            if rat_eq(speed, rat_one()) && (pjson_get_str(item.json, "video_codec") ?? "") == "ffv1" {
+                let vpath = item.path.clone()
+                if !quantized.contains(vpath.clone()) {
+                    quantized.insert(vpath.clone(), proj_rf_quantized_ffv1(item, rate))
+                }
+                if quantized.lookup(vpath.clone()) ?? false { rounding = "near" }
+            }
+            let has_alpha = proj_pm_alpha_pix(pjson_get_str(item.json, "pixel_format") ?? "")
+                || pjson_truthy(pjson_get(item.json, "alpha_capable") ?? PJson.Null)
+            let direct = direct_base && video == "[base]" && begin == start && finish == end
+                && !has_alpha
+                && (pjson_get_str(item.json, "video_codec") ?? "") == "h264"
+                && !pjson_truthy(pjson_get(item.json, "rotation") ?? PJson.Null)
+                && chroma == "420"
+                && pjson_eq_py(pjson_get(clip, "opacity") ?? PJson.Int(1), PJson.Int(1))
+                && proj_rf_rect_is_full(clip, width, height)
+            let aligned = proj_scene_aligned_fit(clip, item, width, height, 0.0)?
+            let fit_rect = if aligned.is_some() { aligned } else { fitted_pixel_rect(clip, item, width, height) }
+            let bias = if rounding == "near" { rat_zero() } else { media_pts_bias(item, rate, mut ms_quantized) }
+            let transfer_filter = bt709_transfer_filter(item)?
+            let vspec = ProjRfVideoSpec {
+                rate: rate, speed: speed, source: pic_source, bias: bias, offset: begin - start,
+                length: finish - begin, size_w: width, size_h: height, direct: direct,
+                color_suffix: scale_bt709_suffix(item),
+                transfer_filter: transfer_filter,
+                has_alpha: has_alpha,
+                pad_index: index,
+            }
+            let (filters, overlay_opt) = proj_rf_video(clip, vspec, chroma, fit_rect, rounding)?
+            if direct {
+                canvas = "[${index}:v:0]${filters}[v${index}]"
+            } else {
+                graph.push("[${index}:v:0]${filters}[layer${index}]")
+                let overlay = overlay_opt ?? ""
+                graph.push("${video}[layer${index}]${overlay}[v${index}]")
+            }
+            video = "[v${index}]"
+        }
+        if sound {
+            if picture && (audio_seek != seek || (sync_picture && !has_video_start)) {
+                index += 1
+                if has_video_start {
+                    if zero is .Some(z) {
+                        proj_rf_push_strs(mut inputs, ["-seek_timestamp", "1", "-isync", z.clone()])
+                    }
+                }
+                let extra = proj_rf_input(item, audio_seek)
+                push_input_args(mut inputs, extra.view_of(), .None, single_thread)
+            }
+            let audio_index = index
+            set_gain_envelope_next_input(mut envs, audio_index + 1)
+            let afilters = proj_rf_audio(clip, rate, speed, start, begin, finish, audio_seek, video_start, item.audio_channels, mut envs)?
+            let env_paths = take_gain_envelope_pending(mut envs)
+            for ei in 0..env_paths.len() {
+                let eargs = gain_envelope_input_args(env_paths[ei])
+                push_input_args(mut inputs, eargs.view_of(), .None, single_thread)
+                index += 1
+            }
+            graph.push("[${audio_index}:a:0]${afilters}[a${audio_index}]")
+            sounds.push("[a${audio_index}]")
+        }
+        index += 1
+    }
+    let maps: Vec<str> = []
+    proj_rf_push_strs(mut maps, ["-map", video.clone()])
+    if audio {
+        let samples = proj_rf_sample(rate, end)? - proj_rf_sample(rate, start)?
+        graph.push("anullsrc=r=${PROJ_RF_HZ}:cl=stereo,atrim=end_sample=${samples}[silence]")
+        let mix = "[silence]"
+        if sounds.len() > 0 {
+            let joined = proj_rf_join(sounds.view_of(), "")
+            let amix_inputs = 1u64 + sounds.len()
+            graph.push("${mix}${joined}amix=inputs=${amix_inputs}:duration=first:normalize=0[mix]")
+            mix = "[mix]"
+        }
+        proj_rf_push_strs(mut maps, ["-map", mix.clone()])
+    }
+    let out: Vec<str> = []
+    proj_rf_push_strs(mut out, inputs.view_of())
+    if single_thread { proj_rf_push_strs(mut out, ["-filter_complex_threads", "1"]) }
+    out.push("-filter_complex")
+    let parts: Vec<str> = [canvas.clone()]
+    for i in 0..graph.len() { parts.push(graph[i].clone()) }
+    out.push(proj_rf_join(parts.view_of(), ";"))
+    proj_rf_push_strs(mut out, maps.view_of())
+    out
+}
+
+/// Tag the final movie video pad as limited-range BT.709 after format conversion so
+/// encoders and muxers cannot inherit `unknown` primaries or transfer from filtered frames.
+priv fn tag_bt709_video_graph(mut graph_args: Vec<str>, codec: str) {
+    let fc_idx: Option<u64> = .None
+    let map_idx: Option<u64> = .None
+    for i in 0..graph_args.len() {
+        if graph_args[i] == "-filter_complex" && i + 1 < graph_args.len() && fc_idx.is_none() {
+            fc_idx = .Some(i + 1)
+        } else if graph_args[i] == "-map" && i + 1 < graph_args.len() && map_idx.is_none() {
+            map_idx = .Some(i + 1)
+        }
+    }
+    let .Some(fi) = fc_idx else { return }
+    let .Some(mi) = map_idx else { return }
+    let video = graph_args[mi].clone()
+    let pix = if codec == "prores" { "yuv422p10le" } else { "yuv420p" }
+    let tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    graph_args[fi] = "${graph_args[fi]};${video}format=${pix},${tags}[vout]"
+    graph_args[mi] = "[vout]"
+}
+
+priv fn build_ffmpeg_render_args_with_envs(project: PJson, media: [ProjMediaMetadata], out: str,
+    start: i64, end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool,
+    stage_parent: str) -> (Vec<str>, Option<str>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let args: Vec<str> = []
+    proj_rf_push_strs(mut args, [
+        "ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-xerror",
+        "-nostats", "-progress", "pipe:1", "-copyts", "-start_at_zero",
+    ])
+    let enc_args = proj_rf_encoding(codec, audio, quality, keyframes)?
+    let (graph_args, env_dir) = build_ffmpeg_graph_with_envs(
+        project, media, start, end, audio, direct_base, stage_parent,
+    )?
+    if codec != "png" {
+        tag_bt709_video_graph(mut graph_args, codec)
+    }
+    proj_rf_push_strs(mut args, graph_args.view_of())
+    proj_rf_push_strs(mut args, [
+        "-map_metadata", "-1", "-map_chapters", "-1", "-fps_mode", "passthrough",
+    ])
+    proj_rf_push_strs(mut args, enc_args.view_of())
+    args.push(out.clone())
+    (args, env_dir)
+}
+
+/// Inspection-only FFmpeg render argv builder. Any temporary `gain_db` envelope directory
+/// referenced by `-i` is removed before return, so the returned argv is expired and must not be
+/// executed; use `build_ffmpeg_render_args_with_envs` or `proj_rf_render` to run FFmpeg.
+priv fn proj_rf_render_args(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
+    end: i64, codec: str, audio: bool, quality: i64, keyframes: i64, direct_base: bool)
+    -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
+    let (args, env_dir) = build_ffmpeg_render_args_with_envs(
+        project, media, out, start, end, codec, audio, quality, keyframes, direct_base,
+        proj_sv_parent(out),
+    )?
+    if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    args
+}
+
+/// Runs one FFmpeg render attempt and removes its temporary `gain_db` envelope directory before
+/// returning, so a non-direct retry never overlaps the first attempt's temporary files on disk.
+priv fn run_ffmpeg_render_attempt(project: PJson, media: [ProjMediaMetadata], out: str,
+    start: i64, end: i64, codec: str, audio: bool, quality: i64, keyframes: i64,
+    direct_base: bool, progress: bool) -> ProjRfRunOutcome
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let stage_parent = proj_sv_parent(out)
+    let (args, env_dir) = build_ffmpeg_render_args_with_envs(project, media, out, start, end, codec,
+        audio, quality, keyframes, direct_base, stage_parent)?
+    defer {
+        if env_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    run_ffmpeg_with_spilled_graph(args.view_of(), end - start, stage_parent, progress)?
+}
+
+/// Exact `render.render`: write [start, end) through FFmpeg, retrying non-direct after a crop miss.
+priv fn proj_rf_render(project: PJson, media: [ProjMediaMetadata], out: str, start: i64,
+    end_arg: i64, codec: str, audio_arg: bool, quality: i64, progress: bool, keyframes: i64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { ProjError } {
+    let end = end_arg
+    let audio = audio_arg
+    if codec == "png" {
+        end = start + 1
+        audio = false
+    }
+    let total = end - start
+    let first = run_ffmpeg_render_attempt(project, media, out, start, end, codec,
+        audio, quality, keyframes, true, progress)?
+    if !first.spawn_failed && first.status != 0 && first.needs_canvas && first.frames == 0 {
+        let second = run_ffmpeg_render_attempt(project, media, out, start, end, codec,
+            audio, quality, keyframes, false, progress)?
+        proj_rf_finish_run(second, total, progress)?
+    } else {
+        proj_rf_finish_run(first, total, progress)?
+    }
+}

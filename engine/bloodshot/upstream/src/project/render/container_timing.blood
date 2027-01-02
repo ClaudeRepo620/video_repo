@@ -1,0 +1,364 @@
+/// Coarse-timebase and whole-millisecond PTS bias helpers shared by FFmpeg and native playback.
+namespace bloodshot
+
+/// True for stream containers without a keyframe index (MPEG-TS/PS). FFmpeg's input `-ss`
+/// seeks these by byte/timestamp and can land mid-GOP past the preceding keyframe, causing
+/// the video decoder to drop the target frame (or emit zero frames before EOF).
+priv fn is_unindexed_stream_container(item: ProjMediaMetadata) -> bool {
+    if item.format_name.len() > 0 {
+        return item.format_name == "mpegts" || item.format_name == "mpegtsraw"
+            || item.format_name == "mpeg"
+    }
+    let lower = proj_ascii_lower(item.path)
+    lower.ends_with(".ts") || lower.ends_with(".m2ts") || lower.ends_with(".mts")
+        || lower.ends_with(".mpg") || lower.ends_with(".mpeg")
+}
+
+/// Full-tick bias for streams whose coarse timebase (Matroska/WebM, or any container
+/// using a 1/1000 s timebase) rounds frame timestamps past exact frame boundaries.
+/// Subtracting a rounded-down start PTS from a rounded-up later PTS can overshoot by
+/// up to < 1 tick (e.g. 0.667 ms at 24/30/60 fps); `tb * rate < 1/2` keeps `2 * tb`
+/// strictly below one frame period so `fps=...:round=up` never drops or shifts a frame.
+priv fn quantized_timebase_bias(item: ProjMediaMetadata, rate: Rational) -> Rational {
+    let lower = proj_ascii_lower(item.path)
+    let is_mkv = item.format_name == "matroska,webm"
+        || (item.format_name.len() == 0 && (lower.ends_with(".mkv") || lower.ends_with(".webm")))
+    let tb_s = if item.video_time_base.len() > 0 {
+        item.video_time_base.clone()
+    } else if is_mkv {
+        "1/1000"
+    } else {
+        return rat_zero()
+    }
+    let .Some(tb) = proj_rf_rat_parse(tb_s) else { return rat_zero() }
+    if rat_le(tb, rat_zero()) { return rat_zero() }
+    let .Some(max_tb) = proj_rf_rat_new_o(1, 1000) else { return rat_zero() }
+    if rat_gt(tb, max_tb) { return rat_zero() }
+    if !is_mkv && !rat_eq(tb, max_tb) { return rat_zero() }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return rat_zero() }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(tb, rate) else { return rat_zero() }
+    if !rat_lt(frame_frac, half) { return rat_zero() }
+    let out_inexact = match proj_rf_rat_div_o(rat_one(), frame_frac) {
+        .Some(step) => step.den != 1,
+        .None => false,
+    }
+    let src_inexact = false
+    let src_rate: Option<Rational> = match proj_rf_rat_parse(item.rate) {
+        .Some(r) if rat_gt(r, rat_zero()) => .Some(r),
+        _ => proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? ""),
+    }
+    if src_rate is .Some(sr) && rat_gt(sr, rat_zero()) {
+        if proj_rf_rat_mul_o(tb, sr) is .Some(sf) {
+            if proj_rf_rat_div_o(rat_one(), sf) is .Some(step) {
+                src_inexact = step.den != 1
+            }
+        }
+    }
+    if !out_inexact && !src_inexact { return rat_zero() }
+    tb
+}
+
+/// True when `d_ms` (in whole milliseconds) lands strictly past an exact `rate`
+/// frame boundary by less than 1 ms, as happens when 24/30/60 fps PTS (or deltas
+/// from a rounded-down start PTS) are rounded to a 1 ms clock (e.g. 42 or 84 ms at
+/// 24 fps, 34 or 67 ms at 30 fps, 17 or 34 ms at 60 fps).
+priv fn ms_overshoots_boundary(d_ms: i64, rate: Rational) -> bool {
+    if d_ms <= 0 || rate.num <= 0 || rate.den <= 0 { return false }
+    let .Some(t) = proj_rf_rat_new_o(d_ms, 1000) else { return false }
+    let .Some(pos) = proj_rf_rat_mul_o(t, rate) else { return false }
+    let whole = rat_floor(pos)
+    let .Some(frac) = (try { .Some(rat_sub(pos, rat_from_i64(whole))?) } catch { RationalError { .. } => .None }) else {
+        return false
+    }
+    if !rat_gt(frac, rat_zero()) { return false }
+    let .Some(overshoot) = proj_rf_rat_div_o(frac, rate) else { return false }
+    let .Some(one_ms) = proj_rf_rat_new_o(1, 1000) else { return false }
+    rat_lt(overshoot, one_ms)
+}
+
+/// Presentation-order prefix checked when classifying remuxed whole-ms CFR streams.
+priv const WHOLE_MS_SAMPLE_LIMIT: u64 = 16u64
+
+/// Ticks per millisecond when `video_time_base` evenly divides 1/1000 s and `rate`
+/// has a non-integer millisecond frame period strictly longer than 2 ms.
+priv fn whole_ms_ticks(video_time_base: str, rate: Rational) -> Option<i64> {
+    if video_time_base.len() == 0 { return .None }
+    let .Some(tb) = proj_rf_rat_parse(video_time_base) else { return .None }
+    if rat_le(tb, rat_zero()) { return .None }
+    let .Some(ms) = proj_rf_rat_new_o(1, 1000) else { return .None }
+    let .Some(half) = proj_rf_rat_new_o(1, 2) else { return .None }
+    let .Some(frame_frac) = proj_rf_rat_mul_o(ms, rate) else { return .None }
+    if !rat_lt(frame_frac, half) { return .None }
+    let .Some(step) = proj_rf_rat_div_o(rat_one(), frame_frac) else { return .None }
+    if step.den == 1 { return .None }
+    let .Some(ticks_r) = proj_rf_rat_div_o(ms, tb) else { return .None }
+    if ticks_r.den != 1 || ticks_r.num < 1 { return .None }
+    .Some(ticks_r.num)
+}
+
+/// True when ascending whole-millisecond PTS offsets (starting at 0) follow a
+/// constant frame rate quantized to 1 ms and at least one offset lands strictly
+/// past an exact `rate` boundary by less than 1 ms.
+///
+/// For any CFR sequence `q(k) = round/floor/ceil(t0 + k * P)` with `d[k] = q(k) - q(0)`,
+/// consecutive steps lie in `{floor(P), ceil(P)}` (`max_step - min_step <= 1`) and
+/// every `d[k]` stays within 1 ms of the chord `k * d[m] / m` (`|d[k]*m - k*d[m]| <= m`),
+/// so variable-frame-rate clips whose timestamps happen to be whole milliseconds are rejected.
+priv fn is_quantized_cfr_ms(sorted_ms: [i64], rate: Rational) -> bool {
+    let n = sorted_ms.len()
+    if n < 2u64 || sorted_ms[0] != 0 { return false }
+    let m = (n - 1u64).to_i64()
+    let span = sorted_ms[n - 1u64]
+    let first_step = sorted_ms[1]
+    if span <= 0 || first_step <= 0 { return false }
+    let min_step = first_step
+    let max_step = first_step
+    let any_overshoot = false
+    for i in 1u64..n {
+        let d = sorted_ms[i]
+        let step = try { d.checked_sub(sorted_ms[i - 1u64])? } catch { std.Overflow {} => return false }
+        if step <= 0 { return false }
+        if step < min_step { min_step = step }
+        if step > max_step { max_step = step }
+        if max_step - min_step > 1 { return false }
+        let lhs = try { d.checked_mul(m)? } catch { std.Overflow {} => return false }
+        let rhs = try { i.to_i64().checked_mul(span)? } catch { std.Overflow {} => return false }
+        let err = try { lhs.checked_sub(rhs)? } catch { std.Overflow {} => return false }
+        if err > m || err < -m { return false }
+        if !any_overshoot && ms_overshoots_boundary(d, rate) {
+            any_overshoot = true
+        }
+    }
+    any_overshoot
+}
+
+/// Parses `ffprobe` `packet=pts` JSON and reports whether the stream has whole-millisecond-quantized
+/// CFR timestamps. Fails closed on malformed JSON, missing/insufficient packets, missing `pts`, or
+/// timestamp subtraction overflow.
+priv fn check_whole_ms_pts_payload(stdout: str, ms_ticks: i64, rate: Rational,
+    expected_frames: Option<i64>) -> bool fails { ProjError } {
+    let data = try { proj_parse_json(stdout)? } catch {
+        ProjError { .. } => fail preserve_video_error("ffprobe returned invalid packet timestamp JSON")
+    }
+    let .Arr(packets) = (pjson_get(data, "packets") ?? PJson.Null) else {
+        fail preserve_video_error("ffprobe returned no video packets")
+    }
+    if packets.len() == 0u64 {
+        fail preserve_video_error("ffprobe returned no video packets")
+    }
+    let stamps: Vec<i64> = Vec.with_capacity(packets.len())
+    for i in 0..packets.len() {
+        let .Some(pts) = proj_pm_json_int(pjson_get(packets[i], "pts") ?? PJson.Null) else {
+            fail preserve_video_error("source video packet $i is missing pts")
+        }
+        stamps.push(pts)
+    }
+    if stamps.len() < 2u64 {
+        if expected_frames is .Some(nf) && nf >= 2 {
+            fail preserve_video_error("ffprobe returned fewer video packets than expected")
+        }
+        return false
+    }
+    stamps.sort()
+    let limit = if stamps.len() < WHOLE_MS_SAMPLE_LIMIT { stamps.len() } else { WHOLE_MS_SAMPLE_LIMIT }
+    let min_pts = stamps[0]
+    let deltas_ms: Vec<i64> = Vec.with_capacity(limit)
+    for i in 0..limit {
+        let delta = try { stamps[i].checked_sub(min_pts)? } catch {
+            std.Overflow {} => fail preserve_video_error("source video packet PTS overflow")
+        }
+        if delta % ms_ticks != 0 { return false }
+        deltas_ms.push(delta / ms_ticks)
+    }
+    is_quantized_cfr_ms(deltas_ms.view_of(), rate)
+}
+
+/// Fallible `ffprobe` packet-PTS probe for whole-millisecond-quantized CFR streams.
+priv fn probe_whole_ms_pts_stream(item: ProjMediaMetadata, rate: Rational, stream_spec: str) -> bool
+    needs { std.sys.Process } fails { ProjError } {
+    if item.path.len() == 0 {
+        fail preserve_video_error("source video path is empty")
+    }
+    let .Some(ms_ticks) = whole_ms_ticks(item.video_time_base, rate) else { return false }
+    // Read up to 32 decode-order packets so B-frame reordering (up to 16 frames)
+    // cannot leave a gap inside the first 16 presentation-order timestamps.
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-select_streams", stream_spec.clone(), "-read_intervals", "%+#32",
+        "-show_entries", "packet=pts", "-of", "json", item.path.clone(),
+    ]
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => fail preserve_video_error("cannot run ffprobe to inspect video packet timestamps")
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) || ran.stderr.len() > 0 {
+        fail preserve_video_error("ffprobe failed while inspecting video packet timestamps")
+    }
+    check_whole_ms_pts_payload(ran.stdout, ms_ticks, rate, item.frames)?
+}
+
+/// Fallible `V:0` whole-millisecond-PTS probe for fail-closed callers such as `--preserve-video`.
+priv fn probe_whole_ms_pts_strict(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Process } fails { ProjError } {
+    probe_whole_ms_pts_stream(item, rate, "V:0")?
+}
+
+/// Detect MP4/MOV (or other non-Matroska) CFR clips whose packet PTS were quantized to
+/// whole milliseconds before remuxing into a finer timescale such as 1/16000 or 1/90000.
+priv fn has_whole_ms_pts(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Process } {
+    try { probe_whole_ms_pts_stream(item, rate, "v:0")? } catch {
+        ProjError { .. } => false
+    }
+}
+
+/// Shared source-time PTS bias for both FFmpeg and native playback of coarse or
+/// whole-millisecond-quantized video tracks.
+priv fn media_pts_bias(item: ProjMediaMetadata, rate: Rational, mut cache: Map<str, bool>)
+    -> Rational needs { std.sys.Process } {
+    let bias = quantized_timebase_bias(item, rate)
+    if !rat_eq(bias, rat_zero()) { return bias }
+    let vpath = item.path.clone()
+    if !cache.contains(vpath.clone()) {
+        cache.insert(vpath.clone(), has_whole_ms_pts(item, rate))
+    }
+    if cache.lookup(vpath) ?? false { proj_rf_rat_new_o(1, 1000) ?? rat_zero() } else { rat_zero() }
+}
+
+priv fn pts_bias_to_ns(bias: Rational) -> i64 fails { ProjError } {
+    if !rat_gt(bias, rat_zero()) { return 0 }
+    let .Some(ns) = proj_rf_rat_mul_o(bias, rat_from_i64(1_000_000_000)) else {
+        fail proj_failed("rational overflow")
+    }
+    rat_ceil(ns) + 1
+}
+
+priv fn proj_rf_ffv1_ms(step: Rational, i: i64) -> i64 {
+    let num = 2 * i * step.num + step.den
+    let den = 2 * step.den
+    num.div_floor(den)
+}
+
+priv fn proj_rf_strip_underscores(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) == '_' { start += 1 }
+    while end > start && s.byte(end - 1) == '_' { end -= 1 }
+    s[start..end].clone()
+}
+
+/// Exact `render._quantized_ffv1`: prove a complete zero-origin picture grid.
+priv fn proj_rf_quantized_ffv1(item: ProjMediaMetadata, rate: Rational) -> bool
+    needs { std.sys.Fs, std.sys.Process } {
+    if item.audio || !proj_ascii_lower(item.path).ends_with(".mkv") { return false }
+    let declared = match proj_rf_rat_parse(item.rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if rat_le(declared, rat_zero()) { return false }
+    let nominal = match proj_rf_rat_parse(pjson_get_str(item.json, "nominal_rate") ?? "") {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(declared, nominal) { return false }
+    let period0 = match proj_rf_rat_div_o(rat_one(), declared) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let round_rate = rat_round(rate)
+    let ntsc = match proj_rf_rat_new_o(1001, 1000 * round_rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let limited = match proj_rf_rat_limit_o(ntsc, 30_000) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let period = period0
+    if rat_eq(period, limited) { period = ntsc }
+    if !rat_eq(rate, declared) {
+        let product = match proj_rf_rat_mul_o(rate, period) {
+            .Some(r) => r,
+            .None => return false
+        }
+        if !rat_eq(product, rat_one()) { return false }
+    }
+    let step = match proj_rf_rat_mul_o(period, rat_from_i64(1000)) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let duration = match proj_rf_rat_parse(item.seconds) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let count_r = match proj_rf_rat_mul_o(duration, rate) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let count = rat_floor(count_r)
+    if step.den == 1 || !(step.den <= count && count <= 16_384) { return false }
+    let ms_count = proj_rf_ffv1_ms(step, count)
+    let dur_ms = match proj_rf_rat_mul_o(duration, rat_from_i64(1000)) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(rat_from_i64(ms_count), dur_ms) && !rat_eq(count_r, rat_from_i64(count)) { return false }
+    let st = try { std.sys.Fs.stat(item.path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if st.len > 268_435_456u64 { return false }
+    let cmd = std.sys.command("ffprobe")
+    let fargs: Vec<str> = []
+    proj_rf_push_strs(mut fargs, [
+        "-v", "error", "-protocol_whitelist", "file", "-nofind_stream_info",
+        "-read_intervals", "%+#${count + 1}", "-show_entries",
+        "packet=pts,duration,flags:stream=codec_name,time_base,avg_frame_rate,r_frame_rate:format=format_name",
+        "-of", "json", item.path.clone(),
+    ])
+    cmd.args = fargs
+    cmd.timeout_ns = 10_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let ok = ran.status is std.sys.Exit.Code { code: 0u8 }
+    if !ok || ran.stderr.len() > 0 { return false }
+    let data = try { proj_parse_json(ran.stdout)? } catch {
+        ProjError { .. } => return false
+    }
+    let format_v = pjson_get(data, "format") ?? PJson.Null
+    if (pjson_get_str(format_v, "format_name") ?? "") != "matroska,webm" { return false }
+    let streams_v = pjson_get(data, "streams") ?? PJson.Null
+    let .Arr(streams) = streams_v else { return false }
+    if streams.len() != 1u64 { return false }
+    let stream = streams[0]
+    if (pjson_get_str(stream, "codec_name") ?? "") != "ffv1" { return false }
+    if (pjson_get_str(stream, "time_base") ?? "") != "1/1000" { return false }
+    let packets_v = pjson_get(data, "packets") ?? PJson.Null
+    let .Arr(packets) = packets_v else { return false }
+    if packets.len().to_i64() != count { return false }
+    let avg = match proj_pm_json_fraction(pjson_get(stream, "avg_frame_rate") ?? PJson.Null) {
+        .Some(r) => r,
+        .None => return false
+    }
+    let rfr = match proj_pm_json_fraction(pjson_get(stream, "r_frame_rate") ?? PJson.Null) {
+        .Some(r) => r,
+        .None => return false
+    }
+    if !rat_eq(avg, declared) || !rat_eq(rfr, declared) { return false }
+    let step_int = rat_trunc(step)
+    for i in 0..packets.len() {
+        let p = packets[i]
+        if !pjson_eq_py(pjson_get(p, "pts") ?? PJson.Null, PJson.Int(proj_rf_ffv1_ms(step, i.to_i64()))) {
+            return false
+        }
+        if !pjson_eq_py(pjson_get(p, "duration") ?? PJson.Null, PJson.Int(step_int)) {
+            return false
+        }
+        let flags_v = pjson_get(p, "flags") ?? PJson.Null
+        let .Some(flags) = pjson_as_str(flags_v) else { return false }
+        let stripped = proj_rf_strip_underscores(flags)
+        if stripped != "" && stripped != "K" { return false }
+    }
+    true
+}

@@ -1,0 +1,605 @@
+/// Orthotropic UV-aligned Constant-Strain Triangle (CST) membrane energy with
+/// C^1-smooth adaptive-penalty AVBD stretch (ALM duals when `K >= AVBD_K_MAX`),
+/// optional Kawabata KES-FB1 `LT` tensile crimp and Peirce/Euler compression
+/// buckling cap (Peirce 1930; Pipkin 1986; Choi & Ko 2002), quartic
+/// `gamma_lock` shear-locking barrier, and discrete-shell signed dihedral
+/// bending with Kawabata `2HB` Jenkins-slider hysteresis, `dt`-scaled
+/// plasticity, and rotation-invariant Rayleigh damping.
+///
+/// The hyperbolic `LT` crimp and exponential buckling curve parameterizations
+/// are adapted from `voyager-so/physika` `cloth/src/solver.cpp` (`8afe8689`),
+/// Copyright (c) 2026 Nullframe, Inc., MIT license elected.
+namespace bloodshot
+
+/// Uniaxial membrane stress resultant, tangent stiffness, and strain-energy
+/// density along one yarn axis (24 bytes, `Copy`).
+@derive(Copy)
+priv struct AxialResponse {
+    priv force: f64
+    priv slope: f64
+    priv energy: f64
+}
+
+/// Kawabata KES-FB1 tensile linearity `LT(r)` for hyperbolic crimp ratio `r` in `(0, 1)`.
+@inline
+priv fn kawabata_linearity(r: f64) -> f64 {
+    2.0 * (1.0 - r) * (-r - std.f64.log1p(-r)) / (r * r)
+}
+
+/// Invert `kawabata_linearity(r) == linearity` on `[1e-3, 0.999]` by bisection.
+/// Returns `0.0` (exact linear) when `linearity` is at or above `LT(1e-3)` or invalid.
+priv fn solve_kawabata_bow(linearity: f64) -> f64 {
+    if !std.f64.is_finite(linearity) || !(linearity > 0.0) { return 0.0 }
+    let a = 1.0e-3
+    let b = 0.999
+    if !(linearity < kawabata_linearity(a)) { return 0.0 }
+    let bow = a
+    for _ in 0..60u32 {
+        bow = 0.5 * (a + b)
+        if kawabata_linearity(bow) > linearity { a = bow } else { b = bow }
+    }
+    bow
+}
+
+/// Build per-body Kawabata `LT` crimp and Peirce/Euler buckling constants.
+priv fn build_avbd_crimp(
+    spec: AvbdClothSpec, c11: f64, c22: f64, bend_c: f64, density: f64, gravity_mag: f64,
+) -> AvbdCrimp {
+    let lt = if spec.tensile_linearity > 0.0 && std.f32.is_finite(spec.tensile_linearity) {
+        std.f64.min(spec.tensile_linearity.to_f64(), 1.0)
+    } else {
+        1.0
+    }
+    let load = if spec.tensile_load > 0.0 && std.f32.is_finite(spec.tensile_load) {
+        spec.tensile_load.to_f64()
+    } else {
+        490.0
+    }
+    let raw_bow = if lt < 1.0 && c11 > 0.0 && c22 > 0.0 { solve_kawabata_bow(lt) } else { 0.0 }
+    let (bow, end_u, end_v): (f64, f64, f64) = if raw_bow > 0.0 {
+        let eu = load / c11
+        let ev = load / c22
+        if eu > 1.0e-18 && ev > 1.0e-18 && std.f64.is_finite(eu) && std.f64.is_finite(ev) {
+            (raw_bow, eu, ev)
+        } else {
+            (0.0f64, 0.0f64, 0.0f64)
+        }
+    } else {
+        (0.0f64, 0.0f64, 0.0f64)
+    }
+    let (buckle_b, buckle_floor): (f64, f64) = if spec.euler_buckling && bend_c > 1.0e-12 && std.f64.is_finite(bend_c) {
+        let pi2 = std.f64.PI * std.f64.PI
+        let bend_b = 1.0 / bend_c
+        let bb = pi2 * bend_b
+        let bf = if gravity_mag > 0.0 && std.f64.is_finite(gravity_mag) && density > 0.0 {
+            let weight = density * gravity_mag
+            pi2 * std.f64.cbrt(bend_b * weight * weight)
+        } else {
+            0.0f64
+        }
+        if std.f64.is_finite(bb) && bb > 0.0 {
+            (bb, if std.f64.is_finite(bf) && bf > 0.0 { bf } else { 0.0f64 })
+        } else {
+            (0.0f64, 0.0f64)
+        }
+    } else {
+        (0.0f64, 0.0f64)
+    }
+    AvbdCrimp { bow, end_u, end_v, buckle_b, buckle_floor }
+}
+
+/// Per-triangle Euler buckling load `pi^2 * B / L^2` (`L^2 = 2 * area`),
+/// floored by Peirce's (1930) bending-length load `pi^2 * cbrt(B * (rho * g)^2)`.
+@inline
+priv fn triangle_buckle_load(crimp: AvbdCrimp, area: f64) -> f64 {
+    if !(crimp.buckle_b > 0.0) || !(area > 0.0) || !std.f64.is_finite(area) { return 0.0 }
+    let euler = crimp.buckle_b / (2.0 * area)
+    let fb = if euler > crimp.buckle_floor { euler } else { crimp.buckle_floor }
+    if std.f64.is_finite(fb) && fb > 0.0 { fb } else { 0.0 }
+}
+
+/// Evaluate exact uniaxial energy, force `dW/de`, and PSD tangent `d^2W/de^2`
+/// for Kawabata `LT` tensile crimp (`e > 0`, `C^2` tangent continuation past `end`)
+/// and Peirce/Euler exponential buckling (`e <= 0`, `f_b * expm1(k0 * e / f_b)`).
+@inline
+priv fn eval_axial_response(
+    e: f64, k_mean: f64, bow: f64, end: f64, comp_ratio: f64, f_buckle: f64,
+) -> AxialResponse {
+    if !std.f64.is_finite(e) || !(k_mean > 0.0) || !std.f64.is_finite(k_mean) {
+        return AxialResponse { force: 0.0, slope: 0.0, energy: 0.0 }
+    }
+    let r = if bow > 0.0 && std.f64.is_finite(bow) { std.f64.min(bow, 0.999) } else { 0.0 }
+    let k0 = k_mean * (1.0 - r)
+    let ec = std.f64.clamp(e, -1.0e12, 1.0e12)
+    if ec > 0.0 {
+        if r > 0.0 && end > 1.0e-18 && std.f64.is_finite(end) {
+            let q = if ec < end { ec } else { end }
+            let over = ec - q
+            let t = std.f64.min(r * (q / end), r)
+            let omt = 1.0 - t
+            let f = k0 * q / omt
+            let g = k0 / (omt * omt)
+            let w = if t < 1.0e-3 {
+                k0 * q * q * (0.5 + t * (1.0 / 3.0 + t * (0.25 + t * 0.2)))
+            } else {
+                let l = end / r
+                k0 * l * l * (-t - std.f64.log1p(-t))
+            }
+            return AxialResponse {
+                force: f + g * over,
+                slope: g,
+                energy: w + f * over + 0.5 * g * over * over,
+            }
+        }
+        return AxialResponse { force: k0 * ec, slope: k0, energy: 0.5 * k0 * ec * ec }
+    }
+    if f_buckle > 0.0 && std.f64.is_finite(f_buckle) {
+        let x = k0 * ec / f_buckle
+        if x < -700.0 {
+            return AxialResponse {
+                force: -f_buckle,
+                slope: 0.0,
+                energy: -f_buckle * ec - (f_buckle / k0) * f_buckle,
+            }
+        }
+        let t = std.f64.expm1(x)
+        let f = f_buckle * t
+        let w = if x > -1.0e-2 {
+            k0 * ec * ec * (0.5 + x * (1.0 / 6.0 + x * (1.0 / 24.0 + x * (1.0 / 120.0 + x / 720.0))))
+        } else {
+            (f_buckle / k0) * f - f_buckle * ec
+        }
+        return AxialResponse { force: f, slope: k0 * std.f64.exp(x), energy: w }
+    }
+    let kc = comp_ratio * k0
+    AxialResponse { force: kc * ec, slope: kc, energy: 0.5 * kc * ec * ec }
+}
+
+/// Build an orthonormal UV-aligned 2D rest frame in metres for `(p0, p1, p2)`.
+/// Falls back to the triangle's first edge when UVs are missing or degenerate.
+priv fn build_cst_tri(
+    a: u32, b: u32, c: u32, body: u32,
+    p0: space3d.Vec3, p1: space3d.Vec3, p2: space3d.Vec3,
+    uv0: UV3D, uv1: UV3D, uv2: UV3D,
+) -> Option<AvbdTri> {
+    let e1 = p1.sub(p0)
+    let e2 = p2.sub(p0)
+    let cr = e1.cross(e2)
+    let area2 = f64vec_len(cr)
+    if !(area2 > 2.0e-12) || !std.f64.is_finite(area2) { return .None }
+    let n = cr.scaled(1.0 / area2)
+
+    let du1 = (uv1.u - uv0.u).to_f64()
+    let dv1 = (uv1.v - uv0.v).to_f64()
+    let du2 = (uv2.u - uv0.u).to_f64()
+    let dv2 = (uv2.v - uv0.v).to_f64()
+    let det_uv = du1 * dv2 - du2 * dv1
+    let tu_fb = f64vec_unit_or(e1, space3d.Vec3.new(1.0, 0.0, 0.0))
+    let tu = if std.f64.abs(det_uv) > 1.0e-10 && std.f64.is_finite(det_uv) {
+        let inv_uv = 1.0 / det_uv
+        let dpdu = f64vec_add_scaled(e1.scaled(dv2 * inv_uv), e2, -dv1 * inv_uv)
+        f64vec_unit_or(f64vec_tangent(dpdu, n), tu_fb)
+    } else {
+        tu_fb
+    }
+    let tv_fb = f64vec_unit_or(f64vec_tangent(e2, tu), space3d.Vec3.new(0.0, 0.0, 1.0))
+    let tv = f64vec_unit_or(n.cross(tu), tv_fb)
+
+    let d00 = e1.dot(tu)
+    let d10 = e1.dot(tv)
+    let d01 = e2.dot(tu)
+    let d11 = e2.dot(tv)
+    let det = d00 * d11 - d01 * d10
+    if !(std.f64.abs(det) > 2.0e-12) || !std.f64.is_finite(det) { return .None }
+    let inv_det = 1.0 / det
+    let area = 0.5 * std.f64.abs(det)
+    .Some(AvbdTri {
+        a, b, c, body,
+        g1u: d11 * inv_det, g1v: -d01 * inv_det,
+        g2u: -d10 * inv_det, g2v: d00 * inv_det,
+        area, sqrt_area: std.f64.sqrt(area),
+    })
+}
+
+@inline
+priv fn measure_cst_strain(t: AvbdTri, p0: space3d.Vec3, p1: space3d.Vec3, p2: space3d.Vec3) -> AvbdTriPrev {
+    let e1x = p1.x - p0.x; let e1y = p1.y - p0.y; let e1z = p1.z - p0.z
+    let e2x = p2.x - p0.x; let e2y = p2.y - p0.y; let e2z = p2.z - p0.z
+    let fux = e1x * t.g1u + e2x * t.g2u; let fuy = e1y * t.g1u + e2y * t.g2u; let fuz = e1z * t.g1u + e2z * t.g2u
+    let fvx = e1x * t.g1v + e2x * t.g2v; let fvy = e1y * t.g1v + e2y * t.g2v; let fvz = e1z * t.g1v + e2z * t.g2v
+    let c11 = fux * fux + fuy * fuy + fuz * fuz
+    let c22 = fvx * fvx + fvy * fvy + fvz * fvz
+    let c12 = fux * fvx + fuy * fvy + fuz * fvz
+    let prod = c11 * c22
+    let denom = std.f64.sqrt(if prod > 1.0e-16 { prod } else { 1.0e-16 })
+    let raw_r = c12 / denom
+    let r = if raw_r < -0.9999 { -0.9999 } else if raw_r > 0.9999 { 0.9999 } else { raw_r }
+    let gamma = if r > -0.25 && r < 0.25 {
+        let r2 = r * r
+        r * (1.0 + r2 * (0.16666666666666666 + r2 * (0.075 + r2 * 0.044642857142857144)))
+    } else {
+        std.f64.asin(r)
+    }
+    AvbdTriPrev { e11: 0.5 * (c11 - 1.0), e22: 0.5 * (c22 - 1.0), gamma }
+}
+
+/// Accumulate CST membrane gradient and SPD-projected Hessian for all triangles
+/// incident to vertex `i` (scalar `f64` inner loop to stay register-resident).
+priv fn accum_cst_incident(
+    w: AvbdWorld, sc: AvbdScratch, i: u64, inv_h: f64,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    let (gx, gy, gz) = (grad.x, grad.y, grad.z)
+    let (hxx, hxy, hxz) = (hess.xx, hess.xy, hess.xz)
+    let (hyy, hyz, hzz) = (hess.yy, hess.yz, hess.zz)
+    let k0 = w.vtri_offsets[i].to_u64()
+    let k1 = w.vtri_offsets[i + 1].to_u64()
+    for k in k0..k1 {
+        let inc = w.vtri_items[k]
+        let ti = inc.elem.to_u64()
+        let slot = inc.slot
+        let t = w.tris[ti]
+        let p0 = w.pos[t.a.to_u64()]
+        let p1 = w.pos[t.b.to_u64()]
+        let p2 = w.pos[t.c.to_u64()]
+        let e1x = p1.x - p0.x; let e1y = p1.y - p0.y; let e1z = p1.z - p0.z
+        let e2x = p2.x - p0.x; let e2y = p2.y - p0.y; let e2z = p2.z - p0.z
+        let fux = e1x * t.g1u + e2x * t.g2u
+        let fuy = e1y * t.g1u + e2y * t.g2u
+        let fuz = e1z * t.g1u + e2z * t.g2u
+        let fvx = e1x * t.g1v + e2x * t.g2v
+        let fvy = e1y * t.g1v + e2y * t.g2v
+        let fvz = e1z * t.g1v + e2z * t.g2v
+        let c11 = fux * fux + fuy * fuy + fuz * fuz
+        let c22 = fvx * fvx + fvy * fvy + fvz * fvz
+        let c12 = fux * fvx + fuy * fvy + fuz * fvz
+        let e11 = 0.5 * (c11 - 1.0)
+        let e22 = 0.5 * (c22 - 1.0)
+
+        let bid = t.body.to_u64()
+        let mem = w.membranes[bid]
+        let dual = w.tri_duals[ti]
+        let prev_s = sc.tri_prev[ti]
+        // Exact C^1-smooth, strictly convex orthotropic plane-stress energy:
+        //   psi = 0.5 * cr * (c11 E11^2 + 2 c12 E11 E22 + c22 E22^2)
+        //       + 0.5 * (1 - cr) * (c11 <E11>_+^2 + c22 <E22>_+^2)
+        let cr = mem.comp_ratio
+        let ku_eff = if dual.k_u < mem.c11 { dual.k_u } else { mem.c11 }
+        let kv_eff = if dual.k_v < mem.c22 { dual.k_v } else { mem.c22 }
+        let crimp = w.crimps[bid]
+        let (f1, k11, f2, k22, k12, d11, d22) = if crimp.bow == 0.0 && crimp.buckle_b == 0.0 {
+            let lu = if e11 > 0.0 { ku_eff } else { cr * ku_eff }
+            let lv = if e22 > 0.0 { kv_eff } else { cr * kv_eff }
+            let l12 = if mem.c12 != 0.0 && mem.c11 > 0.0 && mem.c22 > 0.0 {
+                let su = ku_eff / mem.c11
+                let sv = kv_eff / mem.c22
+                cr * mem.c12 * (if su < sv { su } else { sv })
+            } else {
+                0.0
+            }
+            let ds = mem.stretch_damp * inv_h
+            (lu * e11, lu, lv * e22, lv, l12, ds * ku_eff, ds * kv_eff)
+        } else {
+            let fb = triangle_buckle_load(crimp, t.area)
+            let au = eval_axial_response(e11, ku_eff, crimp.bow, crimp.end_u, cr, fb)
+            let av = eval_axial_response(e22, kv_eff, crimp.bow, crimp.end_v, cr, fb)
+            let scale = 1.0 - crimp.bow
+            // Keep the 2x2 strain Hessian strictly PSD and compressive stress bounded by fb:
+            // scale Poisson coupling by (1 - bow) for crimp-only, and decouple it when buckling.
+            let l12 = if !(fb > 0.0) && mem.c12 != 0.0 && mem.c11 > 0.0 && mem.c22 > 0.0 {
+                let su = ku_eff / mem.c11
+                let sv = kv_eff / mem.c22
+                cr * scale * mem.c12 * (if su < sv { su } else { sv })
+            } else {
+                0.0
+            }
+            let ds = mem.stretch_damp * inv_h * scale
+            (au.force, au.slope, av.force, av.slope, l12, ds * ku_eff, ds * kv_eff)
+        }
+        let s1_a = t.area * (f1 + k12 * e22 + d11 * (e11 - prev_s.e11)) + t.sqrt_area * dual.lam_u
+        let s2_a = t.area * (k12 * e11 + f2 + d22 * (e22 - prev_s.e22)) + t.sqrt_area * dual.lam_v
+        let h11_a = t.area * (k11 + d11)
+        let h22_a = t.area * (k22 + d22)
+        let h12_a = t.area * k12
+
+        let (gu, gv) = if slot == 0u32 { (-(t.g1u + t.g2u), -(t.g1v + t.g2v)) }
+            else if slot == 1u32 { (t.g1u, t.g1v) }
+            else { (t.g2u, t.g2v) }
+        let b1x = fux * gu; let b1y = fuy * gu; let b1z = fuz * gu
+        let b2x = fvx * gv; let b2y = fvy * gv; let b2z = fvz * gv
+        gx += b1x * s1_a + b2x * s2_a
+        gy += b1y * s1_a + b2y * s2_a
+        gz += b1z * s1_a + b2z * s2_a
+
+        let as1 = if s1_a >= 0.0 { s1_a } else { -s1_a }
+        let as2 = if s2_a >= 0.0 { s2_a } else { -s2_a }
+        let geom = gu * gu * as1 + gv * gv * as2
+        hxx += h11_a * b1x * b1x + h22_a * b2x * b2x + geom
+        hxy += h11_a * b1x * b1y + h22_a * b2x * b2y
+        hxz += h11_a * b1x * b1z + h22_a * b2x * b2z
+        hyy += h11_a * b1y * b1y + h22_a * b2y * b2y + geom
+        hyz += h11_a * b1y * b1z + h22_a * b2y * b2z
+        hzz += h11_a * b1z * b1z + h22_a * b2z * b2z + geom
+        if h12_a != 0.0 {
+            let h12_2 = 2.0 * h12_a
+            hxx += h12_2 * b1x * b2x
+            hxy += h12_a * (b1x * b2y + b2x * b1y)
+            hxz += h12_a * (b1x * b2z + b2x * b1z)
+            hyy += h12_2 * b1y * b2y
+            hyz += h12_a * (b1y * b2z + b2y * b1z)
+            hzz += h12_2 * b1z * b2z
+        }
+
+        if c11 > 1.0e-12 && c22 > 1.0e-12 {
+            let inv_d = 1.0 / std.f64.sqrt(c11 * c22)
+            let raw_r = c12 * inv_d
+            let r = if raw_r < -0.9999 { -0.9999 } else if raw_r > 0.9999 { 0.9999 } else { raw_r }
+            let r2 = r * r
+            let gamma = if r2 < 0.0625 {
+                r * (1.0 + r2 * (0.16666666666666666 + r2 * (0.075 + r2 * 0.044642857142857144)))
+            } else {
+                std.f64.asin(r)
+            }
+            let ag = if gamma >= 0.0 { gamma } else { -gamma }
+            let psi_d = mem.shear_g * gamma
+            let psi_dd = mem.shear_g
+            if mem.shear_lock_k > 0.0 && ag > mem.shear_lock_rad {
+                let ex = ag - mem.shear_lock_rad
+                let ex2 = ex * ex
+                let sgn = if gamma >= 0.0 { 1.0 } else { -1.0 }
+                psi_d += mem.shear_lock_k * sgn * ex2 * ex
+                psi_dd += 3.0 * mem.shear_lock_k * ex2
+            }
+            let sh_damp = w.bodies[bid].shear_damp * inv_h * mem.shear_g
+            let tau_a = t.area * (psi_d + sh_damp * (gamma - prev_s.gamma))
+            let ksh_a = t.area * (psi_dd + sh_damp)
+            if ksh_a > 0.0 || tau_a != 0.0 {
+                let omr2 = 1.0 - r2
+                let inv_cos = 1.0 / std.f64.sqrt(if omr2 > 1.0e-6 { omr2 } else { 1.0e-6 })
+                let cu = (gv * inv_d - r * gu / c11) * inv_cos
+                let cv = (gu * inv_d - r * gv / c22) * inv_cos
+                let jx = fux * cu + fvx * cv
+                let jy = fuy * cu + fvy * cv
+                let jz = fuz * cu + fvz * cv
+                gx += jx * tau_a; gy += jy * tau_a; gz += jz * tau_a
+                let sh_g = tau_a * inv_cos * inv_d * 2.0 * gu * gv
+                let sg = if sh_g > 0.0 { sh_g } else { 0.0 }
+                hxx += ksh_a * jx * jx + sg
+                hxy += ksh_a * jx * jy
+                hxz += ksh_a * jx * jz
+                hyy += ksh_a * jy * jy + sg
+                hyz += ksh_a * jy * jz
+                hzz += ksh_a * jz * jz + sg
+            }
+        }
+    }
+    grad.x = gx; grad.y = gy; grad.z = gz
+    hess.xx = hxx; hess.xy = hxy; hess.xz = hxz
+    hess.yy = hyy; hess.yz = hyz; hess.zz = hzz
+}
+
+/// Update CST ALM dual variables `(lam_u, lam_v)` and ramp penalties `(k_u, k_v)`.
+priv fn update_cst_duals(mut w: AvbdWorld, beta: f64) {
+    let nt = w.tris.len()
+    for ti in 0..nt {
+        let t = w.tris[ti]
+        let mem = w.membranes[t.body.to_u64()]
+        let d = w.tri_duals[ti]
+        let hard_u = mem.c11 >= AVBD_K_MAX
+        let hard_v = mem.c22 >= AVBD_K_MAX
+        let cap_u = if hard_u { AVBD_K_MAX } else { mem.c11 }
+        let cap_v = if hard_v { AVBD_K_MAX } else { mem.c22 }
+        if !hard_u && !hard_v && d.k_u >= cap_u && d.k_v >= cap_v { continue }
+        let p0 = w.pos[t.a.to_u64()]
+        let p1 = w.pos[t.b.to_u64()]
+        let p2 = w.pos[t.c.to_u64()]
+        let e1x = p1.x - p0.x; let e1y = p1.y - p0.y; let e1z = p1.z - p0.z
+        let e2x = p2.x - p0.x; let e2y = p2.y - p0.y; let e2z = p2.z - p0.z
+        let fux = e1x * t.g1u + e2x * t.g2u; let fuy = e1y * t.g1u + e2y * t.g2u; let fuz = e1z * t.g1u + e2z * t.g2u
+        let fvx = e1x * t.g1v + e2x * t.g2v; let fvy = e1y * t.g1v + e2y * t.g2v; let fvz = e1z * t.g1v + e2z * t.g2v
+        let q1 = t.sqrt_area * 0.5 * (fux * fux + fuy * fuy + fuz * fuz - 1.0)
+        let q2 = t.sqrt_area * 0.5 * (fvx * fvx + fvy * fvy + fvz * fvz - 1.0)
+        let aq1 = if q1 >= 0.0 { q1 } else { -q1 }
+        let aq2 = if q2 >= 0.0 { q2 } else { -q2 }
+        let ru = d.k_u + beta * aq1
+        let rv = d.k_v + beta * aq2
+        let ku = if ru < cap_u { ru } else { cap_u }
+        let kv = if rv < cap_v { rv } else { cap_v }
+        // Giles et al. 2025 §3.1: finite-stiffness constraints clamp k <= K_phys with lam = 0.
+        let lu = if hard_u { d.lam_u + ku * q1 } else { 0.0 }
+        let lv = if hard_v { d.lam_v + kv * q2 } else { 0.0 }
+        w.tri_duals[ti] = AvbdTriDual { k_u: ku, lam_u: lu, k_v: kv, lam_v: lv }
+    }
+}
+
+/// Signed dihedral angle in `[-pi, pi]` for hinge `(pa, pb, pc, pd)`.
+@inline
+priv fn dihedral_angle_f64(
+    pa: space3d.Vec3, pb: space3d.Vec3, pc: space3d.Vec3, pd: space3d.Vec3,
+) -> Option<f64> {
+    let ex = pb.x - pa.x; let ey = pb.y - pa.y; let ez = pb.z - pa.z
+    let e2 = ex * ex + ey * ey + ez * ez
+    if !(e2 > 1.0e-18) || !std.f64.is_finite(e2) { return .None }
+    let ecx = pc.x - pa.x; let ecy = pc.y - pa.y; let ecz = pc.z - pa.z
+    let edx = pd.x - pa.x; let edy = pd.y - pa.y; let edz = pd.z - pa.z
+    let n0x = ey * ecz - ez * ecy; let n0y = ez * ecx - ex * ecz; let n0z = ex * ecy - ey * ecx
+    let n1x = edy * ez - edz * ey; let n1y = edz * ex - edx * ez; let n1z = edx * ey - edy * ex
+    let l02 = n0x * n0x + n0y * n0y + n0z * n0z
+    let l12 = n1x * n1x + n1y * n1y + n1z * n1z
+    if !(l02 > 1.0e-32) || !(l12 > 1.0e-32) { return .None }
+    let inv_l01 = 1.0 / std.f64.sqrt(l02 * l12)
+    let sin_phi = (n1x * ecx + n1y * ecy + n1z * ecz) * std.f64.sqrt(e2) * inv_l01
+    let cos_phi = (n0x * n1x + n0y * n1y + n0z * n1z) * inv_l01
+    let phi = if cos_phi > 0.0 && sin_phi > -0.25 && sin_phi < 0.25 {
+        let s2 = sin_phi * sin_phi
+        sin_phi * (1.0 + s2 * (0.16666666666666666 + s2 * (0.075 + s2 * 0.044642857142857144)))
+    } else {
+        std.f64.atan2(sin_phi, cos_phi)
+    }
+    if std.f64.is_finite(phi) { .Some(phi) } else { .None }
+}
+
+@inline
+priv fn hinge_slider_stiffness(b: AvbdBend) -> f64 {
+    let c = b.hysteresis * 50.0
+    if b.stiffness > 0.0 {
+        let cap = 4.0 * b.stiffness
+        if c < cap { c } else { cap }
+    } else {
+        c
+    }
+}
+
+/// Accumulate dihedral bending + `2HB` Jenkins-slider hysteresis + Rayleigh damping
+/// for all hinges incident to vertex `i` (scalar `f64` inner loop).
+priv fn accum_bend_incident(
+    w: AvbdWorld, sc: AvbdScratch, i: u64, inv_h: f64,
+    mut grad: space3d.Vec3, mut hess: Sym3d,
+) {
+    let pi = std.f64.PI
+    let tau = 2.0 * pi
+    let (gx, gy, gz) = (grad.x, grad.y, grad.z)
+    let (hxx, hxy, hxz) = (hess.xx, hess.xy, hess.xz)
+    let (hyy, hyz, hzz) = (hess.yy, hess.yz, hess.zz)
+    let k0 = w.vbend_offsets[i].to_u64()
+    let k1 = w.vbend_offsets[i + 1].to_u64()
+    for k in k0..k1 {
+        let inc = w.vbend_items[k]
+        let bi = inc.elem.to_u64()
+        let b = w.bends[bi]
+        if !(b.stiffness > 0.0) && !(b.hysteresis > 0.0) { continue }
+        let pa = w.pos[b.a.to_u64()]
+        let pb = w.pos[b.b.to_u64()]
+        let pc = w.pos[b.c.to_u64()]
+        let pd = w.pos[b.d.to_u64()]
+        let ex = pb.x - pa.x; let ey = pb.y - pa.y; let ez = pb.z - pa.z
+        let e2 = ex * ex + ey * ey + ez * ez
+        if !(e2 > 1.0e-18) { continue }
+        let ecx = pc.x - pa.x; let ecy = pc.y - pa.y; let ecz = pc.z - pa.z
+        let edx = pd.x - pa.x; let edy = pd.y - pa.y; let edz = pd.z - pa.z
+        let n0x = ey * ecz - ez * ecy; let n0y = ez * ecx - ex * ecz; let n0z = ex * ecy - ey * ecx
+        let n1x = edy * ez - edz * ey; let n1y = edz * ex - edx * ez; let n1z = edx * ey - edy * ex
+        let l02 = n0x * n0x + n0y * n0y + n0z * n0z
+        let l12 = n1x * n1x + n1y * n1y + n1z * n1z
+        if !(l02 > 1.0e-32) || !(l12 > 1.0e-32) { continue }
+
+        let min_l = 0.02 * e2
+        let min_l2 = min_l * min_l
+        let e_len = std.f64.sqrt(e2)
+        let (sliver_w, inv_l01, s0, s1) = if l02 >= min_l2 && l12 >= min_l2 {
+            (1.0f64, 1.0 / std.f64.sqrt(l02 * l12), e_len / l02, e_len / l12)
+        } else {
+            let l0 = std.f64.sqrt(l02)
+            let l1 = std.f64.sqrt(l12)
+            let lm = if l0 < l1 { l0 } else { l1 }
+            let sv = lm / min_l
+            let sw = sv * sv * (3.0 - 2.0 * sv)
+            let l0s = if l0 < min_l { min_l } else { l0 }
+            let l1s = if l1 < min_l { min_l } else { l1 }
+            (sw, 1.0 / (l0 * l1), e_len / (l0 * l0s), e_len / (l1 * l1s))
+        }
+        if !(sliver_w > 1.0e-6) { continue }
+
+        // Identity: (n1 x n0) . e = e2 * (n1 . ec), avoiding a 3D cross product.
+        let sin_phi = (n1x * ecx + n1y * ecy + n1z * ecz) * e_len * inv_l01
+        let cos_phi = (n0x * n1x + n0y * n1y + n0z * n1z) * inv_l01
+        let phi = if cos_phi > 0.0 && sin_phi > -0.25 && sin_phi < 0.25 {
+            let s2 = sin_phi * sin_phi
+            sin_phi * (1.0 + s2 * (0.16666666666666666 + s2 * (0.075 + s2 * 0.044642857142857144)))
+        } else {
+            std.f64.atan2(sin_phi, cos_phi)
+        }
+        if !(phi >= -4.0 && phi <= 4.0) { continue }
+
+        let st = w.bend_state[bi]
+        let dr = phi - st.rest_angle
+        if dr > pi { dr -= tau } else if dr < -pi { dr += tau }
+        let dp = phi - sc.bend_prev[bi]
+        if dp > pi { dp -= tau } else if dp < -pi { dp += tau }
+        let kd = b.stiffness * b.damping * inv_h
+        let torque = b.stiffness * dr + kd * dp
+        let k_tot = b.stiffness + kd
+        if b.hysteresis > 0.0 {
+            let elastic = 1.0 - w.cfg.bend_friction_share.to_f64()
+            let kf = hinge_slider_stiffness(b)
+            let delta = phi - st.hyst_angle
+            if delta > pi { delta -= tau } else if delta < -pi { delta += tau }
+            let trial = kf * delta
+            let at = if trial >= 0.0 { trial } else { -trial }
+            if at <= b.hysteresis {
+                torque += elastic * trial
+                k_tot += elastic * kf
+            } else {
+                let ad = if delta >= 0.0 { delta } else { -delta }
+                torque += elastic * (if delta >= 0.0 { b.hysteresis } else { -b.hysteresis })
+                if ad > 1.0e-12 { k_tot += elastic * b.hysteresis / ad }
+            }
+        }
+
+        let slot = inc.slot
+        let (jx, jy, jz) = if slot == 2u32 {
+            (n0x * s0, n0y * s0, n0z * s0)
+        } else if slot == 3u32 {
+            (n1x * s1, n1y * s1, n1z * s1)
+        } else {
+            let inv_e2 = 1.0 / e2
+            let c0 = (ex * ecx + ey * ecy + ez * ecz) * inv_e2
+            let c1 = (ex * edx + ey * edy + ez * edz) * inv_e2
+            let (w0, w1) = if slot == 1u32 { (-c0 * s0, -c1 * s1) } else { ((c0 - 1.0) * s0, (c1 - 1.0) * s1) }
+            (n0x * w0 + n1x * w1, n0y * w0 + n1y * w1, n0z * w0 + n1z * w1)
+        }
+        let tw = torque * sliver_w
+        let kw = k_tot * sliver_w
+        gx += jx * tw; gy += jy * tw; gz += jz * tw
+        hxx += kw * jx * jx
+        hxy += kw * jx * jy
+        hxz += kw * jx * jz
+        hyy += kw * jy * jy
+        hyz += kw * jy * jz
+        hzz += kw * jz * jz
+    }
+    grad.x = gx; grad.y = gy; grad.z = gz
+    hess.xx = hxx; hess.xy = hxy; hess.xz = hxz
+    hess.yy = hyy; hess.yz = hyz; hess.zz = hzz
+}
+
+/// Commit `2HB` Jenkins-slider slip and `dt`-scaled plastic rest-angle creep at substep end.
+priv fn commit_bend_history(mut w: AvbdWorld, mut sc: AvbdScratch, h: f64) {
+    let dry = w.cfg.bend_friction_share > 0.0
+    if dry { fill_scratch_vec(mut sc.bend_work, w.bodies.len(), 0.0) }
+    for bi in 0..w.bends.len() {
+        let b = w.bends[bi]
+        if !(b.hysteresis > 0.0) && !(b.creep > 0.0) { continue }
+        let .Some(phi) = dihedral_angle_f64(
+            w.pos[b.a.to_u64()], w.pos[b.b.to_u64()],
+            w.pos[b.c.to_u64()], w.pos[b.d.to_u64()],
+        ) else { continue }
+        let st = w.bend_state[bi]
+        let rest = st.rest_angle
+        let hyst = st.hyst_angle
+        if b.hysteresis > 0.0 {
+            if dry {
+                let body = w.vert_body[b.a.to_u64()].to_u64()
+                sc.bend_work[body] += b.hysteresis * std.f64.abs(wrap_angle_f64(phi - sc.bend_prev[bi]))
+            }
+            let dy = b.hysteresis / hinge_slider_stiffness(b)
+            let delta = wrap_angle_f64(phi - hyst)
+            if std.f64.abs(delta) > dy {
+                let sgn = if delta >= 0.0 { 1.0 } else { -1.0 }
+                hyst = wrap_angle_f64(phi - sgn * dy)
+            }
+        }
+        if b.creep > 0.0 {
+            let diff = wrap_angle_f64(phi - rest)
+            let ad = std.f64.abs(diff)
+            if ad > b.yield_rad {
+                let sgn = if diff >= 0.0 { 1.0 } else { -1.0 }
+                let x = b.creep * h
+                let frac = if x < 1.0e-4 { x * (1.0 - 0.5 * x) } else { 1.0 - std.f64.exp(-x) }
+                let shift = sgn * (ad - b.yield_rad) * std.f64.clamp(frac, 0.0, 1.0)
+                rest = std.f64.clamp(rest + shift, -3.05, 3.05)
+            }
+        }
+        w.bend_state[bi] = AvbdBendState { rest_angle: rest, hyst_angle: hyst }
+    }
+}

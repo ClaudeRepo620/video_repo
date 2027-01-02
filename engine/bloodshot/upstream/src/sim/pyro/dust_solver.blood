@@ -1,0 +1,518 @@
+/// Private staggered-MAC 3D incompressible Navier-Stokes kernels for `DustSim` (`dust.blood`).
+///
+/// Implements obstacle rasterization with mass-conserving pushout, negative buoyancy,
+/// Fedkiw (2001) vorticity confinement, RK2 semi-Lagrangian + clamped MacCormack
+/// advection (Selle et al. 2008), Zehnder et al. (2018) advection-reflection,
+/// Red-Black Gauss-Seidel SOR pressure projection, conservative upwind Stokes
+/// settling, and advected rest-map coordinates.
+namespace bloodshot
+
+priv const DUST_SOR_OMEGA: f32 = 1.62f32
+priv const DUST_BUOY_RHO_CAP: f32 = 8.0f32
+
+@inline
+priv fn dustsim_clamp_vec(v: V3, max_len: f32) -> V3 {
+    let l2 = v.x * v.x + v.y * v.y + v.z * v.z
+    if !std.f32.is_finite(l2) { return v3(0.0, 0.0, 0.0) }
+    if l2 <= max_len * max_len { return v }
+    let s = max_len / std.f32.sqrt(l2)
+    v3(v.x * s, v.y * s, v.z * s)
+}
+
+@inline
+priv fn DustSim.clamp_scalar(x: f32, lim: f32) -> f32 {
+    if !std.f32.is_finite(x) { 0.0f32 } else { std.f32.clamp(x, -lim, lim) }
+}
+
+priv fn dustsim_max_speed(s: DustSim, obstacles: [DustObstacle]) -> f32 {
+    let m = s.drift_mps
+    for i in 0u64..s.u.len() {
+        let a = std.f32.abs(s.u[i])
+        if a > m { m = a }
+    }
+    for i in 0u64..s.v.len() {
+        let a = std.f32.abs(s.v[i])
+        if a > m { m = a }
+    }
+    for i in 0u64..s.w.len() {
+        let a = std.f32.abs(s.w[i])
+        if a > m { m = a }
+    }
+    for i in 0u64..obstacles.len() {
+        let vel = match obstacles[i] {
+            .Sphere { velocity, .. } => velocity
+            .Box { velocity, .. } => velocity
+        }
+        if dustsim_finite_v3(vel) {
+            let sp = vel.length()
+            if sp > m { m = sp }
+        }
+    }
+    std.f32.min(m, DUST_MAX_SPEED)
+}
+
+priv fn dustsim_cell_vel(s: DustSim, x: u64, y: u64, z: u64) -> V3 {
+    v3(
+        0.5f32 * (s.u[dustsim_uidx(s, x, y, z)] + s.u[dustsim_uidx(s, x + 1u64, y, z)]),
+        0.5f32 * (s.v[dustsim_vidx(s, x, y, z)] + s.v[dustsim_vidx(s, x, y + 1u64, z)]),
+        0.5f32 * (s.w[dustsim_widx(s, x, y, z)] + s.w[dustsim_widx(s, x, y, z + 1u64)]),
+    )
+}
+
+priv fn DustSim.apply_forces(mut s: DustSim, mut sc: DustScratch, dt: f32) {
+    // 1. Cold, heavy-dust negative buoyancy (Boussinesq).
+    if s.settle_m_s2 > 0.0f32 {
+        let gdt = s.settle_m_s2 * dt
+        for z in 0u64..s.nz {
+            for y in 1u64..s.ny {
+                for x in 0u64..s.nx {
+                    let ib = dustsim_cidx(s, x, y - 1u64, z)
+                    let it = dustsim_cidx(s, x, y, z)
+                    if s.solid[ib] != 0u8 || s.solid[it] != 0u8 { continue }
+                    let rho = std.f32.min(0.5f32 * (s.density[ib] + s.density[it]), DUST_BUOY_RHO_CAP)
+                    s.v[dustsim_vidx(s, x, y, z)] -= gdt * rho
+                }
+            }
+        }
+    }
+    // 2. Fedkiw (2001) vorticity confinement.
+    if s.vorticity > 0.0f32 && s.nx >= 3u64 && s.ny >= 3u64 && s.nz >= 3u64 {
+        s.apply_vorticity(mut sc, dt)
+    }
+    // 3. Ambient air drag.
+    if s.drag_per_s > 0.0f32 {
+        let damp = std.f32.exp(-s.drag_per_s * dt)
+        for elem in mut s.u { elem *= damp }
+        for elem in mut s.v { elem *= damp }
+        for elem in mut s.w { elem *= damp }
+    }
+    dustsim_enforce_boundaries(mut s)
+}
+
+priv fn DustSim.apply_vorticity(mut s: DustSim, mut sc: DustScratch, dt: f32) {
+    let n = s.nx * s.ny * s.nz
+    // Alias scratch buffers (fwd=wx, bwd=wy, u0=wz, v0=wm); only wm is read on boundary/solid cells.
+    for i in 0u64..n { sc.v0[i] = 0.0f32 }
+    let inv_2h = 0.5f32 / s.cell_m
+    for z in 1u64..(s.nz - 1u64) {
+        for y in 1u64..(s.ny - 1u64) {
+            for x in 1u64..(s.nx - 1u64) {
+                let idx = dustsim_cidx(s, x, y, z)
+                if s.solid[idx] != 0u8 { continue }
+                let xp = dustsim_cell_vel(s, x + 1u64, y, z)
+                let xm = dustsim_cell_vel(s, x - 1u64, y, z)
+                let yp = dustsim_cell_vel(s, x, y + 1u64, z)
+                let ym = dustsim_cell_vel(s, x, y - 1u64, z)
+                let zp = dustsim_cell_vel(s, x, y, z + 1u64)
+                let zm = dustsim_cell_vel(s, x, y, z - 1u64)
+                let cx = ((yp.z - ym.z) - (zp.y - zm.y)) * inv_2h
+                let cy = ((zp.x - zm.x) - (xp.z - xm.z)) * inv_2h
+                let cz = ((xp.y - xm.y) - (yp.x - ym.x)) * inv_2h
+                sc.fwd[idx] = cx
+                sc.bwd[idx] = cy
+                sc.u0[idx] = cz
+                sc.v0[idx] = std.f32.sqrt(cx * cx + cy * cy + cz * cz)
+            }
+        }
+    }
+    let eps = 1.0e-5f32 / s.cell_m
+    let gain = 0.5f32 * s.vorticity * s.cell_m * dt
+    for z in 1u64..(s.nz - 1u64) {
+        for y in 1u64..(s.ny - 1u64) {
+            for x in 1u64..(s.nx - 1u64) {
+                let idx = dustsim_cidx(s, x, y, z)
+                if s.solid[idx] != 0u8 || sc.v0[idx] <= 1.0e-6f32 { continue }
+                let ex = (sc.v0[dustsim_cidx(s, x + 1u64, y, z)] - sc.v0[dustsim_cidx(s, x - 1u64, y, z)]) * inv_2h
+                let ey = (sc.v0[dustsim_cidx(s, x, y + 1u64, z)] - sc.v0[dustsim_cidx(s, x, y - 1u64, z)]) * inv_2h
+                let ez = (sc.v0[dustsim_cidx(s, x, y, z + 1u64)] - sc.v0[dustsim_cidx(s, x, y, z - 1u64)]) * inv_2h
+                let el = std.f32.sqrt(ex * ex + ey * ey + ez * ez) + eps
+                let nx_ = ex / el
+                let ny_ = ey / el
+                let nz_ = ez / el
+                let fx = (ny_ * sc.u0[idx] - nz_ * sc.bwd[idx]) * gain
+                let fy = (nz_ * sc.fwd[idx] - nx_ * sc.u0[idx]) * gain
+                let fz = (nx_ * sc.bwd[idx] - ny_ * sc.fwd[idx]) * gain
+                s.u[dustsim_uidx(s, x, y, z)] += fx
+                s.u[dustsim_uidx(s, x + 1u64, y, z)] += fx
+                s.v[dustsim_vidx(s, x, y, z)] += fy
+                s.v[dustsim_vidx(s, x, y + 1u64, z)] += fy
+                s.w[dustsim_widx(s, x, y, z)] += fz
+                s.w[dustsim_widx(s, x, y, z + 1u64)] += fz
+            }
+        }
+    }
+}
+
+priv fn DustSim.project_vel(
+    mut s: DustSim, mut u: Vec<f32>, mut v: Vec<f32>, mut w: Vec<f32>,
+    mut diag_buf: Vec<f32>, iters: u32,
+) {
+    dustsim_enforce_faces(s, mut u, mut v, mut w)
+    let n = s.nx * s.ny * s.nz
+    for i in 0u64..n { s.pressure[i] = 0.0f32 }
+    let has_solid = false
+    for z in 0u64..s.nz {
+        for y in 0u64..s.ny {
+            for x in 0u64..s.nx {
+                let idx = dustsim_cidx(s, x, y, z)
+                if s.solid[idx] != 0u8 {
+                    s.div[idx] = 0.0f32
+                    has_solid = true
+                } else {
+                    let du = u[dustsim_uidx(s, x + 1u64, y, z)] - u[dustsim_uidx(s, x, y, z)]
+                    let dv = v[dustsim_vidx(s, x, y + 1u64, z)] - v[dustsim_vidx(s, x, y, z)]
+                    let dw = w[dustsim_widx(s, x, y, z + 1u64)] - w[dustsim_widx(s, x, y, z)]
+                    s.div[idx] = du + dv + dw
+                }
+            }
+        }
+    }
+    let close_bot = !s.open_bounds || s.floor_closed
+    if has_solid {
+        s.build_sor_diag(mut diag_buf)
+        let dv = diag_buf.view_of()
+        for _ in 0u32..iters {
+            s.sor_sweep_solid(0u64, close_bot, dv)
+            s.sor_sweep_solid(1u64, close_bot, dv)
+        }
+    } else {
+        for _ in 0u32..iters {
+            s.sor_sweep_fluid(0u64, close_bot)
+            s.sor_sweep_fluid(1u64, close_bot)
+        }
+    }
+    // Subtract pressure gradient on fluid-fluid and open-boundary faces.
+    for z in 0u64..s.nz {
+        for y in 0u64..s.ny {
+            if s.open_bounds && s.solid[dustsim_cidx(s, 0u64, y, z)] == 0u8 {
+                u[dustsim_uidx(s, 0u64, y, z)] -= s.pressure[dustsim_cidx(s, 0u64, y, z)]
+            }
+            if s.open_bounds && s.solid[dustsim_cidx(s, s.nx - 1u64, y, z)] == 0u8 {
+                u[dustsim_uidx(s, s.nx, y, z)] += s.pressure[dustsim_cidx(s, s.nx - 1u64, y, z)]
+            }
+            for x in 1u64..s.nx {
+                let il = dustsim_cidx(s, x - 1u64, y, z)
+                let ir = dustsim_cidx(s, x, y, z)
+                if s.solid[il] == 0u8 && s.solid[ir] == 0u8 {
+                    u[dustsim_uidx(s, x, y, z)] -= s.pressure[ir] - s.pressure[il]
+                }
+            }
+        }
+    }
+    for z in 0u64..s.nz {
+        for x in 0u64..s.nx {
+            if !close_bot && s.solid[dustsim_cidx(s, x, 0u64, z)] == 0u8 {
+                v[dustsim_vidx(s, x, 0u64, z)] -= s.pressure[dustsim_cidx(s, x, 0u64, z)]
+            }
+            if s.open_bounds && s.solid[dustsim_cidx(s, x, s.ny - 1u64, z)] == 0u8 {
+                v[dustsim_vidx(s, x, s.ny, z)] += s.pressure[dustsim_cidx(s, x, s.ny - 1u64, z)]
+            }
+        }
+        for y in 1u64..s.ny {
+            for x in 0u64..s.nx {
+                let ib = dustsim_cidx(s, x, y - 1u64, z)
+                let it = dustsim_cidx(s, x, y, z)
+                if s.solid[ib] == 0u8 && s.solid[it] == 0u8 {
+                    v[dustsim_vidx(s, x, y, z)] -= s.pressure[it] - s.pressure[ib]
+                }
+            }
+        }
+    }
+    for y in 0u64..s.ny {
+        for x in 0u64..s.nx {
+            if s.open_bounds && s.solid[dustsim_cidx(s, x, y, 0u64)] == 0u8 {
+                w[dustsim_widx(s, x, y, 0u64)] -= s.pressure[dustsim_cidx(s, x, y, 0u64)]
+            }
+            if s.open_bounds && s.solid[dustsim_cidx(s, x, y, s.nz - 1u64)] == 0u8 {
+                w[dustsim_widx(s, x, y, s.nz)] += s.pressure[dustsim_cidx(s, x, y, s.nz - 1u64)]
+            }
+        }
+    }
+    for z in 1u64..s.nz {
+        for y in 0u64..s.ny {
+            for x in 0u64..s.nx {
+                let ik = dustsim_cidx(s, x, y, z - 1u64)
+                let if_ = dustsim_cidx(s, x, y, z)
+                if s.solid[ik] == 0u8 && s.solid[if_] == 0u8 {
+                    w[dustsim_widx(s, x, y, z)] -= s.pressure[if_] - s.pressure[ik]
+                }
+            }
+        }
+    }
+    dustsim_enforce_faces(s, mut u, mut v, mut w)
+}
+
+@inline
+priv fn DustSim.sor_cell_boundary(
+    mut s: DustSim, x: u64, y: u64, z: u64, idx: u64, close_bot: bool,
+) {
+    if s.solid[idx] != 0u8 { return }
+    let (nx, ny, nz) = (s.nx, s.ny, s.nz)
+    let sxy = nx * ny
+    let open = s.open_bounds
+    let sum = 0.0f32
+    let diag = 0.0f32
+    if x > 0u64 {
+        if s.solid[idx - 1u64] == 0u8 { sum += s.pressure[idx - 1u64]; diag += 1.0f32 }
+    } else if open { diag += 1.0f32 }
+    if x + 1u64 < nx {
+        if s.solid[idx + 1u64] == 0u8 { sum += s.pressure[idx + 1u64]; diag += 1.0f32 }
+    } else if open { diag += 1.0f32 }
+    if y > 0u64 {
+        if s.solid[idx - nx] == 0u8 { sum += s.pressure[idx - nx]; diag += 1.0f32 }
+    } else if !close_bot { diag += 1.0f32 }
+    if y + 1u64 < ny {
+        if s.solid[idx + nx] == 0u8 { sum += s.pressure[idx + nx]; diag += 1.0f32 }
+    } else if open { diag += 1.0f32 }
+    if z > 0u64 {
+        if s.solid[idx - sxy] == 0u8 { sum += s.pressure[idx - sxy]; diag += 1.0f32 }
+    } else if open { diag += 1.0f32 }
+    if z + 1u64 < nz {
+        if s.solid[idx + sxy] == 0u8 { sum += s.pressure[idx + sxy]; diag += 1.0f32 }
+    } else if open { diag += 1.0f32 }
+    if diag > 0.0f32 {
+        let gs = (sum - s.div[idx]) / diag
+        let cur = s.pressure[idx]
+        s.pressure[idx] = cur + DUST_SOR_OMEGA * (gs - cur)
+    }
+}
+
+priv fn DustSim.build_sor_diag(s: DustSim, mut diag_buf: Vec<f32>) {
+    let (nx, ny, nz) = (s.nx, s.ny, s.nz)
+    if nx < 3u64 || ny < 3u64 || nz < 3u64 { return }
+    let sxy = nx * ny
+    for z in 1u64..(nz - 1u64) {
+        for y in 1u64..(ny - 1u64) {
+            let row = z * sxy + y * nx
+            for x in 1u64..(nx - 1u64) {
+                let idx = row + x
+                if s.solid[idx] != 0u8 {
+                    diag_buf[idx] = 0.0f32
+                } else {
+                    let d = 0.0f32
+                    if s.solid[idx - 1u64] == 0u8 { d += 1.0f32 }
+                    if s.solid[idx + 1u64] == 0u8 { d += 1.0f32 }
+                    if s.solid[idx - nx] == 0u8 { d += 1.0f32 }
+                    if s.solid[idx + nx] == 0u8 { d += 1.0f32 }
+                    if s.solid[idx - sxy] == 0u8 { d += 1.0f32 }
+                    if s.solid[idx + sxy] == 0u8 { d += 1.0f32 }
+                    diag_buf[idx] = d
+                }
+            }
+        }
+    }
+}
+
+/// Branchless-interior RBGS-SOR sweep when no cell in the domain is solid.
+priv fn DustSim.sor_sweep_fluid(mut s: DustSim, color: u64, close_bot: bool) {
+    let (nx, ny, nz) = (s.nx, s.ny, s.nz)
+    let sxy = nx * ny
+    let x_last = nx - 1u64
+    for z in 0u64..nz {
+        let z_in = z > 0u64 && z + 1u64 < nz
+        for y in 0u64..ny {
+            let row = z * sxy + y * nx
+            let start = (z + y + color) & 1u64
+            if z_in && y > 0u64 && y + 1u64 < ny && nx >= 3u64 {
+                if start == 0u64 { s.sor_cell_boundary(0u64, y, z, row, close_bot) }
+                let x = if start == 0u64 { 2u64 } else { 1u64 }
+                while x < x_last {
+                    let idx = row + x
+                    let sum = s.pressure[idx - 1u64] + s.pressure[idx + 1u64]
+                        + s.pressure[idx - nx] + s.pressure[idx + nx]
+                        + s.pressure[idx - sxy] + s.pressure[idx + sxy]
+                    let gs = (sum - s.div[idx]) / 6.0f32
+                    let cur = s.pressure[idx]
+                    s.pressure[idx] = cur + DUST_SOR_OMEGA * (gs - cur)
+                    x += 2u64
+                }
+                if x == x_last { s.sor_cell_boundary(x_last, y, z, row + x_last, close_bot) }
+            } else {
+                let x = start
+                while x < nx {
+                    s.sor_cell_boundary(x, y, z, row + x, close_bot)
+                    x += 2u64
+                }
+            }
+        }
+    }
+}
+
+/// RBGS-SOR sweep with precomputed interior fluid-neighbor counts (`pressure` stays `0.0` on solids).
+priv fn DustSim.sor_sweep_solid(mut s: DustSim, color: u64, close_bot: bool, diag_buf: [f32]) {
+    let (nx, ny, nz) = (s.nx, s.ny, s.nz)
+    let sxy = nx * ny
+    let x_last = nx - 1u64
+    for z in 0u64..nz {
+        let z_in = z > 0u64 && z + 1u64 < nz
+        for y in 0u64..ny {
+            let row = z * sxy + y * nx
+            let start = (z + y + color) & 1u64
+            if z_in && y > 0u64 && y + 1u64 < ny && nx >= 3u64 {
+                if start == 0u64 { s.sor_cell_boundary(0u64, y, z, row, close_bot) }
+                let x = if start == 0u64 { 2u64 } else { 1u64 }
+                while x < x_last {
+                    let idx = row + x
+                    let d = diag_buf[idx]
+                    if d > 0.0f32 {
+                        let sum = s.pressure[idx - 1u64] + s.pressure[idx + 1u64]
+                            + s.pressure[idx - nx] + s.pressure[idx + nx]
+                            + s.pressure[idx - sxy] + s.pressure[idx + sxy]
+                        let gs = (sum - s.div[idx]) / d
+                        let cur = s.pressure[idx]
+                        s.pressure[idx] = cur + DUST_SOR_OMEGA * (gs - cur)
+                    }
+                    x += 2u64
+                }
+                if x == x_last { s.sor_cell_boundary(x_last, y, z, row + x_last, close_bot) }
+            } else {
+                let x = start
+                while x < nx {
+                    s.sor_cell_boundary(x, y, z, row + x, close_bot)
+                    x += 2u64
+                }
+            }
+        }
+    }
+}
+
+priv fn DustSim.reflect_in_place(proj: [f32], mut adv: Vec<f32>) {
+    for i in 0u64..proj.len() {
+        adv[i] = DustSim.clamp_scalar(2.0f32 * proj[i] - adv[i], DUST_MAX_SPEED)
+    }
+}
+
+/// Conservative 1D upwind downward Stokes settling; zero flux across solid/floor faces.
+/// Sub-cycles when `drift_mps * dt / cell_m > 0.9` so high CFL does not throttle settling.
+priv fn DustSim.settle_stokes(mut s: DustSim, dt: f32) {
+    if s.drift_mps <= 0.0f32 || !std.f32.is_finite(s.drift_mps) { return }
+    if dt <= 0.0f32 || !std.f32.is_finite(dt) || s.cell_m <= 0.0f32 || !std.f32.is_finite(s.cell_m) { return }
+    let courant = s.drift_mps.to_f64() * dt.to_f64() / s.cell_m.to_f64()
+    if !std.f64.is_finite(courant) || courant <= 0.0 { return }
+    let raw_f32 = s.drift_mps * dt / s.cell_m
+    let (passes, frac) = if std.f32.is_finite(raw_f32) && raw_f32 <= 0.9f32 {
+        (1u64, std.f32.clamp(raw_f32, 0.0f32, 0.9f32))
+    } else {
+        let cap = std.num.max<u64>(s.ny * 2u64, 1u64)
+        let raw_passes = std.f64.ceil(courant / 0.9)
+        let p = if !std.f64.is_finite(raw_passes) || raw_passes >= cap.to_f64() {
+            cap
+        } else if raw_passes <= 1.0 {
+            1u64
+        } else {
+            raw_passes.to_u64()
+        }
+        (p, std.f32.clamp(std.f64.min(courant / p.to_f64(), 0.9).to_f32(), 0.0f32, 0.9f32))
+    }
+    if frac <= 0.0f32 { return }
+    let close_bot = !s.open_bounds || s.floor_closed
+    let (nx, ny, nz) = (s.nx, s.ny, s.nz)
+    let sxy = nx * ny
+    for _ in 0u64..passes {
+        for z in 0u64..nz {
+            let zb = z * sxy
+            if !close_bot {
+                for x in 0u64..nx {
+                    let i0 = zb + x
+                    if s.solid[i0] == 0u8 { s.density[i0] -= s.density[i0] * frac }
+                }
+            }
+            for y in 1u64..ny {
+                let rt = zb + y * nx
+                let rb = rt - nx
+                for x in 0u64..nx {
+                    let it = rt + x
+                    let ib = rb + x
+                    if s.solid[it] != 0u8 || s.solid[ib] != 0u8 { continue }
+                    let flux = s.density[it] * frac
+                    s.density[it] -= flux
+                    s.density[ib] += flux
+                }
+            }
+        }
+    }
+}
+
+priv fn dustsim_substep(mut s: DustSim, dt: f32, obstacles: [DustObstacle]) {
+    let sc = std.mem.replace(mut s.scratch, DustScratch {})
+    dustsim_prepare_scratch(mut sc, s.nx, s.ny, s.nz, s.advect_reflect)
+    dustsim_rasterize_obstacles(mut s, obstacles)
+    dustsim_enforce_boundaries(mut s)
+    s.apply_forces(mut sc, dt)
+
+    if s.advect_reflect {
+        let half = 0.5f32 * dt
+        advect_dust_maccormack(s, s.u.view_of(), .U, s.u.view_of(), s.v.view_of(), s.w.view_of(), half, mut sc.fwd, mut sc.bwd, mut sc.u0)
+        advect_dust_maccormack(s, s.v.view_of(), .V, s.u.view_of(), s.v.view_of(), s.w.view_of(), half, mut sc.fwd, mut sc.bwd, mut sc.v0)
+        advect_dust_maccormack(s, s.w.view_of(), .W, s.u.view_of(), s.v.view_of(), s.w.view_of(), half, mut sc.fwd, mut sc.bwd, mut sc.w0)
+        dustsim_copy_into(sc.u0.view_of(), mut sc.u1)
+        dustsim_copy_into(sc.v0.view_of(), mut sc.v1)
+        dustsim_copy_into(sc.w0.view_of(), mut sc.w1)
+        let mid_iters = std.num.max<u32>(s.pressure_iters / 2u32, 6u32)
+        s.project_vel(mut sc.u1, mut sc.v1, mut sc.w1, mut sc.fwd, mid_iters)
+        DustSim.reflect_in_place(sc.u1.view_of(), mut sc.u0)
+        DustSim.reflect_in_place(sc.v1.view_of(), mut sc.v0)
+        DustSim.reflect_in_place(sc.w1.view_of(), mut sc.w0)
+        let un = std.mem.take(mut s.u)
+        let vn = std.mem.take(mut s.v)
+        let wn = std.mem.take(mut s.w)
+        advect_dust_maccormack(s, sc.u0.view_of(), .U, sc.u1.view_of(), sc.v1.view_of(), sc.w1.view_of(), half, mut sc.fwd, mut sc.bwd, mut un)
+        advect_dust_maccormack(s, sc.v0.view_of(), .V, sc.u1.view_of(), sc.v1.view_of(), sc.w1.view_of(), half, mut sc.fwd, mut sc.bwd, mut vn)
+        advect_dust_maccormack(s, sc.w0.view_of(), .W, sc.u1.view_of(), sc.v1.view_of(), sc.w1.view_of(), half, mut sc.fwd, mut sc.bwd, mut wn)
+        s.project_vel(mut un, mut vn, mut wn, mut sc.fwd, s.pressure_iters)
+        s.u = move un
+        s.v = move vn
+        s.w = move wn
+    } else {
+        advect_dust_maccormack(s, s.u.view_of(), .U, s.u.view_of(), s.v.view_of(), s.w.view_of(), dt, mut sc.fwd, mut sc.bwd, mut sc.u0)
+        advect_dust_maccormack(s, s.v.view_of(), .V, s.u.view_of(), s.v.view_of(), s.w.view_of(), dt, mut sc.fwd, mut sc.bwd, mut sc.v0)
+        advect_dust_maccormack(s, s.w.view_of(), .W, s.u.view_of(), s.v.view_of(), s.w.view_of(), dt, mut sc.fwd, mut sc.bwd, mut sc.w0)
+        s.project_vel(mut sc.u0, mut sc.v0, mut sc.w0, mut sc.fwd, s.pressure_iters)
+        sc.u0 = std.mem.replace(mut s.u, std.mem.take(mut sc.u0))
+        sc.v0 = std.mem.replace(mut s.v, std.mem.take(mut sc.v0))
+        sc.w0 = std.mem.replace(mut s.w, std.mem.take(mut sc.w0))
+    }
+
+    // Advect dust density, settle, and decay before advecting rest-map coordinates so
+    // empty air (density < 1e-5) skips RK2 backtracing and anchors directly to world coords.
+    advect_dust_density(s, s.density.view_of(), s.u.view_of(), s.v.view_of(), s.w.view_of(), dt, mut sc.fwd, mut sc.bwd, mut sc.cell)
+    sc.cell = std.mem.replace(mut s.density, std.mem.take(mut sc.cell))
+
+    s.settle_stokes(dt)
+    let decay = if s.decay_per_s > 0.0f32 { std.f32.exp(-s.decay_per_s * dt) } else { 1.0f32 }
+    let n = s.nx * s.ny * s.nz
+    for idx in 0u64..n {
+        let d = s.density[idx] * decay
+        s.density[idx] = if s.solid[idx] != 0u8 || !std.f32.is_finite(d) || d <= 0.0f32 { 0.0f32 } else { d }
+    }
+
+    advect_dust_rest(mut s, mut sc, dt / s.cell_m)
+    s.scratch = move sc
+}
+
+/// Normalized local missing-band velocity energy in `[0, 1]` (Kim et al. 2008).
+priv fn dustsim_missing_band_energy(s: DustSim) -> Vec<f32> {
+    let n = s.nx * s.ny * s.nz
+    let out = Vec.filled<f32>(n, 0.0f32)
+    if s.nx < 3u64 || s.ny < 3u64 || s.nz < 3u64 { return out }
+    for z in 1u64..(s.nz - 1u64) {
+        for y in 1u64..(s.ny - 1u64) {
+            for x in 1u64..(s.nx - 1u64) {
+                let idx = dustsim_cidx(s, x, y, z)
+                if s.solid[idx] != 0u8 { continue }
+                let vc = dustsim_cell_vel(s, x, y, z)
+                let avg = dustsim_cell_vel(s, x - 1u64, y, z)
+                    .add(dustsim_cell_vel(s, x + 1u64, y, z))
+                    .add(dustsim_cell_vel(s, x, y - 1u64, z))
+                    .add(dustsim_cell_vel(s, x, y + 1u64, z))
+                    .add(dustsim_cell_vel(s, x, y, z - 1u64))
+                    .add(dustsim_cell_vel(s, x, y, z + 1u64))
+                    .mul(1.0f32 / 6.0f32)
+                let hp = vc.sub(avg).length()
+                let e = hp / (hp + 0.5f32)
+                out[idx] = if std.f32.is_finite(e) { e } else { 0.0f32 }
+            }
+        }
+    }
+    out
+}

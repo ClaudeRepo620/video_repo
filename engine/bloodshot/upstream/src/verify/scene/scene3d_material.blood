@@ -1,0 +1,628 @@
+/// Fast CPU material and draw-record checks for `Scene3D` during `--lint`.
+/// `MatExt` side-tables, volume/field-record checks, and non-macOS skip advisories
+/// live in `src/verify/scene/scene3d_mat_ext.blood`.
+namespace bloodshot
+
+// Packed slot offsets within one `INST_WORDS` (104-float) draw record.
+priv const MAT_WETNESS_SLOT: u64 = 3
+priv const MAT_WEATHERING_SLOT: u64 = 11
+priv const MAT_ORIGIN_SLOT: u64 = 12
+priv const MAT_ORIGIN_TAG_SLOT: u64 = INST_ORIGIN + 3
+priv const MAT_ANISOTROPY_SLOT: u64 = 32
+priv const MAT_DISPERSION_SLOT: u64 = 34
+priv const MAT_PHASE_SLOT: u64 = 38
+priv const MAT_COAT_COLOR_SLOT: u64 = 48
+priv const MAT_COAT_IOR_SLOT: u64 = 51
+priv const MAT_FILM_THICKNESS_SLOT: u64 = 52
+priv const MAT_FILM_IOR_SLOT: u64 = 53
+priv const MAT_FILM_SIGMA_SLOT: u64 = 54
+priv const MAT_REFLECTION_SET_SLOT: u64 = INST_CLOSE + 7
+priv const MAT_SUBSURFACE_SLOT: u64 = INST_CLOSE + 11
+priv const MAT_DIFFUSE_TRANSMISSION_SLOT: u64 = INST_CTL + 6
+priv const MAT_AIR_BOX_ENABLED: u64 = 75
+// 9 wrap modes * 4096 map slots - 1, matching `bs_material_validate`.
+priv const MAT_ALPHA_BINDING_MAX: f32 = 36863.0
+priv const MAT_PANE_SLOPE_MAX: f32 = 0.087267
+
+@inline priv fn scene3d_in_range(x: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(x) && x >= lo && x <= hi
+}
+
+@inline priv fn scene3d_nonneg(x: f32) -> bool {
+    std.f32.is_finite(x) && x >= 0.0
+}
+
+@inline priv fn scene3d_positive(x: f32) -> bool {
+    std.f32.is_finite(x) && x > 0.0
+}
+
+@inline priv fn scene3d_integer(x: f32, lo: f32, hi: f32) -> bool {
+    std.f32.is_finite(x) && x >= lo && x <= hi && std.f32.floor(x) == x
+}
+
+@inline priv fn scene3d_alpha_binding(normal_y_sign: f32) -> f32 {
+    let tag = std.f32.abs(normal_y_sign) - 1.0
+    if tag >= INST_HOLDOUT_BIT { tag - INST_HOLDOUT_BIT } else { tag }
+}
+
+@inline priv fn scene3d_mat_err(frame: u64, k: u64, reason: str) -> Error {
+    err(ErrorKind.Verify, "frame $frame: invalid Scene3D material (object $k: $reason)")
+}
+
+priv fn scene3d_instance_label(scene: Scene3D, draw_idx: u64) -> str {
+    let n = scene.name_spans.len()
+    let i: u64 = 0
+    while i + 2 < n {
+        if scene.name_spans[i] == draw_idx {
+            let start = scene.name_spans[i + 1]
+            let len = scene.name_spans[i + 2]
+            if len == 0 || start + len > scene.name_bytes.len() { return "" }
+            let out = " '"
+            for bi in start..(start + len) {
+                let b = scene.name_bytes[bi]
+                if b >= 32u8 && b < 127u8 { out.push_byte(b) } else { out.push("?") }
+            }
+            out.push("'")
+            return out
+        }
+        i += 3
+    }
+    ""
+}
+
+/// Returns a formatted `"invalid Scene3D mesh id (...)"` reason for the first
+/// invalid or out-of-range `MeshId` in `scene`, including any recorded
+/// `Geometry3D.add` rejection when the `0xFFFF_FFFF` sentinel is referenced.
+priv fn scene3d_invalid_mesh_detail(scene: Scene3D, mesh_count: u64, rejection: Option<(u64, str)>) -> Option<str> {
+    let n = scene.params.len()
+    if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return .None }
+    let count = (n - CAM_WORDS) / INST_WORDS
+    let invalid_f = MESH_INVALID_ID.to_f32()
+    let limit = mesh_count.to_f64()
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        let idf = scene.params[base + INST_MESH]
+        if !std.f32.is_finite(idf) || idf < 0.0 || std.f32.floor(idf) != idf || idf.to_f64() >= limit {
+            let label = scene3d_instance_label(scene, k)
+            if idf == invalid_f {
+                let why = match rejection {
+                    .Some((slot, reason)) => "; last Geometry3D.add rejection at slot $slot: $reason"
+                    .None => ""
+                }
+                return .Some("invalid Scene3D mesh id (object $k$label: empty or rejected mesh sentinel 0xFFFF_FFFF; bank has $mesh_count meshes$why)")
+            }
+            return .Some("invalid Scene3D mesh id (object $k$label: mesh=$idf out of range for $mesh_count meshes)")
+        }
+    }
+    .None
+}
+
+/// Rejects invalid or out-of-range `MeshId`s in packed `Scene3D` draw records
+/// (including the `0xFFFF_FFFF` sentinel returned by `Geometry3D.add` for empty
+/// or invalid meshes), matching the native GPU hosts' unconditional check.
+priv fn check_scene3d_meshes(scene: Scene3D, mesh_count: u64, frame: u64, rejection: Option<(u64, str)> = .None) fails { Error } {
+    if scene3d_invalid_mesh_detail(scene, mesh_count, rejection) is .Some(detail) {
+        fail err(ErrorKind.Verify, "frame $frame: $detail")
+    }
+}
+
+/// Mirrors the `sss` compatibility checks in `bs_material_validate`.
+priv fn check_scene3d_subsurface(p: [f32], base: u64, kind: f32, frame: u64, k: u64) fails { Error } {
+    if kind != DRAW_KIND_INSTANCE { fail scene3d_mat_err(frame, k, "subsurface requires ordinary instance (kind=$kind)") }
+    if p[base + INST_CTL + 3] == 6.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with fiber") }
+    let ior = p[base + INST_IOR]
+    let trans = p[base + INST_TRANSMISSION]
+    if ior > 1.0 && trans >= 1.0 {
+        fail scene3d_mat_err(frame, k, "subsurface cannot combine with full dielectric transmission (ior=$ior, transmission=$trans)")
+    }
+    if p[base + MAT_DIFFUSE_TRANSMISSION_SLOT] == INST_SSS_RW_DT_CONFLICT {
+        fail scene3d_mat_err(frame, k, "subsurface_random_walk cannot combine with diffuse_transmission; set subsurface_random_walk: false or clear diffuse_transmission")
+    }
+    let metallic = p[base + INST_METALLIC]
+    let has_metal_map = p[base + INST_MR_MAP] > 0.0 || p[base + INST_METALLIC_MAP] > 0.0
+    if metallic >= 1.0 && !has_metal_map {
+        fail scene3d_mat_err(frame, k, "subsurface cannot combine with metallic=$metallic")
+    }
+    let wetness = p[base + MAT_WETNESS_SLOT]
+    if wetness > 0.0 { fail scene3d_mat_err(frame, k, "subsurface cannot combine with wetness=$wetness") }
+}
+
+/// Mirrors the `kind == 0` OpenPBR and instance range checks in `src/mac/pathtrace_material_mac.m`.
+priv fn check_scene3d_instance_ranges(p: [f32], base: u64, frame: u64, k: u64) fails { Error } {
+    let origin_tag = p[base + MAT_ORIGIN_TAG_SLOT]
+    if !scene3d_integer(origin_tag, 0.0, INST_ORIGIN_TAG_MAX) {
+        fail scene3d_mat_err(frame, k, "shadow_group/camera_visible/transparent_shadows/light_group tag=$origin_tag out of integer [0, 8191] (light_group must be 0..7)")
+    }
+    let print_mix = p[base + INST_CTL + 4]
+    if !scene3d_in_range(print_mix, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "print_mix=$print_mix out of [0, 1]") }
+    let tr_rough = p[base + INST_CTL + 5]
+    if !scene3d_in_range(tr_rough, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "transmission_roughness=$tr_rough out of [0, 1]") }
+    let trans = p[base + INST_TRANSMISSION]
+    if !scene3d_in_range(trans, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "transmission=$trans out of [0, 1]") }
+    for j in 0..3 {
+        if !scene3d_nonneg(p[base + INST_CTL + j]) {
+            fail scene3d_mat_err(frame, k, "print_color has negative or non-finite component")
+        }
+        if !scene3d_in_range(p[base + INST_FUZZ + j], 0.0, 1.0) {
+            fail scene3d_mat_err(frame, k, "fuzz_color out of [0, 1]")
+        }
+        if !scene3d_in_range(p[base + INST_SPEC_TINT + j], 0.0, 1.0) {
+            fail scene3d_mat_err(frame, k, "specular_tint out of [0, 1]")
+        }
+    }
+    let fuzz_w = p[base + INST_FUZZ + 3]
+    if !scene3d_in_range(fuzz_w, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "fuzz_weight=$fuzz_w out of [0, 1]") }
+    let fuzz_r = p[base + INST_SURFACE]
+    if !scene3d_in_range(fuzz_r, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "fuzz_roughness=$fuzz_r out of [0, 1]") }
+    let diff_r = p[base + INST_SURFACE + 1]
+    if !scene3d_in_range(diff_r, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "diffuse_roughness=$diff_r out of [0, 1]") }
+    let spec_w = p[base + INST_SURFACE + 2]
+    if !scene3d_nonneg(spec_w) { fail scene3d_mat_err(frame, k, "specular_weight=$spec_w must be >= 0") }
+    let coat_ns = p[base + INST_SURFACE + 3]
+    if !scene3d_nonneg(coat_ns) { fail scene3d_mat_err(frame, k, "coat_normal_strength=$coat_ns must be >= 0") }
+    let height_s = p[base + INST_AUX_MAPS + 3]
+    if !scene3d_nonneg(height_s) { fail scene3d_mat_err(frame, k, "height_scale=$height_s must be >= 0") }
+    let ao_s = p[base + INST_SPEC_TINT + 3]
+    if !scene3d_in_range(ao_s, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "ao_strength=$ao_s out of [0, 1]") }
+}
+
+/// Mirrors the non-instance kind-specific checks in `bs_material_validate`
+/// (`mist`, `optical_shell`, `pane`, `regolith`, `star`, and light records).
+priv fn check_scene3d_kind_ranges(p: [f32], base: u64, kind: f32, frame: u64, k: u64) fails { Error } {
+    let ctl = base + INST_CTL
+    if kind == DRAW_KIND_MIST {
+        let folds = p[ctl + 1]
+        if !scene3d_in_range(folds, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "mist folds=$folds out of [0, 1]") }
+        for j in 0..3 {
+            if !scene3d_nonneg(p[base + INST_ALBEDO + j]) {
+                fail scene3d_mat_err(frame, k, "mist source has negative or non-finite component")
+            }
+        }
+    } else if kind == DRAW_KIND_OPTICAL_SHELL {
+        let ior = p[base + INST_IOR]
+        if !(std.f32.is_finite(ior) && ior > 1.0) { fail scene3d_mat_err(frame, k, "optical_shell ior=$ior must be > 1") }
+        let thick = p[ctl]
+        if !scene3d_positive(thick) { fail scene3d_mat_err(frame, k, "optical_shell thickness=$thick must be > 0") }
+        let trans = p[base + INST_TRANSMISSION]
+        if trans != 1.0 { fail scene3d_mat_err(frame, k, "optical_shell transmission=$trans must be 1") }
+    } else if kind == DRAW_KIND_PANE {
+        let ior = p[base + INST_IOR]
+        if !(std.f32.is_finite(ior) && ior > 1.0) { fail scene3d_mat_err(frame, k, "pane ior=$ior must be > 1") }
+        let thick = p[ctl]
+        if !scene3d_positive(thick) { fail scene3d_mat_err(frame, k, "pane thickness=$thick must be > 0") }
+        let slope = p[ctl + 2]
+        if !scene3d_in_range(slope, 0.0, MAT_PANE_SLOPE_MAX) {
+            fail scene3d_mat_err(frame, k, "pane slope_rms_rad=$slope out of [0, 0.087267]")
+        }
+    } else if kind == DRAW_KIND_REGOLITH {
+        let radius = p[ctl]
+        let relief = p[ctl + 1]
+        if !scene3d_positive(radius) { fail scene3d_mat_err(frame, k, "regolith radius=$radius must be > 0") }
+        if !scene3d_nonneg(relief) { fail scene3d_mat_err(frame, k, "regolith max_relief=$relief must be >= 0") }
+        if p[ctl + 5] != 0.0 {
+            if !scene3d_positive(relief) {
+                fail scene3d_mat_err(frame, k, "surveyed_regolith max_relief=$relief must be > 0 with detail map")
+            }
+            let sx = p[ctl + 4]
+            let sy = p[ctl + 7]
+            if !scene3d_positive(sx) || !scene3d_positive(sy) {
+                fail scene3d_mat_err(frame, k, "surveyed_regolith size=($sx, $sy) must be > 0")
+            }
+            let u0 = p[ctl + 2]
+            let v0 = p[ctl + 3]
+            if !scene3d_nonneg(u0) || !scene3d_nonneg(v0) {
+                fail scene3d_mat_err(frame, k, "surveyed_regolith uv=($u0, $v0) must be >= 0")
+            }
+            if !(u0 + sx <= 1.0 && v0 + sy <= 1.0) {
+                fail scene3d_mat_err(frame, k, "surveyed_regolith uv rect exceeds [0, 1]")
+            }
+        }
+    } else if kind == DRAW_KIND_STAR {
+        let radius = p[base]
+        if !scene3d_positive(radius) { fail scene3d_mat_err(frame, k, "star radius=$radius must be > 0") }
+        for j in 0..4 {
+            if !scene3d_nonneg(p[ctl + j]) {
+                fail scene3d_mat_err(frame, k, "star corona has negative or non-finite component")
+            }
+        }
+    } else if kind == DRAW_KIND_SPOT {
+        let inner = p[ctl]
+        let outer = p[ctl + 1]
+        if !(inner > outer && outer > 0.0 && inner <= 1.0) {
+            fail scene3d_mat_err(frame, k, "spot cone cos(inner)=$inner, cos(outer)=$outer must satisfy 0 < cos(outer) < cos(inner) <= 1")
+        }
+    } else if kind == DRAW_KIND_POINT_LIGHT {
+        let soft2 = p[ctl + 2]
+        if !scene3d_positive(soft2) { fail scene3d_mat_err(frame, k, "point_light softening2=$soft2 must be > 0") }
+        let radius = p[ctl + 6]
+        if !scene3d_nonneg(radius) { fail scene3d_mat_err(frame, k, "point_light radius=$radius must be >= 0") }
+        let ignore = p[ctl + 3]
+        if !scene3d_integer(ignore, 0.0, 255.0) {
+            fail scene3d_mat_err(frame, k, "point_light ignore=$ignore out of integer [0, 255]")
+        }
+        let inner = p[ctl]
+        let outer = p[ctl + 1]
+        if !std.f32.is_finite(outer) || (outer >= 0.0 && !(outer < inner && inner <= 1.0)) {
+            fail scene3d_mat_err(frame, k, "point_light cone inner_cos=$inner, outer_cos=$outer must satisfy outer_cos < inner_cos <= 1")
+        }
+    } else if kind == DRAW_KIND_SOFTBOX || kind == DRAW_KIND_STUDIO_LIGHT ||
+        kind == DRAW_KIND_DIFFUSER || kind == DRAW_KIND_SILK {
+        let ignore = p[ctl + 3]
+        if !scene3d_integer(ignore, 0.0, 255.0) {
+            fail scene3d_mat_err(frame, k, "panel_light ignore=$ignore out of integer [0, 255]")
+        }
+    } else if kind == DRAW_KIND_DIRECTIONAL {
+        let cos_r = p[ctl]
+        if !(cos_r > 0.0 && cos_r <= 1.0) {
+            fail scene3d_mat_err(frame, k, "directional cos(radius)=$cos_r out of (0, 1]")
+        }
+    }
+    if kind > DRAW_KIND_INSTANCE || kind == DRAW_KIND_BOUNCE_CARD {
+        let origin_tag = p[base + MAT_ORIGIN_TAG_SLOT]
+        if !scene3d_integer(origin_tag, 0.0, INST_ORIGIN_TAG_MAX) {
+            fail scene3d_mat_err(frame, k, "light_group tag=$origin_tag out of integer [0, 8191] (light_group must be 0..7)")
+        }
+    }
+}
+
+/// Mirrors the `lamp` row checks in `bs_material_validate` (`scatter`/`print_mix`,
+/// `transmission`/`specular_scale`/spot visibility, and `diffuse_transmission` / random-walk SSS).
+/// Callers skip `DRAW_KIND_LENS`, whose `cone`/`lamp` rows are zeroed before GPU validation.
+priv fn check_scene3d_lamp_ranges(p: [f32], base: u64, kind: f32, sss: bool, frame: u64, k: u64) fails { Error } {
+    let lamp_x = p[base + INST_CTL + 4]
+    if !scene3d_nonneg(lamp_x) {
+        let field = if kind == DRAW_KIND_INSTANCE { "print_mix" }
+            else if kind == DRAW_KIND_PANE { "pane residue optical_depth" }
+            else { "scatter" }
+        fail scene3d_mat_err(frame, k, "$field=$lamp_x must be >= 0")
+    }
+    let lamp_w = p[base + INST_TRANSMISSION]
+    if !(lamp_w >= 0.0) || !(lamp_w <= 1.0 || (kind == DRAW_KIND_SPOT && lamp_w == 2.0)) {
+        if kind == DRAW_KIND_POINT_LIGHT || kind == DRAW_KIND_SOFTBOX || kind == DRAW_KIND_STUDIO_LIGHT ||
+            kind == DRAW_KIND_DIFFUSER || kind == DRAW_KIND_SILK || kind == DRAW_KIND_BOUNCE_CARD {
+            fail scene3d_mat_err(frame, k, "specular_scale=$lamp_w out of [0, 1]")
+        }
+        if kind == DRAW_KIND_SPOT {
+            fail scene3d_mat_err(frame, k, "spot visibility mode=$lamp_w must be in [0, 1] or 2")
+        }
+        fail scene3d_mat_err(frame, k, "transmission=$lamp_w out of [0, 1]")
+    }
+    let dt = p[base + MAT_DIFFUSE_TRANSMISSION_SLOT]
+    if dt != 0.0 && kind != DRAW_KIND_SPOT && kind != DRAW_KIND_DIRECTIONAL && kind != DRAW_KIND_POINT_LIGHT {
+        if kind != DRAW_KIND_INSTANCE {
+            fail scene3d_mat_err(frame, k, "diffuse_transmission=$dt requires ordinary instance (kind=$kind)")
+        }
+        if dt < 0.0 {
+            if !sss || !(dt >= -2.9 && dt <= -1.1) {
+                fail scene3d_mat_err(frame, k, "diffuse_transmission=$dt out of [0, 1]")
+            }
+        } else {
+            if !scene3d_in_range(dt, 0.0, 1.0) {
+                fail scene3d_mat_err(frame, k, "diffuse_transmission=$dt out of [0, 1]")
+            }
+            let ior = p[base + INST_IOR]
+            if !(ior <= 1.0) {
+                fail scene3d_mat_err(frame, k, "diffuse_transmission=$dt cannot combine with ior=$ior > 1")
+            }
+        }
+    }
+}
+
+/// Validates packed `DRAW_KIND_FOG` records (base `Fog` plus extended `Fog`/`Air3D` slots,
+/// whose `media`/`scatter`/`fuzz`/`surface` rows are cleared before host material validation).
+priv fn check_scene3d_fog_ranges(p: [f32], base: u64, frame: u64, k: u64) fails { Error } {
+    let ctl = base + INST_CTL
+    let phase_g = p[base + MAT_PHASE_SLOT]
+    let fog_ok = scene3d_nonneg(p[ctl]) && scene3d_nonneg(p[ctl + 1])
+        && std.f32.is_finite(p[ctl + 2]) && scene3d_nonneg(p[ctl + 3])
+        && scene3d_nonneg(p[ctl + 4]) && scene3d_in_range(p[ctl + 7], 0.0, 1.0)
+        && std.f32.is_finite(phase_g) && std.f32.abs(phase_g) < 1.0
+        && scene3d_nonneg(p[base + INST_EMISSION]) && scene3d_nonneg(p[base + INST_EMISSION + 1])
+        && scene3d_nonneg(p[base + INST_EMISSION + 2])
+        && scene3d_nonneg(p[base + FOG_SKY_DISTANCE_M])
+        && scene3d_in_range(p[base + FOG_SKY_BLEND], 0.0, 1.0)
+        && scene3d_in_range(p[base + FOG_VARIATION], 0.0, 1.0)
+        && scene3d_positive(p[base + FOG_FREQUENCY])
+        && std.f32.is_finite(p[base + FOG_TIME_S])
+        && scene3d_nonneg(p[base + FOG_LOOP_HZ])
+        && scene3d_nonneg(p[base + FOG_MAX_DISTANCE_M])
+    if !fog_ok { fail scene3d_mat_err(frame, k, "invalid Scene3D fog settings") }
+    let lobe_g = p[base + FOG_AIR_LOBE_G]
+    let air_ok = std.f32.is_finite(lobe_g) && std.f32.abs(lobe_g) < 1.0
+        && scene3d_in_range(p[base + FOG_AIR_LOBE_WEIGHT], 0.0, 1.0)
+        && scene3d_nonneg(p[base + FOG_AIR_HEIGHT_FALLOFF])
+        && std.f32.is_finite(p[base + FOG_AIR_BASE_Y])
+        && scene3d_nonneg(p[base + FOG_AIR_LOOP_HZ])
+        && scene3d_nonneg(p[base + FOG_AIR_FIREFLY])
+    if !air_ok { fail scene3d_mat_err(frame, k, "invalid Scene3D air settings") }
+    let er = p[base + FOG_ENV_CAM_R]
+    let eg = p[base + FOG_ENV_CAM_G]
+    let eb = p[base + FOG_ENV_CAM_B]
+    let env_ok = std.f32.is_finite(er) && er >= -1.0
+        && std.f32.is_finite(eg) && eg >= -1.0
+        && std.f32.is_finite(eb) && eb >= -1.0
+    if !env_ok { fail scene3d_mat_err(frame, k, "invalid Scene3D environment settings") }
+}
+
+/// Mirrors `bs_material_validate` (`src/mac/pathtrace_material_mac.m`) for non-cryo draw records.
+priv fn check_scene3d_material_ranges(p: [f32], base: u64, kind: f32, frame: u64, k: u64) fails { Error } {
+    let sub = p[base + MAT_SUBSURFACE_SLOT]
+    if !scene3d_nonneg(sub) { fail scene3d_mat_err(frame, k, "subsurface=$sub must be >= 0") }
+    let sss = kind != DRAW_KIND_PLUME && (sub > 0.0
+        || p[base + INST_MEDIA] > 0.0
+        || p[base + INST_MEDIA + 1] > 0.0
+        || p[base + INST_MEDIA + 2] > 0.0)
+    if sss { check_scene3d_subsurface(p, base, kind, frame, k)? }
+    let weathering = p[base + MAT_WEATHERING_SLOT]
+    if !scene3d_in_range(weathering, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "weathering=$weathering out of [0, 1]") }
+    let wetness = p[base + MAT_WETNESS_SLOT]
+    if !scene3d_in_range(wetness, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "wetness=$wetness out of [0, 1]") }
+    for j in 0..3 {
+        if !scene3d_in_range(p[base + MAT_COAT_COLOR_SLOT + j], 0.0, 1.0) {
+            fail scene3d_mat_err(frame, k, "coat_color out of [0, 1]")
+        }
+        if !scene3d_nonneg(p[base + INST_SIGMA_A + j]) {
+            let field = if kind == DRAW_KIND_PLUME { "plume trail" } else { "sigma_a" }
+            fail scene3d_mat_err(frame, k, "$field has negative or non-finite component")
+        }
+        if !scene3d_nonneg(p[base + INST_EMISSION + j]) {
+            fail scene3d_mat_err(frame, k, "emission has negative or non-finite component")
+        }
+        if !scene3d_nonneg(p[base + INST_SCATTER + j]) {
+            fail scene3d_mat_err(frame, k, "sigma_s has negative or non-finite component")
+        }
+        if kind != DRAW_KIND_PLUME && !scene3d_nonneg(p[base + INST_MEDIA + j]) {
+            fail scene3d_mat_err(frame, k, "subsurface_radius has negative or non-finite component")
+        }
+    }
+    if kind != DRAW_KIND_PLUME {
+        let thin = p[base + INST_THIN_THICKNESS]
+        if !scene3d_nonneg(thin) { fail scene3d_mat_err(frame, k, "thin_thickness=$thin must be >= 0") }
+    }
+    let coat_ior = p[base + MAT_COAT_IOR_SLOT]
+    if !scene3d_in_range(coat_ior, 1.0, 3.0) { fail scene3d_mat_err(frame, k, "coat_ior=$coat_ior out of [1, 3]") }
+    let base_ior = p[base + INST_BASE_IOR]
+    if !scene3d_in_range(base_ior, 1.0, 3.0) { fail scene3d_mat_err(frame, k, "base_ior=$base_ior out of [1, 3]") }
+    let film_nm = p[base + MAT_FILM_THICKNESS_SLOT]
+    if !scene3d_in_range(film_nm, 0.0, 1.0e6) { fail scene3d_mat_err(frame, k, "film_thickness_nm=$film_nm out of [0, 1e6]") }
+    let film_ior = p[base + MAT_FILM_IOR_SLOT]
+    if !scene3d_in_range(film_ior, 1.0, 4.0) { fail scene3d_mat_err(frame, k, "film_ior=$film_ior out of [1, 4]") }
+    let film_sigma = p[base + MAT_FILM_SIGMA_SLOT]
+    if !scene3d_nonneg(film_sigma) { fail scene3d_mat_err(frame, k, "film_sigma_nm=$film_sigma must be >= 0") }
+    let aniso = p[base + MAT_ANISOTROPY_SLOT]
+    if !scene3d_in_range(aniso, -1.0, 1.0) { fail scene3d_mat_err(frame, k, "anisotropy=$aniso out of [-1, 1]") }
+    let coat_r = p[base + INST_COAT_ROUGHNESS]
+    if !scene3d_in_range(coat_r, 0.0, 1.0) {
+        let field = if kind == DRAW_KIND_PLUME { "plume shutter_s" } else { "coat_roughness" }
+        fail scene3d_mat_err(frame, k, "$field=$coat_r out of [0, 1]")
+    }
+    let disp = p[base + MAT_DISPERSION_SLOT]
+    if !scene3d_in_range(disp, 0.0, 0.1) { fail scene3d_mat_err(frame, k, "dispersion=$disp out of [0, 0.1]") }
+    let optic_w = p[base + INST_ALPHA_CUTOFF]
+    if !scene3d_nonneg(optic_w) {
+        let field = if kind == DRAW_KIND_PLUME { "plume burst" }
+            else if kind == DRAW_KIND_STAR { "corona extinction" }
+            else { "sigma_s" }
+        fail scene3d_mat_err(frame, k, "$field=$optic_w must be >= 0")
+    }
+    let phase_g = p[base + MAT_PHASE_SLOT]
+    if !std.f32.is_finite(phase_g) || std.f32.abs(phase_g) >= 1.0 {
+        fail scene3d_mat_err(frame, k, "phase_g=$phase_g out of (-1, 1)")
+    }
+    let metallic = p[base + INST_METALLIC]
+    if !scene3d_in_range(metallic, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "metallic=$metallic out of [0, 1]") }
+    let clearcoat = p[base + INST_CLEARCOAT]
+    if !scene3d_in_range(clearcoat, 0.0, 1.0) { fail scene3d_mat_err(frame, k, "clearcoat=$clearcoat out of [0, 1]") }
+    if kind == DRAW_KIND_INSTANCE {
+        check_scene3d_instance_ranges(p, base, frame, k)?
+    } else {
+        check_scene3d_kind_ranges(p, base, kind, frame, k)?
+    }
+    if kind != DRAW_KIND_LENS {
+        check_scene3d_lamp_ranges(p, base, kind, sss, frame, k)?
+    }
+}
+
+/// Checks packed burst, plume, cryo, material, and `MatExt` side-table fields
+/// (mirroring the GPU host's material validator and `src/linux/trace/mat_ext.c`)
+/// so `--lint` fails on the CPU before starting a GPU render.
+priv fn check_scene3d_materials(scene: Scene3D, frame: u64) fails { Error } {
+    check_sphere_clouds(scene, frame)?
+    check_scene3d_mat_exts(scene.mat_exts, frame)?
+    let n = scene.params.len()
+    if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return }
+    let count = (n - CAM_WORDS) / INST_WORDS
+    let kind_min = if std.os.target_os() == 1u8 { DRAW_KIND_LENS } else { DRAW_KIND_FOG }
+    let streams = 0u64
+    let cold = 0u64
+    let exhausts = 0u64
+    let boxes = 0u64
+    let excludes = 0u64
+    let domains = 0u64
+    let mode = 0.0f32
+    let coupled = false
+    let impact = false
+    let has_air_box = scene.params[MAT_AIR_BOX_ENABLED] != 0.0
+    let bounded = has_air_box
+    let prev_was_plume = false
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        let kind = scene.params[base + INST_KIND]
+        if !scene3d_integer(kind, kind_min, DRAW_KIND_POINT_LIGHT) {
+            fail scene3d_mat_err(frame, k, "kind=$kind out of integer [$kind_min, $DRAW_KIND_POINT_LIGHT]")
+        }
+        let binding = scene3d_alpha_binding(scene.params[base + INST_NORMAL_Y_SIGN])
+        if !scene3d_integer(binding, 0.0, MAT_ALPHA_BINDING_MAX) {
+            fail scene3d_mat_err(frame, k, "invalid alpha_map binding")
+        }
+        if binding != 0.0 {
+            let cutoff = scene.params[base + INST_ALPHA_CUTOFF]
+            if !scene3d_in_range(cutoff, 0.0, 1.0) {
+                fail scene3d_mat_err(frame, k, "alpha_cutoff=$cutoff out of [0, 1]")
+            }
+        }
+        let refl_set = scene.params[base + MAT_REFLECTION_SET_SLOT]
+        if !scene3d_integer(refl_set, 0.0, 5.0) {
+            fail scene3d_mat_err(frame, k, "reflection_set=$refl_set out of integer [0, 5]")
+        }
+        let after_plume = prev_was_plume
+        prev_was_plume = false
+        if kind == DRAW_KIND_PLUME {
+            let tag = scene.params[base+PLUME_RESOLUTION]
+            if tag == PLUME_EXT {
+                if !after_plume {
+                    fail err(ErrorKind.Verify, "frame $frame: plume extension record must immediately follow its owning plume (no orphan or duplicate) (object $k)")
+                }
+                check_plume_ext_record(scene.params.view_of(), base, frame, k)?
+                continue
+            } else if tag == PLUME_EXHAUST {
+                exhausts += 1
+                if exhausts > 4 || !exhaust_ok(scene.params.view_of(), base) {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid exhaust pose or more than four columns (object $k)")
+                }
+            } else if tag == PLUME_STEAM_BOX {
+                boxes += 1
+                for j in 0..INST_WORDS {
+                    if !std.f32.is_finite(scene.params[base+j]) {
+                        fail err(ErrorKind.Verify, "frame $frame: non-finite steam box (object $k)")
+                    }
+                }
+                if boxes > 8 || scene.params[base+72]<0.0 || scene.params[base+73]<0.0 {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid steam box or more than eight boxes (object $k)")
+                }
+                for j in 0..3 {
+                    if scene.params[base+16+j]<=0.0 {
+                        fail err(ErrorKind.Verify, "frame $frame: steam box half sizes must be positive")
+                    }
+                }
+            } else if tag == PLUME_EXCLUDE_BOX {
+                excludes += 1
+                for j in 0..INST_WORDS {
+                    if !std.f32.is_finite(scene.params[base+j]) {
+                        fail err(ErrorKind.Verify, "frame $frame: non-finite volume exclusion box (object $k)")
+                    }
+                }
+                let solid_flag = scene.params[base+INST_CTL+1]
+                if excludes > 16 || scene.params[base+INST_CTL] < 0.0 || (solid_flag != 0.0 && solid_flag != 1.0) {
+                    fail err(ErrorKind.Verify, "frame $frame: invalid volume exclusion box or more than 16 boxes (object $k)")
+                }
+                for j in 0..3 {
+                    if scene.params[base+16+j] <= 0.0 {
+                        fail err(ErrorKind.Verify, "frame $frame: volume exclusion box half sizes must be positive")
+                    }
+                }
+            } else {
+                domains += 1
+                let max_plumes = if std.os.target_os() == 1u8 { 16u64 } else { 1u64 }
+                if domains > max_plumes {
+                    if max_plumes == 1u64 {
+                        fail err(ErrorKind.Verify, "frame $frame: Scene3D expects one plume per bounded domain (object $k)")
+                    }
+                    fail err(ErrorKind.Verify, "frame $frame: Scene3D expects at most 16 plumes per frame (object $k)")
+                }
+                check_plume_record(scene.params.view_of(), base, frame, k)?
+                mode = scene.params[base+INST_SCATTER+1]
+                let sbits = scene.params[base+INST_SCATTER].to_u32()
+                coupled = coupled || (sbits & 64u32) != 0u32
+                let is_impact = (sbits & 256u32) != 0u32
+                impact = impact || is_impact
+                if is_impact {
+                    let age = scene.params[base+INST_CTL+1]
+                    let dt = scene.params[base+33]
+                    if !std.f32.is_finite(age) || age < 0.0 || !std.f32.is_finite(dt)
+                        || std.f32.abs(dt - 1.0/120.0) > 0.000001 {
+                        fail err(ErrorKind.Verify, "frame $frame: D3 needs a film time and a 1/120 s optical shutter")
+                    }
+                }
+                // A pitched trail can request a host-derived crop; otherwise AirBox3D is required.
+                let has_vent = scene.params[base+29] > 0.0
+                let has_own_box = scene.params[base + PLUME_BOUNDS_ENABLED] == 1.0
+                if !has_air_box && !has_vent && !has_own_box {
+                    fail err(ErrorKind.Verify, "frame $frame: Scene3D plume needs a bounded AirBox3D (or positive trail.down_slope)")
+                }
+                bounded = bounded || has_vent || has_own_box
+                prev_was_plume = true
+            }
+        }
+        if kind == DRAW_KIND_BURST_JET {
+            streams += 1
+            if streams > 32 { fail err(ErrorKind.Verify, "frame $frame: Scene3D burst exceeds 32 trajectories") }
+        }
+        if kind == DRAW_KIND_CRYO {
+            if !cryo_record_ok(scene.params.view_of(), base) {
+                fail err(ErrorKind.Verify, "frame $frame: invalid cryo geometry or optics (object $k)")
+            }
+            let sigma = base + INST_SIGMA_A
+            if scene.params[sigma] > 0.0 || scene.params[sigma+1] > 0.0 { cold += 1 }
+            if cold > 32 { fail err(ErrorKind.Verify, "frame $frame: Scene3D exceeds 32 active cryo fields") }
+        }
+        let rough = scene.params[base + INST_ROUGHNESS]
+        if !scene3d_in_range(rough, 0.0, 1.0) {
+            let field = if kind == DRAW_KIND_PLUME { "plume turbulence" }
+                else if kind == DRAW_KIND_CRYO { "cryo turbulence" }
+                else if kind == DRAW_KIND_BURST_JET { "burst_jet taper" }
+                else { "roughness" }
+            fail scene3d_mat_err(frame, k, "$field=$rough out of [0, 1]")
+        }
+        if kind == DRAW_KIND_FOG {
+            check_scene3d_fog_ranges(scene.params.view_of(), base, frame, k)?
+        } else if kind != DRAW_KIND_CRYO {
+            check_scene3d_material_ranges(scene.params.view_of(), base, kind, frame, k)?
+        }
+    }
+    if domains > 0 && !bounded {
+        fail err(ErrorKind.Verify, "frame $frame: Scene3D plume needs a bounded AirBox3D (or positive trail.down_slope)")
+    }
+    if impact && boxes>0 {
+        fail err(ErrorKind.Verify, "frame $frame: D3 supplies both steam fields; remove analytic boxes")
+    }
+    let supported = mode==3.0 || mode==4.0 || mode==5.0 || (impact && mode==2.0)
+    if (coupled || boxes+exhausts > 0) && (domains!=1 || !bounded || !supported) {
+        fail err(ErrorKind.Verify, "frame $frame: coupled transport needs one bounded plume in modes 3–5 (D3 also accepts MipSH)")
+    }
+}
+
+/// Returns the first ordinary opaque instance (`ior <= 1`) whose positive `emission` has no
+/// `emissive_map` yet sets an intentional non-default surface (non-black, non-default `albedo`,
+/// PBR maps, `metallic`, `clearcoat`, or subsurface). Both MetalRT and the CPU tracer treat
+/// unmapped opaque emission as a pure emitter and skip the BSDF.
+priv fn scene3d_unmapped_emission_object(scene: Scene3D) -> Option<u64> {
+    let p = scene.params.view_of()
+    let n = p.len()
+    if n < CAM_WORDS || (n - CAM_WORDS) % INST_WORDS != 0 { return .None }
+    let count = (n - CAM_WORDS) / INST_WORDS
+    for k in 0..count {
+        let base = CAM_WORDS + k * INST_WORDS
+        if p[base + INST_KIND] != DRAW_KIND_INSTANCE { continue }
+        if !(p[base + INST_IOR] <= 1.0) { continue }
+        if p[base + INST_EMISSIVE_MAP] > 0.0 { continue }
+        let emits = p[base + INST_EMISSION] > 0.0
+            || p[base + INST_EMISSION + 1] > 0.0
+            || p[base + INST_EMISSION + 2] > 0.0
+        if !emits { continue }
+        let ar = p[base + INST_ALBEDO]
+        let ag = p[base + INST_ALBEDO + 1]
+        let ab = p[base + INST_ALBEDO + 2]
+        let black_albedo = ar == 0.0 && ag == 0.0 && ab == 0.0
+        let default_albedo = ar == 0.5 && ag == 0.5 && ab == 0.5
+        let has_sss = p[base + MAT_SUBSURFACE_SLOT] > 0.0
+            || p[base + INST_MEDIA] > 0.0
+            || p[base + INST_MEDIA + 1] > 0.0
+            || p[base + INST_MEDIA + 2] > 0.0
+        let has_surface = (!black_albedo && !default_albedo)
+            || p[base + INST_ALBEDO_MAP] > 0.0
+            || p[base + INST_ROUGHNESS_MAP] > 0.0
+            || p[base + INST_METALLIC_MAP] > 0.0
+            || p[base + INST_MR_MAP] > 0.0
+            || p[base + INST_METALLIC] > 0.0
+            || p[base + INST_CLEARCOAT] > 0.0
+            || has_sss
+        if has_surface { return .Some(k) }
+    }
+    .None
+}
+
+/// Formats the non-fatal advisory for an opaque instance whose unmapped `emission` skips its BSDF.
+priv fn scene3d_unmapped_emission_warning(frame: u64, object: u64) -> str {
+    "frame $frame: object $object has emission > 0 without emissive_map on an opaque surface (ior <= 1); Bloodshot treats unmapped opaque emission as a pure emitter and skips the BSDF (albedo, metallic, clearcoat, subsurface, and PBR maps are ignored). Bind an emissive_map (for example a 1x1 white texel) to combine emission with BSDF shading, or set albedo to (0, 0, 0) for a pure emitter."
+}

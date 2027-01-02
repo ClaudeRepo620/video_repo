@@ -1,0 +1,579 @@
+/// Hermetic unit tests for `KHR_materials_*` extension texture masks, mapped
+/// `transmission_roughness`, and `KHR_materials_ior` `ior == 0.0`.
+namespace bloodshot
+
+priv fn exttex_rgba_png() -> Vec<u8> {
+    // 1x1 RGBA8 PNG (filter byte 0 + R, G, B, A).
+    let row: [u8; 5] = [0u8, 64u8, 128u8, 192u8, 96u8]
+    make_raw_png(1u32, 1u32, 8u8, 6u8, row)
+}
+
+priv fn exttex_expect_rollback(data: [u8]) -> str {
+    let g = Geometry3D {}
+    let _ = g.add(Mesh3D.panel())
+    let v_len = g.vertices.len()
+    let i_len = g.indices.len()
+    let s_len = g.spans.len()
+    let m_len = g.maps.len()
+    let m_cnt = g.map_count
+    try {
+        let _ = g.glb_scene(data)?
+        ""
+    } catch {
+        Error { detail, .. } => {
+            assert g.vertices.len() == v_len && g.indices.len() == i_len && g.spans.len() == s_len
+            assert g.maps.len() == m_len && g.map_count == m_cnt
+            detail
+        }
+    }
+}
+
+priv fn exttex_slot_material(idx: u64, tex_info: str, with_base: str) -> (str, str) {
+    let prefix = if with_base.len() > 0 { "$with_base," } else { "" }
+    match idx {
+        0 => ("KHR_materials_clearcoat",
+              "{${prefix}\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":0.8,\"clearcoatTexture\":$tex_info}}}")
+        1 => ("KHR_materials_transmission",
+              "{${prefix}\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.75,\"transmissionTexture\":$tex_info}}}")
+        2 => ("KHR_materials_specular",
+              "{${prefix}\"extensions\":{\"KHR_materials_specular\":{\"specularFactor\":0.6,\"specularTexture\":$tex_info}}}")
+        3 => ("KHR_materials_specular",
+              "{${prefix}\"extensions\":{\"KHR_materials_specular\":{\"specularColorFactor\":[0.9,0.8,0.7],\"specularColorTexture\":$tex_info}}}")
+        4 => ("KHR_materials_sheen",
+              "{${prefix}\"extensions\":{\"KHR_materials_sheen\":{\"sheenColorFactor\":[0.8,0.5,0.3],\"sheenColorTexture\":$tex_info}}}")
+        _ => ("KHR_materials_sheen",
+              "{${prefix}\"extensions\":{\"KHR_materials_sheen\":{\"sheenColorFactor\":[1,1,1],\"sheenRoughnessFactor\":0.5,\"sheenRoughnessTexture\":$tex_info}}}")
+    }
+}
+
+test "bloodshot.3d: glTF wires all 6 KHR_materials_* extension textures with exact channel and sRGB flags" {
+    let png = exttex_rgba_png()
+    // pack_image_glb attaches sampler wrapS=33071 (Clamp), wrapT=33648 (Mirror) to texture 0.
+    let want_map = Map3D { index: 1u32, wrap_u: .Clamp, wrap_v: .Mirror }
+
+    for required in [false, true] {
+        for idx in 0..6u64 {
+            let (ext, mat_json) = exttex_slot_material(idx, "{\"index\":0}", "")
+            let root = if required {
+                "\"extensionsUsed\":[\"$ext\"],\"extensionsRequired\":[\"$ext\"]"
+            } else {
+                "\"extensionsUsed\":[\"$ext\"]"
+            }
+            let g = Geometry3D {}
+            let draws = g.glb_scene(pack_image_glb(png.view_of(), "image/png", mat_json, true, root).view_of())?
+            assert draws.len() == 1 && g.map_count == 1u32
+            let mk = draws[0].part.material.masks
+            match idx {
+                0 => {
+                    assert mk.clearcoat == want_map.r()
+                    assert (mk.clearcoat.bits & MASK_SRGB_BIT) == 0u32 && (mk.clearcoat.bits & MASK_REPLACE_BIT) == 0u32
+                }
+                1 => {
+                    assert mk.transmission == want_map.r()
+                    assert (mk.transmission.bits & MASK_SRGB_BIT) == 0u32 && (mk.transmission.bits & MASK_REPLACE_BIT) == 0u32
+                }
+                2 => {
+                    assert mk.specular_weight == want_map.a()
+                    assert (mk.specular_weight.bits & MASK_SRGB_BIT) == 0u32 && (mk.specular_weight.bits & MASK_REPLACE_BIT) == 0u32
+                }
+                3 => {
+                    assert mk.specular_tint == want_map.rgb()
+                    assert (mk.specular_tint.bits & MASK_SRGB_BIT) != 0u32 && (mk.specular_tint.bits & MASK_REPLACE_BIT) == 0u32
+                }
+                4 => {
+                    assert mk.fuzz_color == want_map.rgb()
+                    assert (mk.fuzz_color.bits & MASK_SRGB_BIT) != 0u32 && (mk.fuzz_color.bits & MASK_REPLACE_BIT) == 0u32
+                }
+                _ => {
+                    assert mk.fuzz_roughness == want_map.a()
+                    assert (mk.fuzz_roughness.bits & MASK_SRGB_BIT) == 0u32 && (mk.fuzz_roughness.bits & MASK_REPLACE_BIT) == 0u32
+                }
+            }
+        }
+    }
+
+    // Combined material sharing one RGBA image across all 6 extension slots + base/ORM deduplicates to 1 map.
+    let all_json = "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0},\"roughnessFactor\":0.4},"
+    all_json.push("\"extensions\":{\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1.0,\"clearcoatTexture\":{\"index\":0}},")
+    all_json.push("\"KHR_materials_transmission\":{\"transmissionFactor\":0.8,\"transmissionTexture\":{\"index\":0}},")
+    all_json.push("\"KHR_materials_specular\":{\"specularFactor\":0.9,\"specularTexture\":{\"index\":0},\"specularColorTexture\":{\"index\":0}},")
+    all_json.push("\"KHR_materials_sheen\":{\"sheenColorFactor\":[1,1,1],\"sheenColorTexture\":{\"index\":0},\"sheenRoughnessFactor\":0.5,\"sheenRoughnessTexture\":{\"index\":0}}}}")
+    let all_req = "\"extensionsUsed\":[\"KHR_materials_clearcoat\",\"KHR_materials_transmission\",\"KHR_materials_specular\",\"KHR_materials_sheen\"],"
+    all_req.push("\"extensionsRequired\":[\"KHR_materials_clearcoat\",\"KHR_materials_transmission\",\"KHR_materials_specular\",\"KHR_materials_sheen\"]")
+    let ga = Geometry3D {}
+    let da = ga.glb_scene(pack_image_glb(png.view_of(), "image/png", all_json, true, all_req).view_of())?
+    assert da.len() == 1 && ga.map_count == 1u32
+    let ma = da[0].part.material
+    assert ma.masks.clearcoat == want_map.r()
+    assert ma.masks.transmission == want_map.r()
+    assert ma.masks.transmission_roughness == want_map.g()
+    assert ma.masks.specular_weight == want_map.a()
+    assert ma.masks.specular_tint == want_map.rgb()
+    assert ma.masks.fuzz_color == want_map.rgb()
+    assert ma.masks.fuzz_roughness == want_map.a()
+
+    // Scene3D packs all 7 bound mask slots into the MatExt side-table.
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 45.0, focus_distance: 4.0 }
+    let s = Scene3D {}
+    s.begin(cam, Trace3D {})
+    s.instance(da[0].part.mesh, da[0].world, ma)
+    let want_bits = (1u32 << 0u32) | (1u32 << 4u32) | (1u32 << 5u32) |
+        (1u32 << 10u32) | (1u32 << 11u32) | (1u32 << 16u32) | (1u32 << 17u32)
+    assert s.mat_exts.data.len() == MAT_EXT_WORDS && s.mat_exts.data[0] == want_bits
+}
+
+test "bloodshot.3d: glTF maps metallicRoughnessTexture.g to transmission_roughness only when transmission > 0" {
+    let png = exttex_rgba_png()
+    let want_map = Map3D { index: 1u32, wrap_u: .Clamp, wrap_v: .Mirror }
+    let pbr = "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0},\"metallicFactor\":0.0,\"roughnessFactor\":0.6}"
+
+    // transmission > 0 binds metallicRoughnessTexture.g.
+    let g_on = Geometry3D {}
+    let m_on = g_on.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{$pbr,\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.5}}}", true, "").view_of())?[0].part.material
+    assert m_on.masks.transmission_roughness == want_map.g()
+    assert std.f32.abs(m_on.transmission_roughness - 0.6f32) < 1.0e-6f32
+
+    // transmission == 0 leaves transmission_roughness mask unbound (no MatExt emitted).
+    let g_zero = Geometry3D {}
+    let m_zero = g_zero.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{$pbr,\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.0}}}", true, "").view_of())?[0].part.material
+    assert m_zero.masks.transmission_roughness.bits == 0u32 && mat_masks_empty(m_zero.masks)
+
+    // Absent KHR_materials_transmission leaves transmission_roughness mask unbound.
+    let g_abs = Geometry3D {}
+    let m_abs = g_abs.glb_scene(pack_image_glb(png.view_of(), "image/png", "{$pbr}", true, "").view_of())?[0].part.material
+    assert m_abs.masks.transmission_roughness.bits == 0u32 && mat_masks_empty(m_abs.masks)
+
+    // transmission > 0 without metallicRoughnessTexture leaves transmission_roughness mask unbound.
+    let g_notex = Geometry3D {}
+    let m_notex = g_notex.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":1.0}}}", true, "").view_of())?[0].part.material
+    assert m_notex.masks.transmission_roughness.bits == 0u32 && mat_masks_empty(m_notex.masks)
+}
+
+test "bloodshot.3d: glTF extension textures validate TEXCOORD_0, texCoord, and KHR_texture_transform" {
+    let png = exttex_rgba_png()
+    let uvs: [f32; 6] = [0.25f32, 0.25, 0.5, 0.25, 0.25, 0.5]
+    let xf_a = "{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.1,0.2],\"scale\":[2.0,1.0]}}}"
+    let xf_b = "{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.5,0.0]}}}"
+    let base_a = "\"pbrMetallicRoughness\":{\"baseColorTexture\":$xf_a}"
+    let req_xf = "\"extensionsUsed\":[\"KHR_texture_transform\"],\"extensionsRequired\":[\"KHR_texture_transform\"]"
+
+    for idx in 0..6u64 {
+        // Missing TEXCOORD_0 fails with full rollback.
+        let (_, no_uv_mat) = exttex_slot_material(idx, "{\"index\":0}", "")
+        let no_uv_err = exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", no_uv_mat, false, "").view_of())
+        assert no_uv_err.contains("TEXCOORD_0")
+
+        // texCoord: 1 (direct and via KHR_texture_transform) fails with full rollback.
+        let (_, tc1_mat) = exttex_slot_material(idx, "{\"index\":0,\"texCoord\":1}", "")
+        assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", tc1_mat, true, "").view_of()).contains("TEXCOORD")
+        let (_, xftc1_mat) = exttex_slot_material(idx, "{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"texCoord\":1}}}", "")
+        assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", xftc1_mat, true, req_xf).view_of()).contains("TEXCOORD")
+
+        // KHR_texture_transform.texCoord: 0 overrides textureInfo.texCoord: 1.
+        let (_, xftc0_mat) = exttex_slot_material(idx, "{\"index\":0,\"texCoord\":1,\"extensions\":{\"KHR_texture_transform\":{\"texCoord\":0}}}", "")
+        let g_ov = Geometry3D {}
+        assert g_ov.glb_scene(pack_image_glb(png.view_of(), "image/png", xftc0_mat, true, req_xf).view_of())?.len() == 1
+
+        // Extension-only KHR_texture_transform bakes UVs (u = 0.25*2 + 0.1 = 0.6, v_bm = 1 - (0.25 + 0.2) = 0.55).
+        let (_, solo_mat) = exttex_slot_material(idx, xf_a, "")
+        let g_solo = Geometry3D {}
+        let _ = g_solo.glb_scene(single_textured_glb(req_xf, solo_mat, uvs).view_of())?
+        let (u0, v0) = vertex_uv(g_solo, 0u64)
+        assert std.f32.abs(u0 - 0.6f32) < 1.0e-5f32 && std.f32.abs(v0 - 0.55f32) < 1.0e-5f32
+
+        // Matching transform with baseColorTexture succeeds; mismatched transform fails with rollback.
+        let (_, same_mat) = exttex_slot_material(idx, xf_a, base_a)
+        let g_same = Geometry3D {}
+        assert g_same.glb_scene(single_textured_glb(req_xf, same_mat, uvs).view_of())?.len() == 1
+
+        let (_, diff_mat) = exttex_slot_material(idx, xf_b, base_a)
+        assert exttex_expect_rollback(single_textured_glb(req_xf, diff_mat, uvs).view_of()).contains("mismatched")
+
+        let (_, plain_vs_xf) = exttex_slot_material(idx, "{\"index\":0}", base_a)
+        assert exttex_expect_rollback(single_textured_glb(req_xf, plain_vs_xf, uvs).view_of()).contains("mismatched")
+    }
+
+    // thicknessTexture remains unsupported: rejected when required, scalar fallback when optional.
+    let vol_mat = "{\"extensions\":{\"KHR_materials_volume\":{\"thicknessFactor\":0.5,\"thicknessTexture\":{\"index\":0}}}}"
+    let req_v = "\"extensionsUsed\":[\"KHR_materials_volume\"],\"extensionsRequired\":[\"KHR_materials_volume\"]"
+    let v_err = exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", vol_mat, true, req_v).view_of())
+    assert v_err.contains("KHR_materials_volume") && v_err.contains("thicknessTexture")
+    let g_vopt = Geometry3D {}
+    assert g_vopt.glb_scene(pack_image_glb(png.view_of(), "image/png", vol_mat, true, "\"extensionsUsed\":[\"KHR_materials_volume\"]").view_of())?.len() == 1
+}
+
+test "bloodshot.3d: glTF KHR_materials_ior accepts ior == 0.0 and rejects (0, 1), negative, and non-finite" {
+    let png = exttex_rgba_png()
+    let req_ior = "\"extensionsUsed\":[\"KHR_materials_ior\"],\"extensionsRequired\":[\"KHR_materials_ior\"]"
+
+    let g = Geometry3D {}
+    let m0 = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.0}}}", true, req_ior).view_of())?[0].part.material
+    assert m0.base_ior == 1.0f32 && m0.specular_weight == 0.0f32 && m0.ior == 0.0f32
+
+    // ior == 0.0 disables dielectric Fresnel even when KHR_materials_specular sets specularFactor > 0.
+    let m0_sp = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.0},\"KHR_materials_specular\":{\"specularFactor\":0.7}}}",
+        true, "").view_of())?[0].part.material
+    assert m0_sp.base_ior == 1.0f32 && m0_sp.specular_weight == 0.0f32
+
+    // ior == 0.0 with transmission > 0.0 maps ior/base_ior to 1.0 and keeps dispersion inactive.
+    let m0_tr = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.0},\"KHR_materials_transmission\":{\"transmissionFactor\":0.5},\"KHR_materials_dispersion\":{\"dispersion\":0.5}}}",
+        true, "").view_of())?[0].part.material
+    assert m0_tr.base_ior == 1.0f32 && m0_tr.ior == 1.0f32 && m0_tr.specular_weight == 0.0f32 && m0_tr.abbe == 0.0f32
+
+    // ior == 1.0 and 1.5 preserve default specular_weight == 1.0.
+    let m1 = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":1.0}}}", true, "").view_of())?[0].part.material
+    assert m1.base_ior == 1.0f32 && m1.specular_weight == 1.0f32
+
+    // Invalid IOR values (and invalid specularFactor paired with ior == 0.0) remain rejected with rollback.
+    let bads: [str; 7] = [
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.5}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.99}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":-1.0}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":3.5}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":1e39}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":NaN}}}",
+        "{\"extensions\":{\"KHR_materials_ior\":{\"ior\":0.0},\"KHR_materials_specular\":{\"specularFactor\":1.5}}}",
+    ]
+    for bad in bads {
+        assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", bad, true, "").view_of()).len() > 0
+    }
+}
+
+priv fn build_color_alpha_glb(
+    alphas: [f32; 4], comp_type: u64, mat_json: str, img: [u8], has_uv: bool, has_normal: bool,
+) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    // 4-vertex quad in [-1, 1]^2 at z = 0: pos(3), nrm(3), uv(2).
+    let verts: [f32; 32] = [
+        -1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+         1.0f32, -1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0,
+         1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0,
+        -1.0f32,  1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+    ]
+    for v in verts { body.push_u32_le(v.to_bits()) }
+    for j in [0u16, 1u16, 2u16, 0u16, 2u16, 3u16] { body.push_u16_le(j) }
+    // Offset 140 is 4-byte aligned.
+    let col_off = body.len()
+    for a in alphas {
+        if comp_type == 5121u64 {
+            let q = (a * 255.0f32 + 0.5f32).to_u8()
+            for c in [255u8, 255u8, 255u8, q] { body.push_byte(c) }
+        } else if comp_type == 5123u64 {
+            let q = (a * 65535.0f32 + 0.5f32).to_u16()
+            for c in [65535u16, 65535u16, 65535u16, q] { body.push_u16_le(c) }
+        } else {
+            for c in [1.0f32, 1.0f32, 1.0f32, a] { body.push_u32_le(c.to_bits()) }
+        }
+    }
+    let col_len = body.len() - col_off
+    let img_off = body.len()
+    let img_len = img.len()
+    body.push_bytes(img)
+    while body.len() % 4 != 0 { body.push_byte(0u8) }
+    let norm = if comp_type == 5126u64 { "false" } else { "true" }
+    let attrs = "{\"POSITION\":0"
+    if has_normal { attrs.push(",\"NORMAL\":1") }
+    if has_uv { attrs.push(",\"TEXCOORD_0\":2") }
+    attrs.push(",\"COLOR_0\":4}")
+    let out = std.bytes.Bytes.new()
+    for w in [0x46546c67u32, 2u32, 0u32, 0u32, 0x4e4f534au32] { out.push_u32_le(w) }
+    out.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${body.len()}}],")
+    out.push_str("\"bufferViews\":[{\"buffer\":0,\"byteLength\":128,\"byteStride\":32},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":128,\"byteLength\":12},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":$col_off,\"byteLength\":$col_len},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":$img_off,\"byteLength\":$img_len}],")
+    out.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":0,\"byteOffset\":24,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},")
+    out.push_str("{\"bufferView\":1,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},")
+    out.push_str("{\"bufferView\":2,\"componentType\":$comp_type,\"normalized\":$norm,\"count\":4,\"type\":\"VEC4\"}],")
+    out.push_str("\"images\":[{\"bufferView\":3,\"mimeType\":\"image/png\"}],")
+    out.push_str("\"samplers\":[{\"wrapS\":33071,\"wrapT\":33071}],")
+    out.push_str("\"textures\":[{\"source\":0,\"sampler\":0}],")
+    out.push_str("\"materials\":[$mat_json],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    out.push_str("\"meshes\":[{\"primitives\":[{\"attributes\":$attrs,\"indices\":3,\"material\":0}]}]}")
+    while out.len() % 4 != 0 { out.push_byte(32u8) }
+    out.put_u32_le(12, (out.len() - 20).to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0x004e4942u32)
+    out.push_bytes(body.view_of())
+    out.put_u32_le(8, out.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_shared_mat_color_glb(mat_json: str, second_mat: str) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    let pos: [f32; 9] = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    for v in pos { body.push_u32_le(v.to_bits()) }
+    // View 1 (offset 36, len 48): uniform alpha 0.0.
+    for _ in 0..3 { for c in [1.0f32, 1.0, 1.0, 0.0] { body.push_u32_le(c.to_bits()) } }
+    // View 2 (offset 84, len 48): uniform alpha 1.0.
+    for _ in 0..3 { for c in [1.0f32, 1.0, 1.0, 1.0] { body.push_u32_le(c.to_bits()) } }
+    // View 3 (offset 132, len 48): varying alpha 0.0, 0.5, 1.0.
+    for a in [0.0f32, 0.5, 1.0] { for c in [1.0f32, 1.0, 1.0, a] { body.push_u32_le(c.to_bits()) } }
+    let mats = if second_mat.len() > 0 { "$mat_json,$second_mat" } else { mat_json }
+    let prims = if second_mat.len() > 0 {
+        "{\"attributes\":{\"POSITION\":0,\"COLOR_0\":3},\"material\":0},{\"attributes\":{\"POSITION\":0,\"COLOR_0\":3},\"material\":1}"
+    } else {
+        "{\"attributes\":{\"POSITION\":0,\"COLOR_0\":1},\"material\":0},{\"attributes\":{\"POSITION\":0,\"COLOR_0\":2},\"material\":0},{\"attributes\":{\"POSITION\":0},\"material\":0}"
+    }
+    let out = std.bytes.Bytes.new()
+    for w in [0x46546c67u32, 2u32, 0u32, 0u32, 0x4e4f534au32] { out.push_u32_le(w) }
+    out.push_str("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${body.len()}}],")
+    out.push_str("\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":48},")
+    out.push_str("{\"buffer\":0,\"byteOffset\":84,\"byteLength\":48},{\"buffer\":0,\"byteOffset\":132,\"byteLength\":48}],")
+    out.push_str("\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},")
+    out.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+    out.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},")
+    out.push_str("{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"}],")
+    out.push_str("\"materials\":[$mats],\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],")
+    out.push_str("\"meshes\":[{\"primitives\":[$prims]}]}")
+    while out.len() % 4 != 0 { out.push_byte(32u8) }
+    out.put_u32_le(12, (out.len() - 20).to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0x004e4942u32)
+    out.push_bytes(body.view_of())
+    out.put_u32_le(8, out.len().to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "bloodshot.3d: glTF VEC4 COLOR_0 alpha multiplies MASK and BLEND coverage" {
+    let half_row: [u8; 5] = [0u8, 255u8, 255u8, 255u8, 128u8]
+    let half_png = make_raw_png(1u32, 1u32, 8u8, 6u8, half_row)
+    let g = Geometry3D {}
+
+    // Uniform COLOR_0.a = 0.0 (untextured, no TEXCOORD_0) discards for both MASK and BLEND.
+    let zeros: [f32; 4] = [0.0f32, 0.0, 0.0, 0.0]
+    for mode in ["MASK", "BLEND"] {
+        let m = g.glb_scene(build_color_alpha_glb(zeros, 5126u64, "{\"alphaMode\":\"$mode\"}", half_png.view_of(), false, true).view_of())?[0].part.material
+        assert m.alpha_map.index > 0u32 && m.alpha_cutoff == 1.0f32
+        let (_, _, q) = read_r16_texel(g, m.alpha_map, 0u64)?
+        assert q == 0u32
+    }
+
+    // Uniform COLOR_0.a = 0.4 with MASK (cutoff 0.5 discarded, cutoff 0.3 opaque).
+    let a04: [f32; 4] = [0.4f32, 0.4, 0.4, 0.4]
+    let m_drop = g.glb_scene(build_color_alpha_glb(a04, 5126u64, "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5}", half_png.view_of(), false, true).view_of())?[0].part.material
+    let (_, _, q_drop) = read_r16_texel(g, m_drop.alpha_map, 0u64)?
+    assert m_drop.alpha_cutoff == 1.0f32 && q_drop == 0u32
+    let m_keep = g.glb_scene(build_color_alpha_glb(a04, 5126u64, "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.3}", half_png.view_of(), false, true).view_of())?[0].part.material
+    assert m_keep.alpha_map.index == 0u32 && m_keep.alpha_cutoff == 0.0f32
+
+    // Uniform COLOR_0.a = 0.4 * baseColorFactor[3] = 0.5 -> 0.2 (BLEND untextured).
+    let bl_half = "{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.5]}}"
+    let m_bl = g.glb_scene(build_color_alpha_glb(a04, 5126u64, bl_half, half_png.view_of(), false, true).view_of())?[0].part.material
+    let (_, _, q_bl) = read_r16_texel(g, m_bl.alpha_map, 0u64)?
+    assert m_bl.alpha_cutoff == 0.0f32 && std.f32.abs(q_bl.to_f32() / 65535.0f32 - 0.2f32) < 1.0e-4f32
+
+    // Uniform COLOR_0.a = 0.4 * baseColorFactor[3] = 0.5 * tex.a (128/255) -> ~0.10039.
+    let bl_tex = "{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.5],\"baseColorTexture\":{\"index\":0}}}"
+    let m_bt = g.glb_scene(build_color_alpha_glb(a04, 5126u64, bl_tex, half_png.view_of(), true, true).view_of())?[0].part.material
+    let (_, _, q_bt) = read_r16_texel(g, m_bt.alpha_map, 0u64)?
+    assert m_bt.alpha_cutoff == 0.0f32 && std.f32.abs(q_bt.to_f32() / 65535.0f32 - 0.2f32 * (128.0f32 / 255.0f32)) < 2.0e-4f32
+
+    // Normalized UNSIGNED_BYTE (5121) and UNSIGNED_SHORT (5123) VEC4 COLOR_0.
+    let u8_a: [f32; 4] = [102.0f32 / 255.0, 102.0 / 255.0, 102.0 / 255.0, 102.0 / 255.0]
+    let m_u8 = g.glb_scene(build_color_alpha_glb(u8_a, 5121u64, "{\"alphaMode\":\"BLEND\"}", half_png.view_of(), false, true).view_of())?[0].part.material
+    let (_, _, q_u8) = read_r16_texel(g, m_u8.alpha_map, 0u64)?
+    assert std.f32.abs(q_u8.to_f32() / 65535.0f32 - 0.4f32) < 1.0e-4f32
+    let m_u16 = g.glb_scene(build_color_alpha_glb(a04, 5123u64, "{\"alphaMode\":\"BLEND\"}", half_png.view_of(), false, true).view_of())?[0].part.material
+    let (_, _, q_u16) = read_r16_texel(g, m_u16.alpha_map, 0u64)?
+    assert std.f32.abs(q_u16.to_f32() / 65535.0f32 - 0.4f32) < 1.0e-4f32
+
+    // OPAQUE ignores COLOR_0.a = 0.0 and leaves Paint3D word 7 at 0.0.
+    let p_op = g.glb_scene(build_color_alpha_glb(zeros, 5126u64, "{\"alphaMode\":\"OPAQUE\"}", half_png.view_of(), false, true).view_of())?[0].part
+    assert p_op.material.alpha_map.index == 0u32 && p_op.material.alpha_cutoff == 0.0f32
+    let op_start = g.spans[p_op.mesh.index.to_u64() * 4].to_u64()
+    assert g.vertices[(op_start + 4) * 8 + 7] == 0.0f32
+
+    // Varying COLOR_0.a stamps 2.0 + alpha into Paint3D word 7 (including indexed flat-normal split).
+    let grad: [f32; 4] = [0.0f32, 0.25, 0.75, 1.0]
+    let p_var = g.glb_scene(build_color_alpha_glb(grad, 5126u64, "{\"alphaMode\":\"BLEND\"}", half_png.view_of(), false, true).view_of())?[0].part
+    assert p_var.material.alpha_map.index > 0u32 && p_var.material.alpha_cutoff == 0.0f32
+    let vs = g.spans[p_var.mesh.index.to_u64() * 4].to_u64()
+    for i in 0..4u64 { assert std.f32.abs(g.vertices[(vs + 4 + i) * 8 + 7] - (2.0f32 + grad[i])) < 1.0e-6f32 }
+
+    let p_flat = g.glb_scene(build_color_alpha_glb(grad, 5126u64, "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5}", half_png.view_of(), false, false).view_of())?[0].part
+    assert p_flat.material.alpha_map.index > 0u32 && std.f32.abs(p_flat.material.alpha_cutoff - 0.5f32) < 1.0e-6f32
+    let fs = g.spans[p_flat.mesh.index.to_u64() * 4].to_u64()
+    let want_ix: [u64; 6] = [0u64, 1, 2, 0, 2, 3]
+    for i in 0..6u64 { assert std.f32.abs(g.vertices[(fs + 6 + i) * 8 + 7] - (2.0f32 + grad[want_ix[i]])) < 1.0e-6f32 }
+
+    // MASK with alphaCutoff = 0.0 and varying COLOR_0.a remains opaque with no alpha_map.
+    let p_m0 = g.glb_scene(build_color_alpha_glb(grad, 5126u64, "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.0}", half_png.view_of(), false, true).view_of())?[0].part
+    assert p_m0.material.alpha_map.index == 0u32 && p_m0.material.alpha_cutoff == 0.0f32
+
+    // Shared material across primitives with COLOR_0.a = 0.0, 1.0, and absent COLOR_0 stays independent.
+    for mode in ["MASK", "BLEND"] {
+        let ds = g.glb_scene(build_shared_mat_color_glb("{\"alphaMode\":\"$mode\"}", "").view_of())?
+        assert ds.len() == 3
+        let (_, _, q0) = read_r16_texel(g, ds[0].part.material.alpha_map, 0u64)?
+        assert ds[0].part.material.alpha_cutoff == 1.0f32 && q0 == 0u32
+        assert ds[1].part.material.alpha_map.index == 0u32
+        assert ds[2].part.material.alpha_map.index == 0u32
+    }
+
+    // Shared varying COLOR_0 stream between OPAQUE and BLEND keeps distinct MeshIds.
+    let dm = g.glb_scene(build_shared_mat_color_glb("{\"alphaMode\":\"OPAQUE\"}", "{\"alphaMode\":\"BLEND\"}").view_of())?
+    assert dm[0].part.mesh.index != dm[1].part.mesh.index
+    let s0 = g.spans[dm[0].part.mesh.index.to_u64() * 4].to_u64()
+    let s1 = g.spans[dm[1].part.mesh.index.to_u64() * 4].to_u64()
+    assert g.vertices[(s0 + 3) * 8 + 7] == 0.0f32 && g.vertices[(s1 + 3) * 8 + 7] == 2.0f32
+
+    // Invalid COLOR_0.a (-0.1, 1.5, NaN) is rejected with full rollback across all alphaModes.
+    for mode in ["OPAQUE", "MASK", "BLEND"] {
+        for bad_a in [-0.1f32, 1.5f32, std.f32.NAN] {
+            let bad: [f32; 4] = [1.0f32, 0.5, bad_a, 1.0]
+            let msg = exttex_expect_rollback(build_color_alpha_glb(bad, 5126u64, "{\"alphaMode\":\"$mode\"}", half_png.view_of(), false, true).view_of())
+            assert msg.len() > 0
+        }
+    }
+}
+
+test "bloodshot.3d: glTF KHR_materials_unlit maps baseColor to emission and ignores PBR inputs" {
+    let png = exttex_rgba_png()
+    let req = "\"extensionsUsed\":[\"KHR_materials_unlit\"],\"extensionsRequired\":[\"KHR_materials_unlit\"]"
+    let opt = "\"extensionsUsed\":[\"KHR_materials_unlit\"]"
+    let g = Geometry3D {}
+
+    // Default untextured (required and optional): baseColorFactor defaults to (1, 1, 1, 1).
+    for root in [req.clone(), opt] {
+        let m = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+            "{\"extensions\":{\"KHR_materials_unlit\":{}}}", false, root).view_of())?[0].part.material
+        assert m.emission.x == 1.0f32 && m.emission.y == 1.0f32 && m.emission.z == 1.0f32
+        assert m.albedo.x == 0.0f32 && m.albedo.y == 0.0f32 && m.albedo.z == 0.0f32
+        assert m.metallic == 0.0f32 && m.roughness == 1.0f32
+        assert m.base_ior == 1.0f32 && m.specular_weight == 0.0f32
+        assert m.ior == 0.0f32 && m.transmission == 0.0f32 && m.transmission_roughness == 0.0f32
+        assert m.clearcoat == 0.0f32 && m.fuzz_weight == 0.0f32 && m.subsurface == 0.0f32
+        assert m.albedo_map.index == 0u32 && m.emissive_map.index == 0u32
+        assert m.alpha_map.index == 0u32 && m.alpha_cutoff == 0.0f32 && mat_masks_empty(m.masks)
+    }
+
+    // Untextured baseColorFactor and valid glTFProperty extras on KHR_materials_unlit.
+    let m_col = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.2,0.4,0.8,1.0]},\"extensions\":{\"KHR_materials_unlit\":{\"extras\":{\"tag\":\"flat\"}}}}",
+        false, req).view_of())?[0].part.material
+    assert std.f32.abs(m_col.emission.x - 0.2f32) < 1.0e-6f32
+    assert std.f32.abs(m_col.emission.y - 0.4f32) < 1.0e-6f32
+    assert std.f32.abs(m_col.emission.z - 0.8f32) < 1.0e-6f32
+    assert m_col.albedo.x == 0.0f32 && m_col.albedo.y == 0.0f32 && m_col.albedo.z == 0.0f32
+    assert m_col.base_ior == 1.0f32 && m_col.specular_weight == 0.0f32
+
+    // Pure black untextured baseColorFactor stays zero emission and zero reflection.
+    let m_blk = g.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0,0,0,1]},\"extensions\":{\"KHR_materials_unlit\":{}}}",
+        false, req).view_of())?[0].part.material
+    assert m_blk.emission.x == 0.0f32 && m_blk.emission.y == 0.0f32 && m_blk.emission.z == 0.0f32
+    assert m_blk.albedo.x == 0.0f32 && m_blk.albedo.y == 0.0f32 && m_blk.albedo.z == 0.0f32
+    assert m_blk.metallic == 0.0f32 && m_blk.base_ior == 1.0f32 && m_blk.specular_weight == 0.0f32
+
+    // Textured baseColorTexture binds emissive_map (preserving sampler wraps), leaving albedo_map unset.
+    let g_tex = Geometry3D {}
+    let m_tex = g_tex.glb_scene(pack_image_glb(png.view_of(), "image/png",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.5,0.75,1.0,1.0],\"baseColorTexture\":{\"index\":0}},\"extensions\":{\"KHR_materials_unlit\":{}}}",
+        true, req).view_of())?[0].part.material
+    assert m_tex.emissive_map.index == 1u32 && m_tex.emissive_map.wrap_u is .Clamp && m_tex.emissive_map.wrap_v is .Mirror
+    assert m_tex.albedo_map.index == 0u32 && m_tex.emission.x == 0.5f32 && m_tex.emission.y == 0.75f32 && m_tex.emission.z == 1.0f32
+    assert m_tex.albedo.x == 0.0f32 && m_tex.albedo.y == 0.0f32 && m_tex.albedo.z == 0.0f32 && g_tex.map_count == 1u32
+
+    // All PBR-only fields, textures, and PBR shading extensions are ignored (even without TEXCOORD_0).
+    let full = "{\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.25,0.5,0.75,1.0],"
+    full.push("\"metallicFactor\":0.9,\"roughnessFactor\":0.1,\"metallicRoughnessTexture\":{\"index\":0}},")
+    full.push("\"normalTexture\":{\"index\":0,\"scale\":2.0},\"occlusionTexture\":{\"index\":0,\"strength\":0.3},")
+    full.push("\"emissiveFactor\":[0.9,0.1,0.1],\"emissiveTexture\":{\"index\":0},")
+    full.push("\"extensions\":{\"KHR_materials_unlit\":{},")
+    full.push("\"KHR_materials_clearcoat\":{\"clearcoatFactor\":1.0,\"clearcoatRoughnessFactor\":0.2,\"clearcoatTexture\":{\"index\":0},\"clearcoatRoughnessTexture\":{\"index\":0},\"clearcoatNormalTexture\":{\"index\":0}},")
+    full.push("\"KHR_materials_sheen\":{\"sheenColorFactor\":[0.8,0.5,0.3],\"sheenRoughnessFactor\":0.3,\"sheenColorTexture\":{\"index\":0},\"sheenRoughnessTexture\":{\"index\":0}},")
+    full.push("\"KHR_materials_specular\":{\"specularFactor\":0.9,\"specularColorFactor\":[0.2,0.3,0.4],\"specularTexture\":{\"index\":0},\"specularColorTexture\":{\"index\":0}},")
+    full.push("\"KHR_materials_transmission\":{\"transmissionFactor\":0.8,\"transmissionTexture\":{\"index\":0}},")
+    full.push("\"KHR_materials_volume\":{\"thicknessFactor\":0.5,\"attenuationDistance\":0.2,\"attenuationColor\":[0.1,0.2,0.3],\"thicknessTexture\":{\"index\":0}},")
+    full.push("\"KHR_materials_ior\":{\"ior\":2.2},\"KHR_materials_emissive_strength\":{\"emissiveStrength\":5.0},")
+    full.push("\"KHR_materials_dispersion\":{\"dispersion\":0.5},")
+    full.push("\"KHR_materials_scatter\":{\"scatterStrengthFactor\":0.8,\"scatterAnisotropy\":0.4}}}")
+    let g_ign = Geometry3D {}
+    let m_ign = g_ign.glb_scene(pack_image_glb(png.view_of(), "image/png", full, false, req).view_of())?[0].part.material
+    assert m_ign.emission.x == 0.25f32 && m_ign.emission.y == 0.5f32 && m_ign.emission.z == 0.75f32
+    assert m_ign.albedo.x == 0.0f32 && m_ign.albedo.y == 0.0f32 && m_ign.albedo.z == 0.0f32
+    assert m_ign.metallic == 0.0f32 && m_ign.roughness == 1.0f32
+    assert m_ign.base_ior == 1.0f32 && m_ign.specular_weight == 0.0f32
+    assert m_ign.ior == 0.0f32 && m_ign.transmission == 0.0f32 && m_ign.transmission_roughness == 0.0f32
+    assert m_ign.abbe == 0.0f32 && m_ign.clearcoat == 0.0f32 && m_ign.fuzz_weight == 0.0f32
+    assert m_ign.thin_thickness == 0.0f32 && m_ign.sigma_a.x == 0.0f32 && m_ign.sigma_a.y == 0.0f32 && m_ign.sigma_a.z == 0.0f32
+    assert m_ign.sigma_s.x == 0.0f32 && m_ign.sigma_s.y == 0.0f32 && m_ign.sigma_s.z == 0.0f32 && m_ign.phase_g == 0.0f32
+    assert m_ign.albedo_map.index == 0u32 && m_ign.emissive_map.index == 0u32
+    assert m_ign.normal_map.index == 0u32 && m_ign.coat_normal_map.index == 0u32
+    assert m_ign.coat_roughness_map.index == 0u32 && m_ign.ao_map.index == 0u32
+    assert m_ign.metallic_roughness_map.index == 0u32 && mat_masks_empty(m_ign.masks)
+    assert g_ign.map_count == 0u32
+}
+
+test "bloodshot.3d: glTF KHR_materials_unlit preserves alpha, COLOR_0.a, UV transform, and rejects invalid inputs" {
+    let png = exttex_rgba_png()
+    let half_row: [u8; 5] = [0u8, 255u8, 255u8, 255u8, 128u8]
+    let half_png = make_raw_png(1u32, 1u32, 8u8, 6u8, half_row)
+    let req = "\"extensionsUsed\":[\"KHR_materials_unlit\"],\"extensionsRequired\":[\"KHR_materials_unlit\"]"
+    let g = Geometry3D {}
+
+    // MASK preserves alphaCutoff / baseColorFactor[3], baseColorTexture.a, and sampler wrap modes.
+    let mask_mat = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.0,0.5,0.25,0.8],\"baseColorTexture\":{\"index\":0}},\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    let m_mask = g.glb_scene(pack_image_glb(png.view_of(), "image/png", mask_mat, true, req).view_of())?[0].part.material
+    assert m_mask.emissive_map.index > 0u32 && m_mask.albedo_map.index == 0u32
+    assert m_mask.alpha_map.index > 0u32 && m_mask.alpha_map.wrap_u is .Clamp && m_mask.alpha_map.wrap_v is .Mirror
+    assert std.f32.abs(m_mask.alpha_cutoff - 0.625f32) < 1.0e-5f32
+
+    // BLEND preserves baseColorFactor[3] * baseColorTexture.a * uniform COLOR_0.a.
+    let a04: [f32; 4] = [0.4f32, 0.4, 0.4, 0.4]
+    let bl_mat = "{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.3,0.6,0.9,0.5],\"baseColorTexture\":{\"index\":0}},\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    let m_bl = g.glb_scene(build_color_alpha_glb(a04, 5126u64, bl_mat, half_png.view_of(), true, true).view_of())?[0].part.material
+    let (_, _, q_bl) = read_r16_texel(g, m_bl.alpha_map, 0u64)?
+    assert m_bl.emissive_map.index > 0u32 && m_bl.albedo_map.index == 0u32 && m_bl.alpha_cutoff == 0.0f32
+    assert std.f32.abs(q_bl.to_f32() / 65535.0f32 - 0.2f32 * (128.0f32 / 255.0f32)) < 2.0e-4f32
+    assert std.f32.abs(m_bl.emission.x - 0.3f32) < 1.0e-6f32
+
+    // MASK with varying COLOR_0.a stamps 2.0 + alpha into Paint3D word 7.
+    let grad: [f32; 4] = [0.0f32, 0.25, 0.75, 1.0]
+    let vm_mat = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    let p_vm = g.glb_scene(build_color_alpha_glb(grad, 5126u64, vm_mat, half_png.view_of(), false, true).view_of())?[0].part
+    assert p_vm.material.alpha_map.index > 0u32 && std.f32.abs(p_vm.material.alpha_cutoff - 0.5f32) < 1.0e-6f32
+    let vs = g.spans[p_vm.mesh.index.to_u64() * 4].to_u64()
+    for i in 0..4u64 { assert std.f32.abs(g.vertices[(vs + 4 + i) * 8 + 7] - (2.0f32 + grad[i])) < 1.0e-6f32 }
+
+    // KHR_texture_transform on baseColorTexture bakes UVs and ignores a differing normalTexture transform.
+    let uvs: [f32; 6] = [0.25f32, 0.25, 0.5, 0.25, 0.25, 0.5]
+    let req_xf = "\"extensionsUsed\":[\"KHR_materials_unlit\",\"KHR_texture_transform\"],\"extensionsRequired\":[\"KHR_materials_unlit\",\"KHR_texture_transform\"]"
+    let xf_mat = "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.1,0.2],\"scale\":[2.0,1.0]}}}},\"normalTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"offset\":[0.5,0.0]}}},\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    let g_xf = Geometry3D {}
+    let m_xf = g_xf.glb_scene(single_textured_glb(req_xf, xf_mat, uvs).view_of())?[0].part.material
+    let (u0, v0) = vertex_uv(g_xf, 0u64)
+    assert m_xf.emissive_map.index > 0u32 && m_xf.albedo_map.index == 0u32 && m_xf.normal_map.index == 0u32
+    assert std.f32.abs(u0 - 0.6f32) < 1.0e-5f32 && std.f32.abs(v0 - 0.55f32) < 1.0e-5f32
+
+    // Missing TEXCOORD_0 or unsupported texCoord on baseColorTexture fails with full rollback.
+    let tex_mat = "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}},\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", tex_mat, false, req).view_of()).contains("TEXCOORD_0")
+    let tc1_mat = "{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0,\"texCoord\":1}},\"extensions\":{\"KHR_materials_unlit\":{}}}"
+    assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", tc1_mat, true, req).view_of()).contains("TEXCOORD")
+
+    // Malformed non-object KHR_materials_unlit (including on an unreferenced material) and invalid baseColorFactor fail with rollback.
+    let bad_mats = [
+        "{\"extensions\":{\"KHR_materials_unlit\":true}}",
+        "{\"extensions\":{\"KHR_materials_unlit\":false}}",
+        "{\"extensions\":{\"KHR_materials_unlit\":1}}",
+        "{\"extensions\":{\"KHR_materials_unlit\":\"yes\"}}",
+        "{\"extensions\":{\"KHR_materials_unlit\":[]}}",
+        "{},{\"extensions\":{\"KHR_materials_unlit\":true}}",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1.5,0,0,1]},\"extensions\":{\"KHR_materials_unlit\":{}}}",
+        "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0,0]},\"extensions\":{\"KHR_materials_unlit\":{}}}",
+    ]
+    for bad in bad_mats {
+        assert exttex_expect_rollback(pack_image_glb(png.view_of(), "image/png", bad, true, "").view_of()).len() > 0
+    }
+}

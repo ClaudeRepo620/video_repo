@@ -1,0 +1,692 @@
+/// Tests for `CameraRig` and `CameraPose` projection in `src/stage/camera/rig2d.blood`.
+namespace bloodshot
+
+@budget(max_heap_allocs: 0)
+priv fn sample_hot_loop(tl: CompiledTimeline, tr: TrackId, cam: CameraRig) -> f32 {
+    let clock = GlideClock { fps: Fps(60u32), shot: ShotWindow {} }
+    let acc: f32 = 0.0
+    for f in 0..120 {
+        let t = frame_to_ns(f, Fps(60u32))
+        let p = tl.pose(tr, t)
+        let cp = cam.sample_on(tl, t, clock)
+        acc = acc + p.x + p.v * 0.001 + cp.zoom
+    }
+    acc
+}
+
+test "budget: CompiledTimeline.pose and CameraRig.sample allocate 0 heap bytes" {
+    let tl = Timeline.new()
+    let tr = tl.track("hero", 0.0)
+    let cam = CameraRig.build(mut tl, 960.0, 540.0)
+    let _ = tl.ease(tr, ms(0), ms(600), 100.0, Ease.CubicInOut)
+    let _ = tl.spring(tr, 240.0, SpringCue { at_ns: ms(600), spring: motion.REFLOW.enter, beat_ns: ms(400) })
+    let _ = cam.push_in(mut tl, CameraPushSpec { at_ns: ms(200), center_x: 480.0, center_y: 270.0, zoom: 1.15, beat_ns: ms(500) })
+    let _ = cam.reset(mut tl, ms(900), ms(400))
+    let compiled = try { tl.compile()? } catch { _ => { assert false; return } }
+    let sum = sample_hot_loop(compiled, tr, cam)
+    assert std.f32.is_finite(sum) && sum > 0.0
+}
+
+priv fn same4(a: simd<f32, 4>, b: simd<f32, 4>) -> bool {
+    let x = std.simd.f32x4.to_array(a)
+    let y = std.simd.f32x4.to_array(b)
+    x[0] == y[0] && x[1] == y[1] && x[2] == y[2] && x[3] == y[3]
+}
+
+priv fn same2(a: simd<f32, 2>, b: simd<f32, 2>) -> bool {
+    let x = std.simd.f32x2.to_array(a)
+    let y = std.simd.f32x2.to_array(b)
+    x[0] == y[0] && x[1] == y[1]
+}
+
+priv fn cam_2x(cx: f32, cy: f32) -> CameraPose {
+    CameraPose { x: cx, y: cy, zoom: 2.0, ..CameraPose.identity(960.0, 540.0) }
+}
+
+priv fn cam_fixture(mut fb: ui.engine.FrameBuffers, mut shaders: Vec<bloodshot.gpu.ShaderInst>) {
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    // A quad clipped to (300, 200, 80, 40), and a triangle and a stroke clipped through the table.
+    fb.quads.push(ui.engine.quad(
+        ui.Rect.new(310.0, 210.0, 100.0, 20.0), ui.Rect.new(300.0, 200.0, 80.0, 40.0), 0u32, 0u32, 0.0, 0.0, ink, ink, 0.0,
+        0.0, 0.0, 0.0,
+    ))
+    fb.clips.push(ui.engine.clip_rect(ui.Rect.zero()))
+    fb.clips.push(ui.engine.clip_rect(ui.Rect.new(300.0, 200.0, 80.0, 40.0)))
+    fb.clips.push(ui.engine.clip_rect(ui.Rect.new(20.0, 20.0, 40.0, 40.0)))
+    fb.clips.push(ui.engine.clip_rect(ui.engine.empty_clip()))
+    fb.tris.push(ui.engine.tri_solid(300.0, 200.0, 380.0, 200.0, 340.0, 240.0, ink, 1.0, 1u32, 0u32))
+    shaders.push(bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(320.0, 220.0, 120.0, 12.0),
+        kind: bloodshot.gpu.ShaderKind.CausticBar {
+            frac: 0.5, energy: 0.0, seed: 5.0, hatch_alpha: 1.0, muted: 0.0, knock_x0: 10.0, knock_x1: 30.0,
+        },
+        time_s: 1.5, alpha: 1.0,
+    })
+    shaders.push(bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(300.0, 200.0, 200.0, 100.0),
+        kind: bloodshot.gpu.ShaderKind.Surface { surface: bloodshot.gpu.Surface.glass(18.0) }, time_s: 0.0, alpha: 1.0,
+    })
+    shaders.push(bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(0.0, 0.0, 960.0, 540.0), kind: bloodshot.gpu.ShaderKind.hatch(1.0, ink), time_s: 0.0, alpha: 1.0,
+    })
+}
+
+test "bloodshot.camera: a 2x CameraPose lands a clipped quad, the clip table and shader stamps at exact screen coordinates" {
+    let fb = ui.engine.FrameBuffers.new()
+    let shaders: Vec<bloodshot.gpu.ShaderInst> = []
+    cam_fixture(mut fb, mut shaders)
+    // Centred on (340, 220): a world point lands at (wx - 340) * 2 + 480, (wy - 220) * 2 + 270.
+    let p = cam_2x(340.0, 220.0)
+    p.apply_buffers(mut fb)
+    p.apply_shaders(mut shaders)
+
+    let q = std.simd.f32x4.to_array(fb.quads[0].rect)
+    assert q[0] == 420.0 && q[1] == 250.0 && q[2] == 200.0 && q[3] == 40.0
+    let qc = std.simd.f32x4.to_array(fb.quads[0].clip)
+    assert qc[0] == 400.0 && qc[1] == 230.0 && qc[2] == 160.0 && qc[3] == 80.0
+
+    // The table: "no clip" stays all-zero, a clip rides with its content, a clip carried off the
+    // frame is empty (not unclipped), and an empty clip stays empty.
+    let c0 = std.simd.f32x4.to_array(fb.clips[0].rect)
+    assert c0[0] == 0.0 && c0[1] == 0.0 && c0[2] == 0.0 && c0[3] == 0.0
+    let c1 = std.simd.f32x4.to_array(fb.clips[1].rect)
+    assert c1[0] == 400.0 && c1[1] == 230.0 && c1[2] == 160.0 && c1[3] == 80.0
+    let c2 = std.simd.f32x4.to_array(fb.clips[2].rect)
+    assert c2[2] == 0.0 && c2[3] == 0.0 && !(c2[0] == 0.0 && c2[1] == 0.0)
+    let c3 = std.simd.f32x4.to_array(fb.clips[3].rect)
+    assert c3[0] == -1.0 && c3[1] == -1.0 && c3[2] == 0.0 && c3[3] == 0.0
+    // The triangle still names clip 1, and its corners sit on that clip's projected corners.
+    assert std.simd.u32x4.to_array(fb.tris[0].meta)[0] == 1u32
+    let ta = std.simd.f32x2.to_array(fb.tris[0].a)
+    assert ta[0] == c1[0] && ta[1] == c1[1]
+
+    // A clip half off the frame is cut at the frame's edge.
+    let edge = ui.engine.FrameBuffers.new()
+    edge.clips.push(ui.engine.clip_rect(ui.Rect.new(60.0, 60.0, 80.0, 40.0)))
+    p.apply_buffers(mut edge)
+    let e = std.simd.f32x4.to_array(edge.clips[0].rect)
+    assert e[0] == 0.0 && e[1] == 0.0 && e[2] == 80.0 && e[3] == 30.0
+
+    // Shader stamps: rect projected, point lengths scaled, fractions and time untouched.
+    assert shaders[0].rect == ui.Rect.new(440.0, 270.0, 240.0, 24.0) && shaders[0].time_s == 1.5 && shaders[0].alpha == 1.0
+    match shaders[0].kind {
+        bloodshot.gpu.ShaderKind.CausticBar { frac, knock_x0, knock_x1, .. } => assert frac == 0.5 && knock_x0 == 20.0 && knock_x1 == 60.0
+        _ => assert false
+    }
+    assert shaders[1].rect == ui.Rect.new(400.0, 230.0, 400.0, 200.0)
+    match shaders[1].kind {
+        bloodshot.gpu.ShaderKind.Surface { surface } => assert surface.radius == 36.0 && surface.elevation == 2.0 && surface.rim == 1.0
+        _ => assert false
+    }
+    // A full-frame stamp is a backdrop: it does not ride the camera.
+    assert shaders[2].rect == ui.Rect.new(0.0, 0.0, 960.0, 540.0)
+    match shaders[2].kind {
+        bloodshot.gpu.ShaderKind.HatchSpan { pitch_pt, .. } => assert pitch_pt == 6.0
+        _ => assert false
+    }
+}
+
+test "bloodshot.camera: a full-frame InkWater stays put as a backdrop; a framed one rides and zooms" {
+    let water = bloodshot.gpu.InkWater.new().with_drop(200.0, 100.0)
+    let shaders: Vec<bloodshot.gpu.ShaderInst> = []
+    shaders.push(bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(0.0, 0.0, 960.0, 540.0), kind: bloodshot.gpu.ShaderKind.InkWater { water: water.clone() },
+        time_s: 3.0, alpha: 1.0,
+    })
+    shaders.push(bloodshot.gpu.ShaderInst {
+        rect: ui.Rect.new(300.0, 200.0, 200.0, 100.0), kind: bloodshot.gpu.ShaderKind.InkWater { water }, time_s: 3.0,
+        alpha: 1.0,
+    })
+    cam_2x(340.0, 220.0).apply_shaders(mut shaders)
+    assert shaders[0].rect == ui.Rect.new(0.0, 0.0, 960.0, 540.0) && shaders[0].time_s == 3.0
+    match shaders[0].kind {
+        bloodshot.gpu.ShaderKind.InkWater { water } => assert water.zoom == 1.0 && water.drop_x == 200.0
+        _ => assert false
+    }
+    assert shaders[1].rect == ui.Rect.new(400.0, 230.0, 400.0, 200.0)
+    match shaders[1].kind {
+        bloodshot.gpu.ShaderKind.InkWater { water } => assert water.zoom == 2.0 && water.drop_x == 200.0
+        _ => assert false
+    }
+}
+
+test "bloodshot.camera: an identity CameraPose leaves buffers, the clip table and shader stamps bit-exact" {
+    let fb = ui.engine.FrameBuffers.new()
+    let shaders: Vec<bloodshot.gpu.ShaderInst> = []
+    cam_fixture(mut fb, mut shaders)
+    let was = ui.engine.FrameBuffers.new()
+    let was_sh: Vec<bloodshot.gpu.ShaderInst> = []
+    cam_fixture(mut was, mut was_sh)
+    let p = CameraPose.identity(960.0, 540.0)
+    assert p.is_identity()
+    p.apply_buffers(mut fb)
+    p.apply_shaders(mut shaders)
+    assert same4(fb.quads[0].rect, was.quads[0].rect) && same4(fb.quads[0].clip, was.quads[0].clip)
+    for i in 0..fb.clips.len() { assert same4(fb.clips[i].rect, was.clips[i].rect) }
+    assert same2(fb.tris[0].a, was.tris[0].a) && same2(fb.tris[0].b, was.tris[0].b) && same2(fb.tris[0].c, was.tris[0].c)
+    for i in 0..shaders.len() {
+        assert shaders[i].rect == was_sh[i].rect
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        shaders[i].pack_into(false, mut a)
+        was_sh[i].pack_into(false, mut b)
+        assert a.len() == b.len()
+        for k in 0..a.len() { assert a[k] == b[k] }
+    }
+}
+test "bloodshot.camera: \"no clip\" stays all-zero on every instance; overlay strokes and rows stay in screen space" {
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let p = cam_2x(340.0, 220.0)
+    let fb = ui.engine.FrameBuffers.new()
+    // An unclipped quad: its clip must stay the all-zero sentinel, not become the viewport rect.
+    fb.quads.push(ui.engine.quad(
+        ui.Rect.new(310.0, 210.0, 100.0, 20.0), ui.Rect.zero(), 0u32, 0u32, 0.0, 0.0, ink, ink, 0.0, 0.0, 0.0, 0.0,
+    ))
+    fb.images.push(ui.engine.image_inst(ui.Rect.new(310.0, 210.0, 10.0, 10.0), ui.Rect.zero(), ui.ImageId { raw: 1u32 }, 0u32, 1.0))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.0, 1.0, 1.0, 0.0, 0u32, ui.engine.STROKE_BEZIER, 0u32, ink,
+        1.0, ui.engine.NO_CLIP,
+    ))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.0, 1.0, 1.0, 0.0, 0u32, ui.engine.STROKE_BEZIER,
+        ui.canvas.STROKE_OVERLAY, ink, 1.0, ui.engine.NO_CLIP,
+    ))
+    p.apply_buffers(mut fb)
+    let zero = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    assert same4(fb.quads[0].clip, zero) && same4(fb.images[0].clip, zero)
+    // Twice through a camera is still "no clip": the rule is idempotent.
+    p.apply_buffers(mut fb)
+    assert same4(fb.quads[0].clip, zero)
+    // The world stroke rode both cameras; its overlay twin never moved.
+    let moved = std.simd.f32x4.to_array(fb.strokes[0].ctrl)
+    let held = std.simd.f32x4.to_array(fb.strokes[1].ctrl)
+    assert moved[0] != 300.0 && held[0] == 300.0 && held[1] == 200.0 && held[2] == 320.0
+    assert std.simd.f32x4.to_array(fb.strokes[1].end_w)[2] == 2.0
+
+    // `apply_shown` follows the same rules as the quads its rows encode to.
+    let shown = ui.engine.Shown.new(8)
+    let rows: [ui.Rect; 4] = [
+        ui.Rect.new(0.0, 0.0, 960.0, 540.0), ui.Rect.new(310.0, 210.0, 100.0, 20.0), ui.Rect.new(40.0, 40.0, 60.0, 20.0),
+        ui.Rect.new(20.0, 20.0, 40.0, 40.0),
+    ]
+    let clips: [ui.Rect; 4] = [
+        ui.Rect.zero(), ui.Rect.new(300.0, 200.0, 80.0, 40.0), ui.Rect.new(300.0, 200.0, 80.0, 40.0),
+        ui.Rect.new(60.0, 60.0, 80.0, 40.0),
+    ]
+    for i in 0..4 {
+        shown.presented.push(rows[i])
+        shown.clip.push(clips[i])
+        shown.style.push(ui.Style { overlay: i == 2 })
+    }
+    let layer = ui.engine.Shown.new(8)
+    for i in 0..4 {
+        layer.presented.push(rows[i])
+        layer.clip.push(clips[i])
+        layer.style.push(ui.Style { overlay: i == 2 })
+    }
+    p.apply_shown(mut shown)
+    // The backdrop row is pinned, with its "no clip" untouched.
+    assert shown.presented[0] == ui.Rect.new(0.0, 0.0, 960.0, 540.0) && ui.engine.is_no_clip(shown.clip[0])
+    // A world row and its clip are projected; the overlay row and its clip are left alone.
+    assert shown.presented[1] == ui.Rect.new(420.0, 250.0, 200.0, 40.0) && shown.clip[1] == ui.Rect.new(400.0, 230.0, 160.0, 80.0)
+    assert shown.presented[2] == rows[2] && shown.clip[2] == clips[2]
+    // A clip half off the frame is cut at the frame's edge, exactly as `fb.clips` is.
+    assert shown.clip[3] == ui.Rect.new(0.0, 0.0, 80.0, 30.0)
+    // A layer pass projects the same clip without cutting it.
+    p.apply_layer_shown(mut layer)
+    assert layer.clip[3] == ui.Rect.new(-80.0, -50.0, 160.0, 80.0) && layer.presented[1] == shown.presented[1]
+}
+
+test "bloodshot.camera: a layer pass projects clips without cutting them to the viewport" {
+    let p = cam_2x(340.0, 220.0)
+    let cut = ui.engine.FrameBuffers.new()
+    let kept = ui.engine.FrameBuffers.new()
+    let shaders: Vec<bloodshot.gpu.ShaderInst> = []
+    cam_fixture(mut cut, mut shaders)
+    cam_fixture(mut kept, mut shaders)
+    p.apply_buffers(mut cut)
+    p.apply_layer_buffers(mut kept)
+    // Clip 2, (20, 20, 40, 40), lands wholly off the frame: hidden in a base pass, kept in a layer
+    // pass at its projected place, where a `LayerTransform` can still bring it back on screen.
+    let c = std.simd.f32x4.to_array(cut.clips[2].rect)
+    let k = std.simd.f32x4.to_array(kept.clips[2].rect)
+    assert c[2] == 0.0 && c[3] == 0.0
+    assert k[0] == -160.0 && k[1] == -130.0 && k[2] == 80.0 && k[3] == 80.0
+    // On-screen clips, "no clip" and the empty clip are the same either way; so are the rects.
+    assert same4(kept.clips[0].rect, cut.clips[0].rect) && same4(kept.clips[1].rect, cut.clips[1].rect) &&
+        same4(kept.clips[3].rect, cut.clips[3].rect)
+    assert same4(kept.quads[0].rect, cut.quads[0].rect) && same4(kept.quads[0].clip, cut.quads[0].clip)
+}
+
+test "bloodshot.camera: layer_transform pivots a layer about its anchor as filmed: camera after layer, exactly" {
+    // A pushed-in, panned, shaking camera over a layer that scales, turns and moves off-centre.
+    let p = CameraPose { x: 340.0, y: 220.0, zoom: 1.75, shake_dx: 3.0, shake_dy: -2.0, ..CameraPose.identity(960.0, 540.0) }
+    let x = bloodshot.gpu.LayerTransform.about(310.0, 210.0).scaled(0.8).rotated(12.0).moved(24.0, -10.0).blurred(6.0).faded(0.5)
+    let sx = p.layer_transform(x)
+    // The pivot is where the camera films the anchor; the move is in screen points.
+    let a = p.point(310.0, 210.0)
+    assert sx.anchor_x == a.x && sx.anchor_y == a.y && sx.tx == 42.0 && sx.ty == -17.5
+    assert sx.sx == x.sx && sx.sy == x.sy && sx.rotate_deg == 12.0 && sx.opacity == 0.5 && sx.blur_px == 6.0
+    // For every world point: filming the transformed layer == transforming the filmed layer.
+    let pts: [(f32, f32); 4] = [(310.0, 210.0), (0.0, 0.0), (700.0, 90.0), (-120.0, 480.0)]
+    for i in 0..4 {
+        let (wx, wy) = pts[i]
+        let (lx, ly) = x.map_point(wx, wy)
+        let want = p.point(lx, ly)
+        let f = p.point(wx, wy)
+        let (gx, gy) = sx.map_point(f.x, f.y)
+        assert (gx - want.x).abs() < 0.002 && (gy - want.y).abs() < 0.002
+        // The untransformed anchor (the old behaviour) lands somewhere else for any point off it.
+        let (ox, oy) = x.map_point(f.x, f.y)
+        if i > 0 { assert (ox - want.x).abs() > 1.0 || (oy - want.y).abs() > 1.0 }
+    }
+    // At rest the camera hands every layer back bit for bit, in place and by value.
+    let rest = CameraPose.identity(960.0, 540.0)
+    let r = rest.layer_transform(x)
+    assert r.anchor_x == 310.0 && r.anchor_y == 210.0 && r.tx == 24.0 && r.ty == -10.0
+    let layers: Vec<bloodshot.gpu.LayerInst> = []
+    layers.push(bloodshot.gpu.LayerInst { xform: x, node_lo: 2, node_hi: 5, ..bloodshot.gpu.LayerInst.zero() })
+    rest.apply_layers(mut layers, 1.0)
+    assert layers[0].xform.anchor_x == 310.0 && layers[0].xform.tx == 24.0
+    p.apply_layers(mut layers, 1.0)
+    assert layers[0].xform.anchor_x == a.x && layers[0].xform.tx == 42.0 && layers[0].node_lo == 2 && layers[0].node_hi == 5
+}
+
+test "bloodshot.camera: apply_buffers scales stroke dash_period by zoom without altering window, feather, duty, or overlays" {
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let fb = ui.engine.FrameBuffers.new()
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 0.0, 1.5, 40.0, 0.0, 2.0, 60.0, 0.25, 0.75, 3.0, 8.0, 128u32, ui.engine.STROKE_ARC, ui.CAP_DASH, ink,
+        1.0, ui.engine.NO_CLIP,
+    ))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.25, 0.75, 3.0, 8.0, 128u32, ui.engine.STROKE_BEZIER,
+        ui.CAP_DASH, ink, 1.0, ui.engine.NO_CLIP,
+    ))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_LINE, 0u32, ink, 1.0,
+        ui.engine.NO_CLIP,
+    ))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.25, 0.75, 3.0, 8.0, 128u32, ui.engine.STROKE_LINE,
+        ui.CAP_DASH | ui.canvas.STROKE_OVERLAY, ink, 1.0, ui.engine.NO_CLIP,
+    ))
+    fb.strokes.push(ui.engine.stroke_inst(
+        300.0, 200.0, 320.0, 200.0, 340.0, 200.0, 2.0, 40.0, 0.0, 1.0, 0.0, 40000.0, 128u32, ui.engine.STROKE_LINE,
+        ui.CAP_DASH, ink, 1.0, ui.engine.NO_CLIP,
+    ))
+    cam_2x(340.0, 220.0).apply_buffers(mut fb)
+    for i in 0..2 {
+        let a = std.simd.f16x4.to_array(fb.strokes[i].arc)
+        assert a[0].to_f32() == 0.25 && a[1].to_f32() == 0.75 && a[2].to_f32() == 3.0 && a[3].to_f32() == 16.0
+        assert std.simd.u32x4.to_array(fb.strokes[i].meta)[1] == 128u32
+    }
+    assert std.simd.f16x4.to_array(fb.strokes[2].arc)[3].to_f32() == 0.0
+    assert std.simd.f16x4.to_array(fb.strokes[3].arc)[3].to_f32() == 8.0
+    let big = std.simd.f16x4.to_array(fb.strokes[4].arc)[3].to_f32()
+    assert std.f32.is_finite(big) && big == 65504.0
+    // Zooming back by 0.5 restores the period on the world arc and bezier.
+    let half = CameraPose { x: 480.0, y: 270.0, zoom: 0.5, ..CameraPose.identity(960.0, 540.0) }
+    half.apply_buffers(mut fb)
+    assert std.simd.f16x4.to_array(fb.strokes[0].arc)[3].to_f32() == 8.0
+    assert std.simd.f16x4.to_array(fb.strokes[1].arc)[3].to_f32() == 8.0
+}
+
+test "bloodshot.camera: apply_layers projects LayerEffect.mask at 1x and 2x and keeps identity bit-identical" {
+    let rest = CameraPose.identity(960.0, 540.0)
+    let p = CameraPose { x: 340.0, y: 220.0, zoom: 1.5, shake_dx: 4.0, shake_dy: -2.0, ..rest }
+    let scales: [f32; 2] = [1.0, 2.0]
+    for s in scales {
+        let box = bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+            shape: .RoundedBox
+            center_x_px: 300.0 * s, center_y_px: 200.0 * s
+            half_width_px: 80.0 * s, half_height_px: 20.0 * s
+            angle_deg: -15.0, corner_radius_px: 6.0 * s
+            expansion_px: -2.0 * s, feather_px: 4.0 * s, outer_feather_px: .Some(10.0 * s)
+            invert: true, opacity: 0.75
+        })
+        let other = bloodshot.gpu.LayerEffect { mix: 0.5 }
+        other.words[0] = 3.0
+        other.words[2] = 123.0
+        other.words[4] = 45.0
+        let ellipse = bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+            shape: .Ellipse
+            center_x_px: 500.0 * s, center_y_px: 260.0 * s
+            half_width_px: 16384.0, half_height_px: 12.0 * s
+            feather_px: 2.0 * s
+        })
+        let stack = bloodshot.gpu.EffectStack {}
+        assert stack.push(box) && stack.push(other) && stack.push(ellipse)
+        let before = stack.words
+        let layers: Vec<bloodshot.gpu.LayerInst> = []
+        layers.push(bloodshot.gpu.LayerInst { effects: stack, ..bloodshot.gpu.LayerInst.zero() })
+
+        // Identity pose is strictly bit-identical across all words (including the mix suffix).
+        rest.apply_layers(mut layers, s)
+        for i in 0..before.len {
+            assert layers[0].effects.words[i].to_bits() == before[i].to_bits()
+        }
+
+        p.apply_layers(mut layers, s)
+        let w = layers[0].effects.packed()
+        assert w.len == 51
+        let c0 = p.point(300.0, 200.0)
+        assert w[0] == 11.0 && w[1] == 1.0
+        assert w[2] == c0.x * s && w[3] == c0.y * s
+        assert w[4] == 120.0 * s && w[5] == 30.0 * s
+        assert w[6] == -15.0 && w[7] == 9.0 * s
+        assert w[8] == -3.0 * s && w[9] == 6.0 * s && w[10] == 15.0 * s
+        assert w[11] == 1.0 && w[12] == 0.75
+        // Non-mask effect record and trailing weight suffix stay untouched.
+        assert w[16] == 3.0 && w[18] == 123.0 && w[20] == 45.0
+        assert w[48] == 1.0 && w[49] == 0.5 && w[50] == 1.0
+        // Ellipse mask projects centre and lengths; corner_radius stays 0.
+        let c1 = p.point(500.0, 260.0)
+        assert w[32] == 11.0 && w[33] == 0.0
+        assert w[34] == c1.x * s && w[35] == c1.y * s
+        assert w[36] == 24576.0 && w[37] == 18.0 * s && w[39] == 0.0
+        assert w[41] == 3.0 * s && w[42] == 3.0 * s
+    }
+
+    // Large zoom saturates projected mask extents at 65536 just like LayerEffect.mask.
+    let big = CameraPose { zoom: 8.0, ..rest }
+    let wide = bloodshot.gpu.EffectStack {}
+    assert wide.push(bloodshot.gpu.LayerEffect.mask(bloodshot.gpu.Mask {
+        shape: .RoundedBox, center_x_px: 480.0, center_y_px: 270.0
+        half_width_px: 16384.0, half_height_px: 10.0, corner_radius_px: 10.0
+    }))
+    let ls: Vec<bloodshot.gpu.LayerInst> = []
+    ls.push(bloodshot.gpu.LayerInst { effects: wide, ..bloodshot.gpu.LayerInst.zero() })
+    big.apply_layers(mut ls, 1.0)
+    assert ls[0].effects.words[4] == 65536.0 && ls[0].effects.words[5] == 80.0 && ls[0].effects.words[7] == 80.0
+}
+
+test "bloodshot.camera: apply_layers projects tag-8 corner_pin and project at 1x, 2x, and 4x" {
+    let rest = CameraPose.identity(960.0, 540.0)
+    let p = CameraPose { x: 340.0, y: 220.0, zoom: 1.5, shake_dx: 4.0, shake_dy: -2.0, ..rest }
+    let scales: [f32; 3] = [1.0, 2.0, 4.0]
+    for s in scales {
+        let src = ui.Rect.new(100.0 * s, 80.0 * s, 200.0 * s, 120.0 * s)
+        let corners: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(140.0 * s, 90.0 * s),
+            ui.canvas.Pt.new(360.0 * s, 110.0 * s),
+            ui.canvas.Pt.new(330.0 * s, 250.0 * s),
+            ui.canvas.Pt.new(120.0 * s, 220.0 * s),
+        ]
+        let pin = bloodshot.gpu.LayerEffect.corner_pin(src, corners)
+
+        // Tilted 3D plane (rotated in Y and Z) with an active near-plane limit (words[14] > 0).
+        let cam3d = bloodshot.space3d.Camera.default_comp((960.0 * s).to_f64(), (540.0 * s).to_f64())
+        let .Some(proj3d) = cam3d.prepare((960.0 * s).to_f64(), (540.0 * s).to_f64()) else { assert false; return }
+        let sf = s.to_f64()
+        let world = bloodshot.space3d.Mat4.affine(
+            bloodshot.space3d.Vec3.new(0.8, 0.1, -0.59),
+            bloodshot.space3d.Vec3.new(-0.1, 0.99, 0.03),
+            bloodshot.space3d.Vec3.new(0.59, 0.03, 0.8),
+            bloodshot.space3d.Vec3.new(40.0 * sf, 20.0 * sf, 120.0 * sf),
+        )
+        let plane = bloodshot.gpu.LayerEffect.project(proj3d, world, src)
+        assert plane.words[14] > 0.0
+
+        // Hidden / invalid tag-8 record must stay cleared to transparent black.
+        let hidden = bloodshot.gpu.LayerEffect.corner_pin(src, [ui.canvas.Pt.new(std.f32.NAN, 0.0); 4])
+
+        let stack = bloodshot.gpu.EffectStack {}
+        assert stack.push(pin) && stack.push(plane) && stack.push(hidden)
+        let before = stack.words
+        let layers: Vec<bloodshot.gpu.LayerInst> = []
+        layers.push(bloodshot.gpu.LayerInst { effects: stack, ..bloodshot.gpu.LayerInst.zero() })
+
+        // Identity pose is strictly bit-identical.
+        rest.apply_layers(mut layers, s)
+        for i in 0..before.len {
+            assert layers[0].effects.words[i].to_bits() == before[i].to_bits()
+        }
+
+        p.apply_layers(mut layers, s)
+        let w = layers[0].effects.words
+
+        // Source crop maps by C on both active records.
+        let tl = p.point(100.0, 80.0)
+        let br = p.point(300.0, 200.0)
+        for base in [0u64, 16u64] {
+            assert w[base] == 8.0
+            assert (w[base + 10] - tl.x * s).abs() < 0.01 * s
+            assert (w[base + 11] - tl.y * s).abs() < 0.01 * s
+            assert (w[base + 12] - br.x * s).abs() < 0.01 * s
+            assert (w[base + 13] - br.y * s).abs() < 0.01 * s
+            for j in 1..15u64 { assert std.f32.is_finite(w[base + j]) }
+        }
+        assert w[14] == 0.0 && w[30] > 0.0
+
+        // Every pinned corner's projected screen position maps back to the projected source corner.
+        let src_pts: [ui.canvas.Pt; 4] = [
+            ui.canvas.Pt.new(100.0, 80.0), ui.canvas.Pt.new(300.0, 80.0),
+            ui.canvas.Pt.new(300.0, 200.0), ui.canvas.Pt.new(100.0, 200.0),
+        ]
+        for k in 0..4u64 {
+            let q = p.point(corners[k].x / s, corners[k].y / s)
+            let qx = (q.x * s).to_f64()
+            let qy = (q.y * s).to_f64()
+            let den = w[3].to_f64() * qx + w[6].to_f64() * qy + w[9].to_f64()
+            assert den > 0.0
+            let u = (w[1].to_f64() * qx + w[4].to_f64() * qy + w[7].to_f64()) / den
+            let v = (w[2].to_f64() * qx + w[5].to_f64() * qy + w[8].to_f64()) / den
+            let exp = p.point(src_pts[k].x, src_pts[k].y)
+            assert (u - (exp.x * s).to_f64()).abs() < 0.02 * sf
+            assert (v - (exp.y * s).to_f64()).abs() < 0.02 * sf
+        }
+
+        // For the tilted 3D plane, H'(C(q)) == C(H(q)) and W'/max_w' == W/max_w.
+        let qw_x = 260.0 * sf
+        let qw_y = 180.0 * sf
+        let ow = plane.words
+        let z0 = ow[3].to_f64() * qw_x + ow[6].to_f64() * qw_y + ow[9].to_f64()
+        assert z0 > 0.0
+        let u0 = (ow[1].to_f64() * qw_x + ow[4].to_f64() * qw_y + ow[7].to_f64()) / z0
+        let v0 = (ow[2].to_f64() * qw_x + ow[5].to_f64() * qw_y + ow[8].to_f64()) / z0
+        let qs = p.point(260.0, 180.0)
+        let qsx = (qs.x * s).to_f64()
+        let qsy = (qs.y * s).to_f64()
+        let z1 = w[19].to_f64() * qsx + w[22].to_f64() * qsy + w[25].to_f64()
+        assert z1 > 0.0
+        let u1 = (w[17].to_f64() * qsx + w[20].to_f64() * qsy + w[23].to_f64()) / z1
+        let v1 = (w[18].to_f64() * qsx + w[21].to_f64() * qsy + w[24].to_f64()) / z1
+        let exp_uv = p.point((u0 / sf).to_f32(), (v0 / sf).to_f32())
+        assert (u1 - (exp_uv.x * s).to_f64()).abs() < 0.02 * sf
+        assert (v1 - (exp_uv.y * s).to_f64()).abs() < 0.02 * sf
+        assert (z1 / w[30].to_f64() - z0 / ow[14].to_f64()).abs() < 1.0e-5
+
+        // Hidden record remains all zeros in words 1..15.
+        assert w[32] == 8.0
+        for j in 1..16u64 { assert w[32 + j] == 0.0 }
+    }
+
+    // Straddling plane keeps inverse-depth sign and near-plane clip across pan + zoom.
+    let c_strad = bloodshot.space3d.Camera { position: bloodshot.space3d.Vec3 {}, zoom_px: 32.0 }
+    let .Some(p_strad) = c_strad.prepare(128.0, 96.0) else { assert false; return }
+    let m_strad = bloodshot.space3d.Mat4.affine(
+        bloodshot.space3d.Vec3 { z: 1.0 }, bloodshot.space3d.Vec3 { y: 1.0 },
+        bloodshot.space3d.Vec3 { x: -1.0 }, bloodshot.space3d.Vec3.new(1.0, -48.0, -32.0),
+    )
+    let fx_strad = bloodshot.gpu.LayerEffect.project(
+        bloodshot.space3d.Projection { near_px: 1.0, ..p_strad }, m_strad, ui.Rect.new(0.0, 0.0, 64.0, 96.0),
+    )
+    let st = bloodshot.gpu.EffectStack {}
+    assert st.push(fx_strad)
+    let sl: Vec<bloodshot.gpu.LayerInst> = []
+    sl.push(bloodshot.gpu.LayerInst { effects: st, ..bloodshot.gpu.LayerInst.zero() })
+    let cam_small = CameraPose { x: 70.0, y: 40.0, zoom: 2.0, ..CameraPose.identity(128.0, 96.0) }
+    cam_small.apply_layers(mut sl, 1.0)
+    let sw = sl[0].effects.words
+    let q_behind = cam_small.point(60.5, 48.0)
+    let q_vis = cam_small.point(80.5, 48.0)
+    let q_near = cam_small.point(96.5, 48.0)
+    let w_behind = sw[3] * q_behind.x + sw[6] * q_behind.y + sw[9]
+    let w_vis = sw[3] * q_vis.x + sw[6] * q_vis.y + sw[9]
+    let w_near = sw[3] * q_near.x + sw[6] * q_near.y + sw[9]
+    assert w_behind < 0.0
+    assert w_vis > 0.0 && w_vis < sw[14]
+    assert w_near > sw[14]
+}
+
+test "bloodshot.camera: apply_buffers preserves clip-indexed and banded run, icon, quad, and image metadata" {
+    let fb = ui.engine.FrameBuffers.new()
+    let clip_r = ui.Rect.new(300.0, 200.0, 80.0, 40.0)
+    fb.clips.push(ui.engine.clip_rect_rounded(clip_r, 4.0, 4.0, 4.0, 4.0))
+    let ink = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let base_run = ui.engine.text_run(
+        ui.Rect.new(310.0, 210.0, 60.0, 20.0), ui.Rect.zero(), 0u32, 4u32, 16.0,
+        ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8,
+    )
+    let banded_flags = ui.engine.RUN_CLIP_INDEX | ui.engine.RUN_BANDED
+    let run0_clip = std.simd.f32x4.from_array([std.f32.from_bits(0u32), std.f32.from_bits(2u32 | 0x100u32), 1.25, 0.75])
+    let run1_clip = std.simd.f32x4.from_array([std.f32.from_bits(0u32), std.f32.from_bits(1u32), 0.0, 0.0])
+    let run2_clip = std.simd.f32x4.from_array([std.f32.from_bits(ui.engine.NO_CLIP), std.f32.from_bits(3u32), 1.5, 0.5])
+    fb.runs.push(ui.engine.TextRun { align: banded_flags, clip: run0_clip, ..base_run })
+    fb.runs.push(ui.engine.TextRun { align: banded_flags, clip: run1_clip, ..base_run })
+    fb.runs.push(ui.engine.TextRun { align: banded_flags, clip: run2_clip, ..base_run })
+
+    let base_ic = ui.engine.icon_symbol(
+        ui.Rect.new(310.0, 210.0, 16.0, 16.0), ui.Rect.zero(), 0u32, 4u32, 16.0, 0u8, false,
+        255u8, 255u8, 255u8, 255u8,
+    ).with_band(2u32)
+    let ic_clip = std.simd.f32x4.from_array([std.f32.from_bits(0u32), 0.0, 2.0, 3.0])
+    fb.icons.push(ui.engine.IconRun { kind: base_ic.kind | ui.engine.ICON_CLIP_INDEX, clip: ic_clip, ..base_ic })
+
+    let q_band = 1u32 << ui.engine.QUAD_DRAW_BAND_SHIFT
+    let q = ui.engine.quad(
+        ui.Rect.new(310.0, 210.0, 60.0, 20.0), clip_r, 0u32, q_band, 0.0, 0.0, ink, ink, 0.0, 0.0, 0.0, 1.0,
+    ).with_clip_ix(0u32)
+    fb.quads.push(q)
+
+    let im_band = 1u32 << ui.engine.IMAGE_DRAW_BAND_SHIFT
+    let im = ui.engine.image_inst(
+        ui.Rect.new(310.0, 210.0, 20.0, 20.0), clip_r, ui.ImageId { raw: 1u32 }, im_band, 1.0,
+    ).with_clip_ix(0u32)
+    fb.images.push(im)
+
+    // Identity pose leaves every lane bit-identical.
+    CameraPose.identity(960.0, 540.0).apply_buffers(mut fb)
+    assert ui.engine.same_f32x4_bits(fb.runs[0].clip, run0_clip)
+    assert ui.engine.same_f32x4_bits(fb.runs[1].clip, run1_clip)
+    assert ui.engine.same_f32x4_bits(fb.runs[2].clip, run2_clip)
+    assert ui.engine.same_f32x4_bits(fb.icons[0].clip, ic_clip)
+    assert ui.engine.same_f32x4_bits(fb.clips[0].rect, std.simd.f32x4.from_array([300.0, 200.0, 80.0, 40.0]))
+
+    // Non-identity pose transforms the shared clip table slot once and preserves packed metadata.
+    cam_2x(340.0, 220.0).apply_buffers(mut fb)
+    let want_clip = std.simd.f32x4.from_array([400.0, 230.0, 160.0, 80.0])
+    assert same4(fb.clips[0].rect, want_clip)
+    assert same4(fb.clips[0].radii, std.simd.f32x4.from_array([8.0, 8.0, 8.0, 8.0]))
+    assert ui.engine.same_f32x4_bits(fb.runs[0].clip, run0_clip)
+    assert ui.engine.same_f32x4_bits(fb.runs[1].clip, run1_clip)
+    assert ui.engine.same_f32x4_bits(fb.runs[2].clip, run2_clip)
+    assert ui.engine.same_f32x4_bits(fb.icons[0].clip, ic_clip)
+    assert (fb.icons[0].kind & ui.engine.ICON_CLIP_INDEX) != 0u8
+    assert (fb.icons[0].kind & ui.engine.ICON_BAND_LO_MASK) == (2u8 << ui.engine.ICON_BAND_LO_SHIFT)
+    assert (fb.quads[0].flags & ui.engine.QUAD_CLIP_INDEX) != 0u32
+    assert (fb.quads[0].flags >> 16u32) == 0u32
+    assert (fb.quads[0].flags & ui.engine.QUAD_DRAW_BAND_MASK) == q_band
+    assert same4(fb.quads[0].clip, want_clip)
+    assert (fb.images[0].flags & ui.engine.IMAGE_CLIP_INDEX) != 0u32
+    assert (fb.images[0].flags >> 16u32) == 0u32
+    assert (fb.images[0].flags & ui.engine.IMAGE_DRAW_BAND_MASK) == im_band
+    assert same4(fb.images[0].clip, want_clip)
+}
+
+test "bloodshot.camera: apply_layers projects tag-7 turbulent_displace ramp endpoints at 1x and 2x" {
+    let rest = CameraPose.identity(960.0, 540.0)
+    let p = CameraPose { x: 340.0, y: 220.0, zoom: 1.5, shake_dx: 4.0, shake_dy: -2.0, ..rest }
+    let p2 = CameraPose { x: 500.0, y: 250.0, zoom: 2.0, ..rest }
+    let field = bloodshot.gpu.NoiseField { scale_x_px: 64.0, scale_y_px: 32.0, seed: 6u32, octaves: 2u32 }
+    let scales: [f32; 2] = [1.0, 2.0]
+    for s in scales {
+        let vert = bloodshot.gpu.LayerEffect.turbulent_displace(field, 12.0, -4.0, .Transparent, .Some(
+            bloodshot.gpu.DisplaceRamp {
+                axis: .Y, start_px: 100.0 * s, end_px: 300.0 * s,
+                start_strength: 0.0, end_strength: 0.75, smooth: false,
+            },
+        ))
+        let horiz = bloodshot.gpu.LayerEffect.turbulent_displace(field, 8.0, 6.0, .Clamp, .Some(
+            bloodshot.gpu.DisplaceRamp {
+                axis: .X, start_px: 500.0 * s, end_px: 200.0 * s,
+                start_strength: 0.25, end_strength: 1.0, smooth: true,
+            },
+        ))
+        let plain = bloodshot.gpu.LayerEffect {
+            mix: 0.5, ..bloodshot.gpu.LayerEffect.turbulent_displace(field, 10.0, -2.0, .Clamp)
+        }
+        let stack = bloodshot.gpu.EffectStack {}
+        assert stack.push(vert) && stack.push(horiz) && stack.push(plain)
+        let before = stack.words
+        let layers: Vec<bloodshot.gpu.LayerInst> = []
+        layers.push(bloodshot.gpu.LayerInst { effects: stack, ..bloodshot.gpu.LayerInst.zero() })
+
+        // Identity pose is strictly bit-identical across all words (including mix suffix).
+        rest.apply_layers(mut layers, s)
+        for i in 0..before.len {
+            assert layers[0].effects.words[i].to_bits() == before[i].to_bits()
+        }
+
+        p.apply_layers(mut layers, s)
+        let w = layers[0].effects.packed()
+        assert w.len == 51
+        for j in 0..11u64 { assert w[j].to_bits() == before[j].to_bits() }
+        assert w[11] == p.point(0.0, 100.0).y * s && w[12] == p.point(0.0, 300.0).y * s
+        for j in 13..16u64 { assert w[j].to_bits() == before[j].to_bits() }
+
+        for j in 16..27u64 { assert w[j].to_bits() == before[j].to_bits() }
+        assert w[27] == p.point(500.0, 0.0).x * s && w[28] == p.point(200.0, 0.0).x * s
+        for j in 29..32u64 { assert w[j].to_bits() == before[j].to_bits() }
+
+        // Unramped tag-7 record and trailing mix suffix stay bit-identical.
+        for j in 32..48u64 { assert w[j].to_bits() == before[j].to_bits() }
+        assert w[48] == 1.0 && w[49] == 1.0 && w[50] == 0.5
+
+        // A second apply_layers composes C2(C1(q)).
+        p2.apply_layers(mut layers, s)
+        let y0 = p.point(0.0, 100.0).y
+        let y1 = p.point(0.0, 300.0).y
+        assert layers[0].effects.words[11] == p2.point(0.0, y0).y * s
+        assert layers[0].effects.words[12] == p2.point(0.0, y1).y * s
+    }
+
+    // One-sided clamp, both-sided saturation (holds visible-side strength), and invalid zoom.
+    let one_side = bloodshot.gpu.EffectStack {}
+    assert one_side.push(bloodshot.gpu.LayerEffect.turbulent_displace(field, 4.0, 0.0, .Clamp, .Some(
+        bloodshot.gpu.DisplaceRamp { axis: .Y, start_px: 270.0, end_px: 20000.0, start_strength: 0.0, end_strength: 1.0 },
+    )))
+    let l1: Vec<bloodshot.gpu.LayerInst> = [bloodshot.gpu.LayerInst { effects: one_side, ..bloodshot.gpu.LayerInst.zero() }]
+    CameraPose { zoom: 8.0, ..rest }.apply_layers(mut l1, 1.0)
+    assert l1[0].effects.words[10] == 1.0 && l1[0].effects.words[11] == 270.0 && l1[0].effects.words[12] == 65536.0
+
+    let both_hi = bloodshot.gpu.EffectStack {}
+    assert both_hi.push(bloodshot.gpu.LayerEffect.turbulent_displace(field, 4.0, 0.0, .Clamp, .Some(
+        bloodshot.gpu.DisplaceRamp { axis: .Y, start_px: 100.0, end_px: 200.0, start_strength: 0.0, end_strength: 1.0 },
+    )))
+    let lh: Vec<bloodshot.gpu.LayerInst> = [bloodshot.gpu.LayerInst { effects: both_hi, ..bloodshot.gpu.LayerInst.zero() }]
+    CameraPose { y: -80000.0, ..rest }.apply_layers(mut lh, 1.0)
+    assert lh[0].effects.words[10] == 1.0 && lh[0].effects.words[11] != lh[0].effects.words[12]
+    assert lh[0].effects.words[13] == 0.0 && lh[0].effects.words[14] == 0.0
+
+    let both_lo = bloodshot.gpu.EffectStack {}
+    assert both_lo.push(bloodshot.gpu.LayerEffect.turbulent_displace(field, 4.0, 0.0, .Clamp, .Some(
+        bloodshot.gpu.DisplaceRamp { axis: .X, start_px: 100.0, end_px: 200.0, start_strength: 1.0, end_strength: 0.25 },
+    )))
+    assert both_lo.push(bloodshot.gpu.LayerEffect.turbulent_displace(field, 4.0, 0.0, .Clamp, .Some(
+        bloodshot.gpu.DisplaceRamp { axis: .X, start_px: 100.0, end_px: 200.0, start_strength: 0.0, end_strength: 1.0 },
+    )))
+    let ll: Vec<bloodshot.gpu.LayerInst> = [bloodshot.gpu.LayerInst { effects: both_lo, ..bloodshot.gpu.LayerInst.zero() }]
+    CameraPose { x: 80000.0, ..rest }.apply_layers(mut ll, 1.0)
+    assert ll[0].effects.words[10] == 2.0 && ll[0].effects.words[13] == 0.25 && ll[0].effects.words[14] == 0.25
+    for j in 26..32u64 { assert ll[0].effects.words[j] == 0.0 }
+
+    let bad = bloodshot.gpu.EffectStack {}
+    assert bad.push(bloodshot.gpu.LayerEffect.turbulent_displace(field, 4.0, 0.0, .Clamp, .Some(
+        bloodshot.gpu.DisplaceRamp { axis: .Y, start_px: 10.0, end_px: 50.0, start_strength: 0.0, end_strength: 1.0 },
+    )))
+    let lb: Vec<bloodshot.gpu.LayerInst> = [bloodshot.gpu.LayerInst { effects: bad, ..bloodshot.gpu.LayerInst.zero() }]
+    CameraPose { zoom: std.f32.NAN, ..rest }.apply_layers(mut lb, 1.0)
+    for j in 10..16u64 { assert lb[0].effects.words[j] == 0.0 }
+}

@@ -1,0 +1,509 @@
+/// Deterministic 2D dendritic frost maps and 3D internal cracked-ice inclusions.
+///
+/// - **Dendritic frost (`FrostMaps.bake`):** grows anisotropic 6-fold hexagonal
+///   crystal-symmetry fern dendrites (primary arms at `60°`, secondary and
+///   tertiary featherlets at `±60°`, plus 6-fold rime accretion) into `Field2D`
+///   `coverage`, `thickness` (m), and `roughness` maps plus a unit tangent-space
+///   `Color2D` `normal` map ready for `Material3D`. Strictly empty at
+///   `progress <= 0`, monotonically non-decreasing in `progress ∈ [0, 1]`, and
+///   seamlessly tileable when `periodic` is `true`.
+/// - **Internal ice inclusions (`IceInclusions.generate`):** builds softly
+///   curved, FBM-warped intersecting Voronoi-bisector cleavage/fracture veils
+///   (`Mesh3D`) and core-concentrated, radially elongated freeze-front trapped
+///   air bubbles (`Vec<IceBubble>` + `to_sphere_cloud`), strictly clipped inside
+///   a `Box`, `RoundedBox`, or `Sphere` with a clear-ice outer margin.
+///
+/// Units: SI metres; right-handed Y-up; pure (no I/O).
+namespace bloodshot
+
+/// Nucleation-seed placement policy for `FrostMaps.bake`.
+@derive(Copy, Eq)
+pub enum FrostSeedMode {
+    /// Nucleate near the four frame corners.
+    Corners
+    /// Nucleate along all four frame edges (freezing windowpane).
+    Edges
+    /// Scatter seeds uniformly across `[0, 1)^2` (recommended for `periodic: true`).
+    Scattered
+}
+
+/// Configuration for deterministic 2D dendritic frost baking.
+pub struct FrostOptions {
+    /// Output width in texels (clamped to `1..=2048`).
+    pub width: u32 = 256
+    /// Output height in texels (clamped to `1..=2048`).
+    pub height: u32 = 256
+    /// Growth progress in `[0, 1]` (`0` is strictly empty).
+    pub progress: f32 = 0.6
+    /// Deterministic seed.
+    pub seed: u64 = 1
+    /// Number of automatic nucleation seeds (clamped to `0..=64`).
+    pub seed_count: u32 = 12
+    /// Automatic nucleation-seed layout.
+    pub seed_mode: FrostSeedMode = .Edges
+    /// Optional explicit nucleation seeds in normalized UV `[0, 1]^2`.
+    pub custom_seeds: Vec<UV3D> = []
+    /// Wrap dendrites, rime noise, and normal-map derivatives seamlessly across edges.
+    pub periodic: bool = false
+    /// Share one crystal orientation across all seeds when `true` (global 6-fold symmetry).
+    pub align_crystals: bool = false
+    /// 6-fold hexagonal anisotropy strength in `[0, 0.5]`.
+    pub anisotropy: f32 = 0.22
+    /// Peak crystal ridge thickness in SI metres (e.g. `0.0004` = 0.4 mm).
+    pub max_thickness_m: f32 = 0.0004
+    /// Primary dendrite arm reach in UV units (clamped to `[0.04, 1.0]`).
+    pub arm_length: f32 = 0.36
+    /// Substrate roughness where `coverage == 0` (e.g. `0.03` for clear glass).
+    pub base_roughness: f32 = 0.03
+    /// Frosted rime roughness where `coverage == 1`.
+    pub frost_roughness: f32 = 0.58
+    /// Tangent-space normal-map slope strength (dimensionless, applied to normalized height).
+    pub normal_strength: f32 = 3.5
+}
+
+/// Baked 2D dendritic frost PBR maps ready for `Material3D`.
+pub struct FrostMaps {
+    /// Frost coverage mask in `[0, 1]`.
+    pub coverage: Field2D
+    /// Frost thickness in SI metres (`[0, max_thickness_m]`).
+    pub thickness: Field2D
+    /// Blended surface roughness in `[0, 1]`.
+    pub roughness: Field2D
+    /// Unit tangent-space normal map in `[-1, 1]` (`A = 1.0`).
+    pub normal: Color2D
+}
+
+/// Outer container shape for internal cracked-ice inclusions (centered at origin, m).
+@derive(Copy)
+pub enum IceBounds {
+    /// Axis-aligned box with half-extents `half_size` (m).
+    Box { half_size: V3 }
+    /// Rounded box with outer half-extents `half_size` and corner `radius_m` (m).
+    RoundedBox { half_size: V3, radius_m: f32 }
+    /// Sphere of radius `radius_m` (m).
+    Sphere { radius_m: f32 }
+}
+
+/// One trapped, radially elongated air bubble inside an ice volume.
+@derive(Copy)
+pub struct IceBubble {
+    pub position: V3
+    pub radius_m: f32
+    /// Elongation ratio along `axis` (`>= 1.0`; `1.0` = spherical).
+    pub elongation: f32
+    /// Unit elongation axis aligned with the inward freeze front.
+    pub axis: V3
+}
+
+/// Configuration for internal cracked-ice fracture veils and trapped bubbles.
+pub struct IceInclusionOptions {
+    /// Outer ice container shape (default: 5 cm whiskey cube with 4 mm rounded edges).
+    pub bounds: IceBounds = .RoundedBox { half_size: V3 { x: 0.025, y: 0.025, z: 0.025 }, radius_m: 0.004 }
+    /// Clear-ice outer margin kept completely free of veils and bubbles (m).
+    pub margin_m: f32 = 0.003
+    /// Deterministic seed.
+    pub seed: u64 = 1
+    /// Number of intersecting internal Voronoi-cleavage fracture sheets (clamped to `0..=48`).
+    pub veil_count: u32 = 8
+    /// Grid subdivisions per fracture sheet side (clamped to `2..=24`).
+    pub veil_subdivisions: u32 = 8
+    /// Peak FBM warp displacement on fracture sheets (m).
+    pub warp_amplitude_m: f32 = 0.0018
+    /// Spatial frequency of fracture-sheet FBM warp (cycles/m).
+    pub warp_frequency: f32 = 90.0
+    /// Emit reversed-winding back faces on fracture sheets when `true`.
+    pub double_sided: bool = false
+    /// Target number of trapped air bubbles (clamped to `0..=20000`).
+    pub bubble_count: u32 = 320
+    /// Minimum bubble radius (m).
+    pub bubble_radius_min_m: f32 = 0.00012
+    /// Maximum bubble radius (m).
+    pub bubble_radius_max_m: f32 = 0.00075
+    /// Maximum radial elongation ratio along the freeze front (`>= 1.0`).
+    pub max_elongation: f32 = 3.2
+    /// Radial packing exponent (`> 0.333` concentrates bubbles toward the core).
+    pub core_concentration: f32 = 1.6
+}
+
+/// Generated internal fracture-veil mesh and trapped air-bubble cloud.
+pub struct IceInclusions {
+    /// Thin, softly curved, FBM-warped intersecting cleavage sheets strictly inside `bounds - margin_m`.
+    pub veils: Mesh3D
+    /// Trapped elongated micro-bubbles strictly inside `bounds - margin_m`.
+    pub bubbles: Vec<IceBubble>
+}
+
+// ── Deterministic RNG ────────────────────────────────────────────────────────
+
+priv fn frost_rng_range(mut r: std.rand.Rng, lo: f32, hi: f32) -> f32 {
+    lo + (hi - lo) * r.unit_f32()
+}
+
+priv fn frost_rng_unit_dir3(mut r: std.rand.Rng) -> V3 {
+    let z = r.unit_f32() * 2.0f32 - 1.0f32
+    let phi = r.unit_f32() * std.f32.TAU
+    let s = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - z * z))
+    v3(s * std.f32.cos(phi), z, s * std.f32.sin(phi))
+}
+
+// ── 2D dendritic frost baker ─────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct FrostSeed { priv u: f32, priv v: f32, priv theta: f32, priv birth: f32, priv reach: f32 }
+
+@derive(Copy)
+priv struct FrostNeedle {
+    priv x0: f32, priv y0: f32, priv x1: f32, priv y1: f32
+    priv t0: f32, priv t1: f32, priv w0: f32, priv w1: f32, priv h0: f32, priv h1: f32
+}
+
+priv struct FrostBaker {
+    priv w: u32, priv h: u32, priv periodic: bool, priv progress: f32, priv noise: Noise
+    priv seeds: Vec<FrostSeed>, priv needles: Vec<FrostNeedle>
+}
+
+priv fn FrostBaker.smooth01(x: f32) -> f32 {
+    let t = std.num.clamp(x, 0.0f32, 1.0f32)
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn FrostBaker.wrap_i32(i: i32, n: i32) -> i32 {
+    let r = i % n
+    if r < 0i32 { r + n } else { r }
+}
+
+priv fn FrostBaker.collect_seeds(mut b: FrostBaker, mut rng: std.rand.Rng, options: FrostOptions, arm_len: f32) {
+    let base_theta = rng.unit_f32() * (std.f32.PI / 3.0f32)
+    let auto_n = std.num.min(options.seed_count, 64u32).to_u64()
+    for i in 0..auto_n {
+        let (u, v) = match options.seed_mode {
+            .Corners => {
+                let c = i % 4
+                let cu = if c == 0 || c == 2 { 0.0f32 } else { 1.0f32 }
+                let cv = if c == 0 || c == 1 { 0.0f32 } else { 1.0f32 }
+                let spread = if i < 4 { 0.03f32 } else { 0.18f32 }
+                let du = rng.unit_f32() * spread
+                let dv = rng.unit_f32() * spread
+                let su = if cu < 0.5f32 { du } else { 1.0f32 - du }
+                let sv = if cv < 0.5f32 { dv } else { 1.0f32 - dv }
+                (su, sv)
+            }
+            .Edges => {
+                let side = i % 4
+                let along = rng.unit_f32()
+                let inset = rng.unit_f32() * 0.04f32
+                if side == 0 { (along, inset) }
+                else if side == 1 { (along, 1.0f32 - inset) }
+                else if side == 2 { (inset, along) }
+                else { (1.0f32 - inset, along) }
+            }
+            .Scattered => (rng.unit_f32(), rng.unit_f32())
+        }
+        let theta = if options.align_crystals { base_theta } else { rng.unit_f32() * std.f32.TAU }
+        let birth = if i == 0 { 0.0f32 } else { frost_rng_range(mut rng, 0.0f32, 0.22f32) }
+        let reach = arm_len * frost_rng_range(mut rng, 0.75f32, 1.20f32)
+        b.seeds.push(FrostSeed { u, v, theta, birth, reach })
+    }
+    for i in 0..options.custom_seeds.len() {
+        let cs = options.custom_seeds[i]
+        let u = if options.periodic { cs.u - std.f32.floor(cs.u) } else { std.num.clamp(cs.u, 0.0f32, 1.0f32) }
+        let v = if options.periodic { cs.v - std.f32.floor(cs.v) } else { std.num.clamp(cs.v, 0.0f32, 1.0f32) }
+        let theta = if options.align_crystals { base_theta } else { rng.unit_f32() * std.f32.TAU }
+        let birth = if b.seeds.is_empty() { 0.0f32 } else { frost_rng_range(mut rng, 0.0f32, 0.12f32) }
+        let reach = arm_len * frost_rng_range(mut rng, 0.85f32, 1.15f32)
+        b.seeds.push(FrostSeed { u, v, theta, birth, reach })
+    }
+}
+
+@derive(Copy)
+priv struct FrostPlume {
+    priv u: f32, priv v: f32, priv heading: f32, priv length: f32
+    priv birth: f32, priv duration: f32, priv width: f32, priv height: f32
+}
+
+// Integrate the local growth direction, attaching each barb to a knot of
+// its parent. The field and the branching schedule never depend on progress.
+priv fn FrostBaker.grow(mut b: FrostBaker, mut rng: std.rand.Rng, plume: FrostPlume, depth: u32) {
+    let steps = if depth == 0 { 23u32 } else if depth == 1 { 10u32 } else { 2u32 }
+    let period = std.num.max(1u32, (1.4 / plume.length).to_u32())
+    let bend = frost_rng_range(mut rng, -0.40, 0.40)
+    let u = plume.u
+    let v = plume.v
+    let s = 0.0f32
+    let width = plume.width
+    let side = if rng.unit_f32() < 0.5 { -1.0f32 } else { 1.0f32 }
+    for i in 1u32..=steps {
+        let t = if i == steps { 1.0f32 } else { (i.to_f32() + frost_rng_range(mut rng, -0.36, 0.36)) / steps.to_f32() }
+        let field = b.noise.fbm2_tile(u, v, TileNoiseOptions { period_x: period, period_y: period, octaves: 3 })
+        let angle = plume.heading + bend * s + 0.81 * (field - 0.5)
+        let ds = plume.length * (t - s)
+        let x = u + ds * std.f32.cos(angle)
+        let y = v + ds * std.f32.sin(angle)
+        let w = plume.width * (1.0 - 0.91 * t) * frost_rng_range(mut rng, 0.74, 1.21)
+        let t0 = plume.birth + s * plume.duration
+        let birth = plume.birth + t * plume.duration
+        if b.progress > t0 {
+            b.needles.push(FrostNeedle {
+                x0: u, y0: v, x1: x, y1: y, t0, t1: birth,
+                w0: width, w1: w, h0: plume.height * (1.0 - 0.84 * s), h1: plume.height * (1.0 - 0.84 * t),
+            })
+        }
+        if depth < 2 && i < steps && t > 0.09 && rng.unit_f32() > 0.13 {
+            let scale = (1.0 - 0.84 * t) * frost_rng_range(mut rng, 0.19, 0.52)
+            let child = FrostPlume {
+                u: x, v: y, heading: angle + side * frost_rng_range(mut rng, 0.82, 1.15), length: plume.length * scale,
+                birth, duration: (1.0 - birth) * frost_rng_range(mut rng, 0.29, 0.73),
+                width: plume.width * (0.57 - 0.30 * t), height: plume.height * (0.72 - 0.32 * t),
+            }
+            b.grow(mut rng, child, depth + 1)
+            side = -side
+        }
+        u = x; v = y; s = t; width = w
+    }
+}
+
+priv fn FrostBaker.grow_dendrites(mut b: FrostBaker, mut rng: std.rand.Rng) {
+    for si in 0..b.seeds.len() {
+        let sd = b.seeds[si]
+        for arm in 0..6 {
+            let child = FrostPlume {
+                u: sd.u, v: sd.v, heading: sd.theta + arm.to_f32() * (std.f32.PI / 3.0),
+                length: sd.reach * frost_rng_range(mut rng, 0.66, 1.16), birth: sd.birth,
+                duration: (1.0 - sd.birth) * frost_rng_range(mut rng, 0.64, 0.89),
+                width: sd.reach * frost_rng_range(mut rng, 0.014, 0.024), height: frost_rng_range(mut rng, 0.84, 1.0),
+            }
+            b.grow(mut rng, child, 0)
+        }
+    }
+}
+
+priv fn FrostBaker.rasterize_needles(b: FrostBaker, mut cov: Field2D, mut hnorm: Field2D) {
+    let wi = b.w.to_i32()
+    let hi = b.h.to_i32()
+    let wf = b.w.to_f32()
+    let hf = b.h.to_f32()
+    let p = b.progress
+    let pixel = 0.78 / std.f32.max(16.0, std.f32.min(wf, hf))
+    for ni in 0..b.needles.len() {
+        let nd = b.needles[ni]
+        let dx = nd.x1 - nd.x0
+        let dy = nd.y1 - nd.y0
+        let len_sq = dx * dx + dy * dy
+        if len_sq < 1.0e-12f32 { continue }
+        let max_w = 3.7 * std.f32.max(nd.w0, nd.w1) + pixel
+        let min_u = std.f32.min(nd.x0, nd.x1) - max_w
+        let max_u = std.f32.max(nd.x0, nd.x1) + max_w
+        let min_v = std.f32.min(nd.y0, nd.y1) - max_w
+        let max_v = std.f32.max(nd.y0, nd.y1) + max_w
+        let ix0 = std.f32.floor(min_u * wf).to_i32()
+        let ix1 = std.f32.ceil(max_u * wf).to_i32()
+        let iy0 = std.f32.floor(min_v * hf).to_i32()
+        let iy1 = std.f32.ceil(max_v * hf).to_i32()
+        if !b.periodic {
+            ix0 = std.num.max(ix0, 0i32)
+            ix1 = std.num.min(ix1, wi - 1i32)
+            iy0 = std.num.max(iy0, 0i32)
+            iy1 = std.num.min(iy1, hi - 1i32)
+            if ix0 > ix1 || iy0 > iy1 { continue }
+        }
+        if std.f32.min(nd.t0, nd.t1) > p + 1.0e-6f32 { continue }
+        let inv_len_sq = 1.0f32 / len_sq
+        let dt = nd.t1 - nd.t0
+        let max_w_pad = max_w * 1.0001f32 + 1.0e-6f32
+        let max_w_sq = max_w_pad * max_w_pad
+        let clip_x = std.f32.abs(dy) > 1.0e-6f32
+        let inv_dy = if clip_x { 1.0f32 / dy } else { 0.0f32 }
+        for iy in iy0..=iy1 {
+            let py = (iy.to_f32() + 0.5f32) / hf
+            let rx0 = ix0
+            let rx1 = ix1
+            if clip_x {
+                // Tighten each scanline to the capsule's horizontal span (with a 1-px guard).
+                let sa = (py - max_w_pad - nd.y0) * inv_dy
+                let sb = (py + max_w_pad - nd.y0) * inv_dy
+                let s_lo = std.num.clamp(std.f32.min(sa, sb), 0.0f32, 1.0f32)
+                let s_hi = std.num.clamp(std.f32.max(sa, sb), 0.0f32, 1.0f32)
+                let xa = nd.x0 + dx * s_lo
+                let xb = nd.x0 + dx * s_hi
+                let u_lo = std.f32.min(xa, xb) - max_w_pad
+                let u_hi = std.f32.max(xa, xb) + max_w_pad
+                rx0 = std.num.max(ix0, std.f32.floor(u_lo * wf).to_i32() - 1i32)
+                rx1 = std.num.min(ix1, std.f32.ceil(u_hi * wf).to_i32() + 1i32)
+                if rx0 > rx1 { continue }
+            }
+            let wy = if b.periodic { FrostBaker.wrap_i32(iy, hi) } else { iy }
+            let row = wy.to_u64() * b.w.to_u64()
+            let py_dy = (py - nd.y0) * dy
+            for ix in rx0..=rx1 {
+                let px = (ix.to_f32() + 0.5f32) / wf
+                let s = std.num.clamp(((px - nd.x0) * dx + py_dy) * inv_len_sq, 0.0f32, 1.0f32)
+                let t_here = nd.t0 + s * dt
+                let age = p - t_here
+                if age <= 0.0f32 { continue }
+                let cx = nd.x0 + dx * s
+                let cy = nd.y0 + dy * s
+                let ex = px - cx
+                let ey = py - cy
+                let d2 = ex * ex + ey * ey
+                if d2 >= max_w_sq { continue }
+                let w_base = nd.w0 + (nd.w1 - nd.w0) * s
+                // A thin faceted spine in a much wider bed of loose crystals.
+                // Give subpixel barbs finite support without making them opaque.
+                let width = w_base * (0.46 + 0.54 * FrostBaker.smooth01(age / 0.22))
+                let skirt = 3.7 * width + pixel
+                if d2 >= skirt * skirt { continue }
+                let d = std.f32.sqrt(d2)
+                let core = FrostBaker.smooth01(1.0 - d / (width + pixel)) * ui.clamp01(width / pixel)
+                let dust = FrostBaker.smooth01(1.0 - d / skirt)
+                let c_val = (0.68 * core + 0.32 * dust) * FrostBaker.smooth01(age / 0.085)
+                let h_base = nd.h0 + (nd.h1 - nd.h0) * s
+                let h_val = h_base * (0.85 * core + 0.15 * dust) * FrostBaker.smooth01(age / 0.16)
+                let wx = if b.periodic { FrostBaker.wrap_i32(ix, wi) } else { ix }
+                let idx = row + wx.to_u64()
+                if c_val > cov.data[idx] { cov.data[idx] = c_val }
+                if h_val > hnorm.data[idx] { hnorm.data[idx] = h_val }
+            }
+        }
+    }
+}
+
+priv fn FrostBaker.apply_rime(b: FrostBaker, mut cov: Field2D, mut hnorm: Field2D, aniso: f32) {
+    if b.seeds.is_empty() { return }
+    let wf = b.w.to_f32()
+    let hf = b.h.to_f32()
+    let p = b.progress
+    let ns = b.seeds.len()
+    // Conservative lower bound on `hex = 1 - weight * aniso * cos(6 * ang)` (`aniso` in `[0, 0.5]`).
+    let min_hex = (1.0f32 - std.f32.abs(aniso)) * 0.9999f32
+    let reaches = Vec.with_capacity<f32>(ns)
+    let max_r2s = Vec.with_capacity<f32>(ns)
+    let base_ts = Vec.with_capacity<f32>(ns)
+    let inv_slopes = Vec.with_capacity<f32>(ns)
+    let row_dv = Vec.filled<f32>(ns, 0.0f32)
+    let row_dv2 = Vec.filled<f32>(ns, 0.0f32)
+    let active = Vec.with_capacity<u64>(ns)
+    for si in 0..ns {
+        let sd = b.seeds[si]
+        let reach = std.f32.max(sd.reach * 1.15, 0.05)
+        let max_r = reach * 4.0
+        reaches.push(reach)
+        max_r2s.push(max_r * max_r * 1.0001f32)
+        base_ts.push(sd.birth + 0.14f32)
+        inv_slopes.push(if min_hex > 0.0f32 { (reach / (0.72f32 * min_hex)) * 1.0001f32 } else { 1.0e12f32 })
+    }
+    for iy in 0..b.h.to_u64() {
+        let v = (iy.to_f32() + 0.5f32) / hf
+        let row = iy * b.w.to_u64()
+        active.clear()
+        for si in 0..ns {
+            let dv = v - b.seeds[si].v
+            if b.periodic {
+                if dv > 0.5f32 { dv -= 1.0f32 } else if dv < -0.5f32 { dv += 1.0f32 }
+            }
+            let dv2 = dv * dv
+            if dv2 <= max_r2s[si] {
+                row_dv[si] = dv
+                row_dv2[si] = dv2
+                active.push(si)
+            }
+        }
+        let na = active.len()
+        let hint_ai = 0u64
+        for ix in 0..b.w.to_u64() {
+            let u = (ix.to_f32() + 0.5f32) / wf
+            let best_t = 10.0f32
+            let best_ai = hint_ai
+            // Visit the previous pixel's winning seed first to tighten `best_t` before scanning.
+            for step in 0..na {
+                let ai = if step == 0 { hint_ai } else if step <= hint_ai { step - 1 } else { step }
+                let si = active[ai]
+                let base_t = base_ts[si]
+                if base_t >= best_t { continue }
+                let sd = b.seeds[si]
+                let du = u - sd.u
+                if b.periodic {
+                    if du > 0.5f32 { du -= 1.0f32 } else if du < -0.5f32 { du += 1.0f32 }
+                }
+                let r2 = du * du + row_dv2[si]
+                if r2 > max_r2s[si] { continue }
+                let r_lim = (best_t - base_t) * inv_slopes[si]
+                if r2 > r_lim * r_lim { continue }
+                let r = std.f32.sqrt(r2)
+                let reach = reaches[si]
+                if r > reach * 4.0 { continue }
+                let ang = std.f32.atan2(row_dv[si], du) - sd.theta
+                // 6-fold hexagonal surface-stiffness modulation: faster growth along 60° axes.
+                let weight = if b.periodic { FrostBaker.smooth01((0.5 - r) * 10.0) } else { 1.0f32 }
+                let hex = 1.0 - weight * aniso * std.f32.cos(6.0 * ang)
+                let d_norm = (r * hex) / reach
+                let t_arr = base_t + 0.72f32 * d_norm
+                if t_arr < best_t {
+                    best_t = t_arr
+                    best_ai = ai
+                }
+            }
+            hint_ai = best_ai
+            let idx = row + ix
+            if best_t * 0.74 > p + 0.08 && cov.data[idx] == 0.0 { continue }
+            // Fixed bands: broad humidity drifts, feathery deposits and
+            // individual flecks. Only age changes as the front advances.
+            let drift = b.noise.fbm2_tile(u, v, TileNoiseOptions { period_x: 14, period_y: 14, octaves: 4 })
+            let grit = b.noise.fbm2_tile(u, v, TileNoiseOptions { period_x: 173, period_y: 173, octaves: 3 })
+            let fleck = b.noise.hash2(ix.to_i32(), iy.to_i32())
+            let grain = 0.65 * grit + 0.35 * fleck
+            let age = p - best_t * (1.28 - 0.54 * drift) + 0.16 * (grain - 0.5)
+            let deposit = FrostBaker.smooth01(age / 0.43) * FrostBaker.smooth01(drift + grain - 0.42)
+            let frost = ui.clamp01(cov.data[idx] * (0.54 + 0.88 * grain))
+            cov.data[idx] = frost + (1.0 - frost) * deposit * 0.84
+            hnorm.data[idx] = std.f32.max(hnorm.data[idx] * (0.55 + 0.82 * grain), deposit * 0.31)
+        }
+    }
+}
+
+/// Bake deterministic 2D 6-fold dendritic frost maps (`coverage`, `thickness`, `roughness`, `normal`).
+pub fn FrostMaps.bake(options: FrostOptions) -> FrostMaps {
+    let w = std.num.clamp(options.width, 1u32, 2048u32)
+    let h = std.num.clamp(options.height, 1u32, 2048u32)
+    let base_r = std.num.clamp(options.base_roughness, 0.0f32, 1.0f32)
+    let frost_r = std.num.clamp(options.frost_roughness, 0.0f32, 1.0f32)
+    let wrap: Wrap2D = if options.periodic { .Repeat } else { .Clamp }
+    let p = if std.f32.is_finite(options.progress) {
+        std.num.clamp(options.progress, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let cov = Field2D.zeros(w, h)
+    let hnorm = Field2D.zeros(w, h)
+    if p <= 0.0f32 {
+        let rough = Field2D.fill(w, h, base_r)
+        let normal = hnorm.to_normal(0.0f32, wrap)
+        return FrostMaps { coverage: cov, thickness: hnorm, roughness: rough, normal }
+    }
+
+    let arm_len = std.num.clamp(options.arm_length, 0.04f32, 1.0f32)
+    let aniso = std.num.clamp(options.anisotropy, 0.0f32, 0.5f32)
+    let max_t = std.f32.max(options.max_thickness_m, 0.0f32)
+    let rng = std.rand.seeded(options.seed ^ 0x6a09_e667_f3bc_c909u64)
+    let noise = Noise { seed: ((options.seed ^ (options.seed >> 32)) & 0xffff_ffffu64).to_u32() }
+    let baker = FrostBaker { w, h, noise, periodic: options.periodic, progress: p, seeds: [], needles: [] }
+    baker.collect_seeds(mut rng, options, arm_len)
+    baker.grow_dendrites(mut rng)
+    baker.rasterize_needles(mut cov, mut hnorm)
+    baker.apply_rime(mut cov, mut hnorm, aniso)
+
+    let normal = hnorm.to_normal(std.f32.max(options.normal_strength, 0.0f32), wrap)
+    let total = w.to_u64() * h.to_u64()
+    let thickness = Field2D.zeros(w, h)
+    let rough = Field2D.zeros(w, h)
+    let ridge_r = std.num.clamp(frost_r * 0.62f32, std.f32.min(base_r, frost_r), std.f32.max(base_r, frost_r))
+    for i in 0..total {
+        let c = std.num.clamp(cov.data[i], 0.0f32, 1.0f32)
+        let hn = std.num.clamp(hnorm.data[i], 0.0f32, 1.0f32)
+        cov.data[i] = c
+        thickness.data[i] = hn * max_t
+        // Thick faceted crystal ridges stay slightly glossier than powdery rime.
+        let ice_r = frost_r + (ridge_r - frost_r) * hn
+        rough.data[i] = base_r + (ice_r - base_r) * c
+    }
+    FrostMaps { coverage: cov, thickness, roughness: rough, normal }
+}

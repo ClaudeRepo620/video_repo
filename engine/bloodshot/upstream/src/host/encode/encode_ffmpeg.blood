@@ -1,0 +1,432 @@
+/// FFmpeg stdin-pipe command builder and audio/time formatting helpers for `src/host/encode.blood`.
+namespace bloodshot
+
+/// Formats exact nanoseconds as decimal seconds (`S.NNNNNNNNN`) without floating-point drift.
+priv fn format_ns_sec(ns: u64) -> str {
+    let secs = ns / NS_PER_S
+    let frac = ns % NS_PER_S
+    if frac == 0 {
+        "$secs"
+    } else {
+        let d = "$frac"
+        let pad = ""
+        let missing = if d.len < 9 { 9 - d.len } else { 0 }
+        for _ in 0..missing {
+            pad.push("0")
+        }
+        "$secs.$pad$d"
+    }
+}
+
+/// Formats a dB gain with 0.01 dB precision (never scientific notation) for ffmpeg `volume=`.
+priv fn format_db(db: f32) -> str {
+    let neg = db < 0.0
+    let mag = (db.abs().to_f64() * 100.0 + 0.5).to_u64()
+    let whole = mag / 100
+    let cents = mag % 100
+    let sign = if neg && mag > 0 { "-" } else { "" }
+    let pad = if cents < 10 { "0" } else { "" }
+    "$sign$whole.$pad${cents}dB"
+}
+
+priv fn audio_needs_filter(audio: [AudioClip], skip_ns: u64) -> bool {
+    if audio.len > 1 {
+        return true
+    }
+    if audio.len == 1 {
+        let c = audio[0]
+        if c.start_ns > skip_ns || c.gain_db.abs() > 0.005 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn delivery_sample(t_ns: u64) -> u64 { audio.ns_to_frame(t_ns,audio.SR) }
+
+/// Maps x264/x265-style CRF (`0..=51`, default `17`) to Media Foundation `-quality` (`0..=100`),
+/// matching `crf_to_av_quality` in `src/mac/avwriter_mac.m` (`86` at CRF 17, `15` at CRF 51).
+priv fn media_foundation_quality(crf: u8) -> u64 {
+    let c = std.num.min<u64>(crf.to_u64(), 51u64)
+    if c <= 17u64 {
+        100u64 - (c * 14u64 + 8u64) / 17u64
+    } else {
+        86u64 - ((c - 17u64) * 71u64 + 17u64) / 34u64
+    }
+}
+
+priv fn build_ffmpeg_cmd(
+    out_path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    opts: RenderOptions,
+) -> std.sys.Command {
+    build_ffmpeg_cmd_for(out_path, spec, audio, opts, false)
+}
+
+/// Upper bound on a single `ffprobe` channel-count query (30 s, matching `track_decode.blood`).
+priv const AUDIO_CLIP_PROBE_TIMEOUT_NS: u64 = 30_000_000_000u64
+
+/// True for Windows named-pipe and non-drive device-namespace paths (`\\.\pipe\...`, `\\?\pipe\...`,
+/// `\\<server>\pipe\...`, `\\?\UNC\<server>\pipe\...`, and `\\.\` / `\\?\` device paths, with `/`
+/// or `\`). On Windows, `stat_follow_os` calls `CreateFileW(FILE_READ_ATTRIBUTES)`, which can
+/// connect to a single-use named pipe before FFmpeg reads it.
+priv fn is_windows_pipe_path(path: str) -> bool {
+    let host_start: u64 = if has_windows_namespace_prefix(path) {
+        if windows_drive_prefix_end(path) > 0 { return false }
+        if !has_windows_unc_namespace(path) { return true }
+        8u64
+    } else if path.len() >= 2 && is_windows_sep(path.byte(0)) && is_windows_sep(path.byte(1)) {
+        2u64
+    } else {
+        return false
+    }
+    let sep = host_start
+    while sep < path.len() && !is_windows_sep(path.byte(sep)) { sep += 1u64 }
+    if sep == host_start || sep + 5u64 > path.len() { return false }
+    let s = sep + 1u64
+    let b0 = path.byte(s); let b1 = path.byte(s + 1); let b2 = path.byte(s + 2); let b3 = path.byte(s + 3)
+    (b0 == 'p' || b0 == 'P') && (b1 == 'i' || b1 == 'I')
+        && (b2 == 'p' || b2 == 'P') && (b3 == 'e' || b3 == 'E')
+        && (s + 4u64 == path.len() || is_windows_sep(path.byte(s + 4)))
+}
+
+/// Probes the channel count of `path`'s first audio stream (`a:0`) via `ffprobe`.
+/// Only probes regular files (checked via `stat_follow_os` without opening the stream) so FIFOs and other
+/// single-use inputs are never drained before FFmpeg reads them. Returns `.None` when `path` is not
+/// a regular file or when `ffprobe` is unavailable, times out, or fails.
+priv fn probe_audio_clip_channels(path: str) -> Option<u32> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target_os() == 2u8 && is_windows_pipe_path(path) { return .None }
+    let meta = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !(meta.kind is .File) { return .None }
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = [
+        "-v", "error",
+        "-select_streams", "a:0",
+        "-show_entries", "stream=channels",
+        "-of", "default=noprint_wrappers=1:nokey=1",
+        "-i", path.clone(),
+    ]
+    cmd.timeout_ns = AUDIO_CLIP_PROBE_TIMEOUT_NS
+    let ran = try { std.sys.run_bytes(cmd, 4096u64)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if ran.timed_out || !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return .None }
+    let stdout_s = std.text.from_utf8_lossy(ran.stdout.view_of())
+    if parse_probe_i64(stdout_s.trim()) is .Some(ch) && ch > 0 && ch <= 64 {
+        .Some(ch.to_u32())
+    } else {
+        .None
+    }
+}
+
+/// Probes per-clip channel counts only when the FFmpeg command will emit `-filter_complex`,
+/// reusing the result when multiple clips reference the exact same path.
+priv fn probe_ffmpeg_clip_channels(
+    audio: [AudioClip],
+    opts: RenderOptions,
+) -> Vec<Option<u32>> needs { std.sys.Fs, std.sys.Process } {
+    let has_audio = audio.len > 0 && !(opts.format is Format.Gif)
+    let use_filter = has_audio && (audio_needs_filter(audio, opts.audio_skip_ns) || opts.video_dur_ns > 0)
+    if !use_filter { return [] }
+    let out: Vec<Option<u32>> = Vec.with_capacity(audio.len)
+    for i in 0..audio.len {
+        let seen = false
+        let ch: Option<u32> = .None
+        for j in 0..i {
+            if audio[j].path == audio[i].path {
+                seen = true
+                ch = out[j]
+                break
+            }
+        }
+        if !seen {
+            ch = probe_audio_clip_channels(audio[i].path)
+        }
+        out.push(ch)
+    }
+    out
+}
+
+priv fn build_ffmpeg_cmd_for(
+    out_path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    opts: RenderOptions,
+    yuv_input: bool,
+) -> std.sys.Command {
+    build_ffmpeg_cmd_with_channels(out_path, spec, audio, opts, yuv_input, [])
+}
+
+priv fn build_ffmpeg_cmd_with_channels(
+    out_path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    opts: RenderOptions,
+    yuv_input: bool,
+    clip_channels: [Option<u32>],
+) -> std.sys.Command {
+    let cmd = std.sys.command("ffmpeg")
+    let pix_in = if yuv_input { "yuv420p" } else if wide_capture(opts.format) { "rgb48le" } else { "bgra" }
+    let args: Vec<str> = [
+        "-nostdin", "-y", "-loglevel", "error",
+        "-f", "rawvideo",
+        "-pixel_format", pix_in,
+        "-video_size", "${spec.width_px.to_u64()}x${spec.height_px.to_u64()}",
+        "-framerate", "${spec.fps.to_u64()}",
+    ]
+    if yuv_input {
+        args.push("-color_range"); args.push("tv")
+        args.push("-color_primaries"); args.push("bt709")
+        args.push("-color_trc"); args.push("bt709")
+        args.push("-colorspace"); args.push("bt709")
+    }
+    args.push("-i"); args.push("-")
+
+    let vaapi = opts.backend is Backend.Vaapi
+    if vaapi {
+        args.push("-vaapi_device"); args.push("/dev/dri/renderD128")
+    }
+    let has_audio = audio.len > 0 && !(opts.format is Format.Gif)
+    let use_filter = has_audio && (audio_needs_filter(audio, opts.audio_skip_ns) || opts.video_dur_ns > 0)
+
+    if has_audio {
+        for i in 0..audio.len {
+            let clip = audio[i]
+            if opts.audio_skip_ns > clip.start_ns {
+                args.push("-ss")
+                args.push(format_ns_sec(opts.audio_skip_ns - clip.start_ns))
+            }
+            args.push("-i")
+            args.push(clip.path.clone())
+        }
+        if use_filter {
+            let graph = ""
+            for i in 0..audio.len {
+                let clip = audio[i]
+                // FFmpeg's default mono->stereo `aformat` upmix scales by 1/sqrt(2) (-3.01 dB).
+                // Duplicate 1-channel inputs at unity gain; leave stereo and >2-channel clips alone.
+                if i < clip_channels.len && clip_channels[i] == .Some(1u32) {
+                    graph.push("[${i + 1}:a]pan=stereo|c0=c0|c1=c0,aformat=sample_rates=48000:channel_layouts=stereo")
+                } else {
+                    graph.push("[${i + 1}:a]aformat=sample_rates=48000:channel_layouts=stereo")
+                }
+                if clip.start_ns > opts.audio_skip_ns {
+                    // Subtract absolute 48 kHz boundaries. Excerpts line up
+                    // with the same cue on the full master, down to one pair.
+                    let delay = delivery_sample(clip.start_ns) - delivery_sample(opts.audio_skip_ns)
+                    if delay > 0 {
+                        graph.push(",adelay=${delay}S:all=1")
+                    }
+                }
+                if clip.gain_db.abs() > 0.005 {
+                    graph.push(",volume=${format_db(clip.gain_db)}")
+                }
+                graph.push("[a$i]")
+                if i + 1 < audio.len || audio.len > 1 {
+                    graph.push(";")
+                }
+            }
+            let final_label = if audio.len > 1 { "[aout]" } else { "[a0]" }
+            if audio.len > 1 {
+                for i in 0..audio.len {
+                    graph.push("[a$i]")
+                }
+                graph.push("amix=inputs=${audio.len}:duration=longest:dropout_transition=0:normalize=0[amix]")
+                if opts.video_dur_ns > 0 {
+                    graph.push(";[amix]apad,atrim=end=${format_ns_sec(opts.video_dur_ns)}[aout]")
+                } else {
+                    graph.push(";[amix]anull[aout]")
+                }
+            } else if opts.video_dur_ns > 0 {
+                graph.push(";[a0]apad,atrim=end=${format_ns_sec(opts.video_dur_ns)}[atrim]")
+                final_label = "[atrim]"
+            }
+            args.push("-filter_complex")
+            args.push(graph)
+            args.push("-map"); args.push("0:v:0")
+            args.push("-map"); args.push(final_label)
+        }
+    }
+
+    // Unified BT.709 RGB->YUV matrix (eliminates swscale BT.601 hue drift) + unpremultiply for straight-alpha codecs.
+    let bt709_scale = "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int"
+    let bt709_tags = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    // All targets store premultiplied linear RGB with the sRGB transfer. Tag the rawvideo
+    // stream premultiplied so FFmpeg 8.1+ does not auto-insert premultiply_dynamic before
+    // unpremultiply, and use built-in swscale transfer conversion (no optional libzimg/zscale).
+    let bt709_alpha = "setparams=alpha_mode=premultiplied,format=gbrap16le,scale=in_transfer=iec61966-2-1:out_transfer=linear,unpremultiply=inplace=1,scale=in_transfer=linear:out_transfer=iec61966-2-1,format=gbrap16le,$bt709_scale"
+    match opts.format {
+        Format.Mp4H264 | Format.Mp4Hevc => {
+            let hevc = opts.format is Format.Mp4Hevc
+            if opts.backend is Backend.Nvenc | Backend.MediaFoundation {
+                args.push("-vf"); args.push("$bt709_scale,format=nv12,$bt709_tags")
+                args.push("-c:v")
+                if opts.backend is Backend.Nvenc {
+                    args.push(if hevc { "hevc_nvenc" } else { "h264_nvenc" })
+                    args.push("-preset"); args.push(if opts.draft { "p1" } else { "p5" })
+                    if opts.video_bitrate_kbps == 0u32 {
+                        args.push("-cq"); args.push("${opts.crf}")
+                        args.push("-b:v"); args.push("0")
+                    }
+                } else {
+                    args.push(if hevc { "hevc_mf" } else { "h264_mf" })
+                    // Keep FFmpeg's default -hw_encoding 0: on dual-GPU Windows hosts an AMD
+                    // hardware MFT can enumerate first and fail with MF_E_UNSUPPORTED_D3D_TYPE
+                    // without a D3D11 device manager, while the default H.264 MFT succeeds.
+                    // Software hevc_mf still depends on the host's HEVC Video Extension MFT.
+                    if opts.video_bitrate_kbps == 0u32 {
+                        args.push("-rate_control")
+                        args.push("quality")
+                        args.push("-quality")
+                        args.push("${media_foundation_quality(opts.crf)}")
+                    }
+                }
+                if opts.video_bitrate_kbps > 0u32 {
+                    args.push("-b:v"); args.push("${opts.video_bitrate_kbps}k")
+                }
+            } else if vaapi {
+                args.push("-vf"); args.push("$bt709_scale,format=nv12,hwupload")
+                args.push("-c:v"); args.push(if hevc { "hevc_vaapi" } else { "h264_vaapi" })
+                if opts.video_bitrate_kbps > 0u32 {
+                    args.push("-b:v"); args.push("${opts.video_bitrate_kbps}k")
+                } else {
+                    args.push("-qp"); args.push("${opts.crf}")
+                }
+            } else {
+                // Newer x264 builds inherit tags from the filtered frame.
+                // When Metal already produced limited-range BT.709 yuv420p, skip CPU swscale.
+                args.push("-vf")
+                if yuv_input {
+                    args.push(bt709_tags)
+                } else {
+                    args.push("$bt709_scale+error_diffusion,format=yuv420p,$bt709_tags")
+                }
+                args.push("-c:v"); args.push(if hevc { "libx265" } else { "libx264" })
+                if !hevc {
+                    args.push("-profile:v"); args.push("high")
+                    args.push("-preset"); args.push(if opts.print_roll { "slow" } else { "medium" })
+                    if opts.print_roll {
+                        args.push("-x264-params"); args.push("aq-mode=3:chroma_qp_offset=-2:no-dct-decimate=1:deblock=-1,-1")
+                        args.push("-video_track_timescale"); args.push("${spec.fps.to_u64()*1000}")
+                    } else {
+                        // Bound x264 frame-thread and lookahead pools on high-core-count hosts
+                        // (default threads=1.5*ncpu + rc-lookahead=40 spikes 1080p60 RSS to ~1 GiB).
+                        args.push("-x264-params"); args.push("threads=12:rc-lookahead=20:sync-lookahead=4:lookahead-threads=3")
+                    }
+                }
+                args.push("-crf"); args.push("${opts.crf}")
+                args.push("-pix_fmt"); args.push("yuv420p")
+            }
+            if hevc { args.push("-tag:v"); args.push("hvc1") }
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+            args.push("-movflags"); args.push("+faststart+write_colr")
+        }
+        Format.Mp4Hevc10 | Format.Mp4Av1 => {
+            let av1 = opts.format is Format.Mp4Av1
+            // Use swscale's f32 ops pass (FFmpeg 8.1+, no optional libzimg/zscale) for the
+            // unsubsampled 16-bit RGB->BT.709 matrix; legacy swscale scales 16-bit RGB by
+            // 256/255 and overshoots studio white (943 vs 940) and chroma (62/962 vs 64/960).
+            let matrix = if wide_capture(opts.format) {
+                "scale=out_color_matrix=bt709:in_range=full:out_range=tv:flags=unstable,format=yuv444p16le,scale=flags=accurate_rnd+full_chroma_int"
+            } else { bt709_scale }
+            args.push("-vf"); args.push("$matrix,format=yuv420p10le,$bt709_tags")
+            if av1 {
+                let fg = std.num.min<u8>(opts.film_grain, 50u8)
+                let grain = if fg > 0u8 { "film-grain=${fg}:film-grain-denoise=0:enable-overlays=1:" } else { "" }
+                args.push("-c:v"); args.push("libsvtav1")
+                args.push("-preset"); args.push("6")
+                args.push("-svtav1-params"); args.push("${grain}tune=0:aq-mode=2")
+            } else {
+                args.push("-c:v"); args.push("libx265")
+                args.push("-x265-params")
+                args.push("log-level=error:sao=0:strong-intra-smoothing=0:no-open-gop=1:aq-mode=3:cbqpoffs=-2:crqpoffs=-2:deblock=-1,-1:colorprim=bt709:transfer=bt709:colormatrix=bt709")
+                args.push("-tag:v"); args.push("hvc1")
+            }
+            args.push("-crf"); args.push("${opts.crf}")
+            args.push("-pix_fmt"); args.push("yuv420p10le")
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+            args.push("-movflags"); args.push("+faststart+write_colr")
+        }
+        Format.MovLosslessRgb16 => {
+            args.push("-vf"); args.push("format=rgb48be,setparams=range=pc:color_primaries=bt709:color_trc=bt709:colorspace=gbr")
+            args.push("-c:v"); args.push("png")
+            args.push("-pix_fmt"); args.push("rgb48be")
+            args.push("-color_range"); args.push("pc")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("rgb")
+            args.push("-movflags"); args.push("+write_colr")
+        }
+        Format.MovLosslessRgb => {
+            args.push("-c:v"); args.push("libx264rgb")
+            args.push("-qp"); args.push("0")
+            args.push("-preset"); args.push("ultrafast")
+            args.push("-pix_fmt"); args.push("bgr0")
+        }
+        Format.MovProRes4444 => {
+            let base = if opts.transparent && !opts.straight_input { bt709_alpha } else { bt709_scale }
+            let pix = if opts.transparent { "yuva444p10le" } else { "yuv444p10le" }
+            args.push("-vf"); args.push("$base,format=$pix,$bt709_tags")
+            args.push("-c:v"); args.push("prores_ks")
+            args.push("-profile:v"); args.push("4444")
+            args.push("-pix_fmt"); args.push(pix)
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+            args.push("-movflags"); args.push("+write_colr")
+        }
+        Format.WebmVp9 => {
+            args.push("-vf"); args.push(if opts.transparent && !opts.straight_input { bt709_alpha } else { bt709_scale })
+            args.push("-c:v"); args.push("libvpx-vp9")
+            args.push("-crf"); args.push("${opts.crf}")
+            args.push("-b:v"); args.push("0")
+            args.push("-pix_fmt"); args.push(if opts.transparent { "yuva420p" } else { "yuv420p" })
+            args.push("-color_range"); args.push("tv")
+            args.push("-color_primaries"); args.push("bt709")
+            args.push("-color_trc"); args.push("bt709")
+            args.push("-colorspace"); args.push("bt709")
+        }
+        Format.Gif => {
+            // GIF stores delays in integer centiseconds and browsers clamp <= 1 cs to 10 cs,
+            // so cap inputs above 50 fps (100 / 50 = 2 cs). `eof_action=pass` keeps a 1-frame
+            // input above 100 fps from rounding down to zero frames at EOF.
+            let palette = "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=sierra2_4a"
+            args.push("-vf")
+            if spec.fps.to_u64() > 50u64 {
+                args.push("fps=50:eof_action=pass,$palette")
+            } else {
+                args.push(palette)
+            }
+        }
+    }
+
+    if opts.keyframe_interval > 0u32 && (opts.format is Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1) {
+        args.push("-g"); args.push("${opts.keyframe_interval}")
+    }
+    if has_audio {
+        args.push("-c:a")
+        if opts.format is Format.MovProRes4444 | Format.MovLosslessRgb | Format.MovLosslessRgb16 {
+            args.push("pcm_s24le")
+        } else {
+            args.push(if opts.format is Format.WebmVp9 { "libopus" } else { "aac" })
+            args.push("-b:a"); args.push("${opts.audio_bitrate_kbps}k")
+        }
+        args.push("-ar"); args.push("48000")
+    }
+
+    args.push(out_path.clone())
+    cmd.args = args
+    cmd.stdout = std.sys.Stream.Null {}
+    cmd.stderr = std.sys.Stream.Capture {}
+    cmd
+}

@@ -1,0 +1,621 @@
+/// Hermetic round-trip and deduplication tests for GLB material textures and
+/// `KHR_materials_*` extensions (`occlusionTexture`, `clearcoatRoughnessTexture`,
+/// `specular`, `sheen`, `dispersion`, `scatter`, and `base_ior == 1.0`).
+namespace bloodshot
+
+priv fn glbmat_camera() -> Camera3D {
+    Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), fov_y_deg: 40.0, focus_distance: 3.0 }
+}
+
+priv fn glbmat_export_one(g: Geometry3D, mesh: MeshId, mat: Material3D) -> (Vec<u8>, GlbExportStats) fails { Error } {
+    let s = Scene3D {}
+    s.begin(glbmat_camera(), Trace3D {})
+    s.instance(mesh, Transform3D {}, mat)
+    export_scene_glb_stats(g, s)?
+}
+
+priv fn glbmat_pair_materials(g: Geometry3D, mesh: MeshId, a: Material3D, b: Material3D) -> u64 fails { Error } {
+    let s = Scene3D {}
+    s.begin(glbmat_camera(), Trace3D {})
+    s.instance(mesh, Transform3D {}, a)
+    s.instance(mesh, Transform3D.at(v3(2.0, 0.0, 0.0)), b)
+    let (_, stats) = export_scene_glb_stats(g, s)?
+    stats.materials
+}
+
+priv fn glbmat_decode_rgba8_png(data: [u8]) -> (u32, u32, Vec<u8>) fails { Error } {
+    let (_hdr, bit_depth, color_type) = inspect_gltf_png(data)?
+    assert (color_type == 2u8 || color_type == 6u8) && bit_depth == 8u8 && data[28] == 0u8
+    let img = try { image.png_decode(data, image.Caps { max_pixels: MAP_MAX_TEXELS }, .Libpng)? } catch {
+        e => fail map_gltf_png_error(e),
+    }
+    (img.w, img.h, img.pixels)
+}
+
+priv fn glbmat_image_bytes(glb: [u8], doc: GlbRoot, bin_off: u64, tex_idx: u64) -> Vec<u8> fails { Error } {
+    let src = doc.textures[tex_idx].source
+    let .Some(bv_idx) = doc.images[src].bufferView else {
+        fail err(ErrorKind.Verify, "expected bufferView on exported GLB image")
+    }
+    let bv = doc.bufferViews[bv_idx]
+    let start = bin_off + bv.byteOffset
+    glb[start..(start + bv.byteLength)].to_vec()
+}
+
+priv fn glbmat_has_ext(doc: GlbRoot, name: str) -> bool {
+    for item in doc.extensionsUsed {
+        if item == name { return true }
+    }
+    false
+}
+
+test "bloodshot.glb_export_mat: plain and inactive defaults emit no extensionsUsed" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(glbmat_camera(), Trace3D {})
+    s.instance(panel, Transform3D {}, Material3D {})
+    s.instance(panel, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D {
+        base_ior: 1.5, specular_weight: 1.0, specular_tint: v3(1.0, 1.0, 1.0)
+        fuzz_weight: 0.0, fuzz_color: v3(0.8, 0.2, 0.1), fuzz_roughness: 0.9
+        ao_strength: 0.25, abbe: 50.0
+    })
+    s.instance(panel, Transform3D.at(v3(4.0, 0.0, 0.0)), Material3D {
+        fuzz_weight: 1.0, fuzz_color: v3(0.0, 0.0, 0.0), fuzz_roughness: 0.2
+    })
+    let (bytes, stats) = export_scene_glb_stats(g, s)?
+    assert stats.materials == 1 && stats.textures == 0
+    let json = glbe_check_header(bytes.view_of(), true)
+    assert !json.contains("extensionsUsed") && !json.contains("\"extensions\"")
+    assert !json.contains("occlusionTexture")
+    let (doc, _) = glb_document(bytes.view_of())?
+    assert doc.extensionsUsed.len() == 0 && doc.materials[0].extensions is .None
+}
+
+test "bloodshot.glb_export_mat: occlusionTexture round-trips ao_map and ao_strength" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let ao_px: [u8; 8] = [64u8, 200u8, 10u8, 255u8, 192u8, 30u8, 90u8, 255u8]
+    let ao_map = Map3D { wrap_u: .Clamp, ..g.image(2u32, 1u32, ao_px)? }
+
+    let (bytes, stats) = glbmat_export_one(g, panel, Material3D { ao_map, ao_strength: 0.4 })?
+    assert stats.materials == 1 && stats.textures == 1
+    let json = glbe_check_header(bytes.view_of(), true)
+    assert !json.contains("extensionsUsed") && json.contains("\"occlusionTexture\"")
+    assert json.contains("\"strength\":")
+    let (doc, bin_off) = glb_document(bytes.view_of())?
+    let .Some(occ) = doc.materials[0].occlusionTexture else {
+        fail err(ErrorKind.Verify, "expected occlusionTexture")
+    }
+    assert std.f32.abs(occ.strength - 0.4f32) < 1.0e-6f32
+    let png = glbmat_image_bytes(bytes.view_of(), doc, bin_off, occ.index)?
+    let (w, h, px) = glbmat_decode_rgba8_png(png.view_of())?
+    assert w == 2u32 && h == 1u32 && px[0] == 64u8 && px[4] == 192u8
+
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 1
+    assert placed[0].part.material.ao_map.index > 0u32
+    assert placed[0].part.material.ao_map.wrap_u is .Clamp
+    assert std.f32.abs(placed[0].part.material.ao_strength - 0.4f32) < 1.0e-6f32
+
+    // Default ao_strength == 1.0 omits the optional strength key.
+    let (def_bytes, _) = glbmat_export_one(g, panel, Material3D { ao_map, ao_strength: 1.0 })?
+    let def_json = glbe_check_header(def_bytes.view_of(), true)
+    assert def_json.contains("\"occlusionTexture\"") && !def_json.contains("\"strength\"")
+    let g3 = Geometry3D {}
+    let def_placed = g3.glb_scene(def_bytes.view_of())?
+    assert def_placed[0].part.material.ao_strength == 1.0f32
+}
+
+test "bloodshot.glb_export_mat: clearcoatRoughnessTexture packs linear R into G and round-trips" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    // Deliberately non-grayscale (r != g): r = [40, 180], g = [210, 15].
+    let src_px: [u8; 8] = [40u8, 210u8, 99u8, 255u8, 180u8, 15u8, 200u8, 255u8]
+    let raw_map = g.image(2u32, 1u32, src_px)?
+    let coat_rmap = Map3D { wrap_v: .Mirror, ..raw_map }
+
+    let (bytes, stats) = glbmat_export_one(g, panel, Material3D {
+        albedo_map: raw_map, clearcoat: 0.75, coat_roughness: 0.5, coat_roughness_map: coat_rmap
+    })?
+    assert stats.materials == 1 && stats.textures == 2
+    let (doc, bin_off) = glb_document(bytes.view_of())?
+    assert doc.images.len() == 2 && glbmat_has_ext(doc, "KHR_materials_clearcoat")
+    assert doc.extensionsUsed.len() == 1
+    let .Some(pbr) = doc.materials[0].pbrMetallicRoughness else {
+        fail err(ErrorKind.Verify, "expected pbrMetallicRoughness")
+    }
+    let .Some(alb_tex) = pbr.baseColorTexture else {
+        fail err(ErrorKind.Verify, "expected baseColorTexture")
+    }
+    let .Some(exts) = doc.materials[0].extensions else {
+        fail err(ErrorKind.Verify, "expected extensions")
+    }
+    let .Some(coat) = exts.KHR_materials_clearcoat else {
+        fail err(ErrorKind.Verify, "expected KHR_materials_clearcoat")
+    }
+    let .Some(cr_tex) = coat.clearcoatRoughnessTexture else {
+        fail err(ErrorKind.Verify, "expected clearcoatRoughnessTexture")
+    }
+    // Albedo keeps its original non-grayscale channels; coat roughness packs .r into r=g=b.
+    let alb_png = glbmat_image_bytes(bytes.view_of(), doc, bin_off, alb_tex.index)?
+    let (_, _, apx) = glbmat_decode_rgba8_png(alb_png.view_of())?
+    assert apx[0] == 40u8 && apx[1] == 210u8 && apx[2] == 99u8
+    let cr_png = glbmat_image_bytes(bytes.view_of(), doc, bin_off, cr_tex.index)?
+    let (cw, ch, cpx) = glbmat_decode_rgba8_png(cr_png.view_of())?
+    assert cw == 2u32 && ch == 1u32
+    assert cpx[0] == 40u8 && cpx[1] == 40u8 && cpx[2] == 40u8 && cpx[3] == 255u8
+    assert cpx[4] == 180u8 && cpx[5] == 180u8 && cpx[6] == 180u8 && cpx[7] == 255u8
+
+    // Round-trip through glb_scene and re-export (exercises encoded grayscale PNG pass-through).
+    let g2 = Geometry3D {}
+    let placed = g2.glb_scene(bytes.view_of())?
+    assert placed.len() == 1
+    assert placed[0].part.material.coat_roughness_map.index > 0u32
+    assert placed[0].part.material.coat_roughness_map.wrap_v is .Mirror
+    let (bytes2, _) = glbmat_export_one(g2, placed[0].part.mesh, placed[0].part.material)?
+    let (doc2, bin_off2) = glb_document(bytes2.view_of())?
+    let .Some(exts2) = doc2.materials[0].extensions else { fail err(ErrorKind.Verify, "expected exts2") }
+    let .Some(coat2) = exts2.KHR_materials_clearcoat else { fail err(ErrorKind.Verify, "expected coat2") }
+    let .Some(cr_tex2) = coat2.clearcoatRoughnessTexture else { fail err(ErrorKind.Verify, "expected cr_tex2") }
+    let cr_png2 = glbmat_image_bytes(bytes2.view_of(), doc2, bin_off2, cr_tex2.index)?
+    let (_, _, cpx2) = glbmat_decode_rgba8_png(cr_png2.view_of())?
+    assert cpx2[1] == 40u8 && cpx2[5] == 180u8
+
+    // R16 scalar map and clearcoat == 0 still export clearcoatRoughnessTexture cleanly.
+    let r16_map = g.scalar_image16(1u32, 1u32, [0x00u8, 0x80u8])?
+    let (r16_bytes, _) = glbmat_export_one(g, panel, Material3D { clearcoat: 0.0, coat_roughness_map: r16_map })?
+    let (r16_doc, r16_off) = glb_document(r16_bytes.view_of())?
+    let .Some(r16_exts) = r16_doc.materials[0].extensions else { fail err(ErrorKind.Verify, "expected r16 exts") }
+    let .Some(r16_coat) = r16_exts.KHR_materials_clearcoat else { fail err(ErrorKind.Verify, "expected r16 coat") }
+    let .Some(r16_tex) = r16_coat.clearcoatRoughnessTexture else { fail err(ErrorKind.Verify, "expected r16 tex") }
+    let r16_png = glbmat_image_bytes(r16_bytes.view_of(), r16_doc, r16_off, r16_tex.index)?
+    let (_, _, rpx) = glbmat_decode_rgba8_png(r16_png.view_of())?
+    assert rpx[0] == rpx[1] && rpx[1] == 128u8
+
+    // Encoded non-grayscale PNG bound as coat_roughness_map fails closed instead of exporting .g.
+    let enc_rgb = g.encoded_image(alb_png.view_of())?
+    let s_bad = Scene3D {}
+    s_bad.begin(glbmat_camera(), Trace3D {})
+    s_bad.instance(panel, Transform3D {}, Material3D { clearcoat: 0.5, coat_roughness_map: enc_rgb })
+    assert glbe_expect_io(g, s_bad)
+}
+
+test "bloodshot.glb_export_mat: KHR_materials_specular, sheen, dispersion, and base_ior 1.0 round-trip" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+
+    // Specular: both fields, weight-only (including 0.0), and tint-only.
+    let (sp_both, _) = glbmat_export_one(g, panel, Material3D {
+        specular_weight: 0.35, specular_tint: v3(0.9, 0.6, 0.25)
+    })?
+    let (sp_doc, _) = glb_document(sp_both.view_of())?
+    assert sp_doc.extensionsUsed.len() == 1 && glbmat_has_ext(sp_doc, "KHR_materials_specular")
+    let g_sp = Geometry3D {}
+    let p_sp = g_sp.glb_scene(sp_both.view_of())?
+    assert std.f32.abs(p_sp[0].part.material.specular_weight - 0.35f32) < 1.0e-6f32
+    assert p_sp[0].part.material.specular_tint.sub(v3(0.9, 0.6, 0.25)).length() < 1.0e-6f32
+
+    let (sp_w, _) = glbmat_export_one(g, panel, Material3D { specular_weight: 0.0 })?
+    let sp_wj = glbe_check_header(sp_w.view_of(), true)
+    assert sp_wj.contains("\"specularFactor\":") && !sp_wj.contains("specularColorFactor")
+    let g_spw = Geometry3D {}
+    let p_spw = g_spw.glb_scene(sp_w.view_of())?
+    assert p_spw[0].part.material.specular_weight == 0.0f32
+    assert p_spw[0].part.material.specular_tint.sub(v3(1.0, 1.0, 1.0)).length() < 1.0e-6f32
+
+    let (sp_c, _) = glbmat_export_one(g, panel, Material3D { specular_tint: v3(0.5, 0.75, 1.0) })?
+    let sp_cj = glbe_check_header(sp_c.view_of(), true)
+    assert !sp_cj.contains("specularFactor") && sp_cj.contains("\"specularColorFactor\":")
+    let g_spc = Geometry3D {}
+    let p_spc = g_spc.glb_scene(sp_c.view_of())?
+    assert p_spc[0].part.material.specular_weight == 1.0f32
+    assert p_spc[0].part.material.specular_tint.sub(v3(0.5, 0.75, 1.0)).length() < 1.0e-6f32
+
+    // Sheen: full weight and partial fuzz_weight folded into sheenColorFactor.
+    let (sh_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        fuzz_weight: 1.0, fuzz_color: v3(0.8, 0.35, 0.2), fuzz_roughness: 0.65
+    })?
+    let (sh_doc, _) = glb_document(sh_bytes.view_of())?
+    assert sh_doc.extensionsUsed.len() == 1 && glbmat_has_ext(sh_doc, "KHR_materials_sheen")
+    let g_sh = Geometry3D {}
+    let p_sh = g_sh.glb_scene(sh_bytes.view_of())?
+    assert p_sh[0].part.material.fuzz_weight == 1.0f32
+    assert p_sh[0].part.material.fuzz_color.sub(v3(0.8, 0.35, 0.2)).length() < 1.0e-6f32
+    assert std.f32.abs(p_sh[0].part.material.fuzz_roughness - 0.65f32) < 1.0e-6f32
+
+    let (sh_half, _) = glbmat_export_one(g, panel, Material3D {
+        fuzz_weight: 0.5, fuzz_color: v3(0.8, 0.4, 0.2), fuzz_roughness: 0.3
+    })?
+    let g_shh = Geometry3D {}
+    let p_shh = g_shh.glb_scene(sh_half.view_of())?
+    assert p_shh[0].part.material.fuzz_weight == 1.0f32
+    assert p_shh[0].part.material.fuzz_color.sub(v3(0.4, 0.2, 0.1)).length() < 1.0e-6f32
+    assert std.f32.abs(p_shh[0].part.material.fuzz_roughness - 0.3f32) < 1.0e-6f32
+
+    // Dispersion: BK7 (abbe 64.2) and flint (abbe 32.0); omitted when non-transmissive or abbe == 0.
+    let (d_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5168, transmission: 0.95, abbe: 64.2
+    })?
+    let (d_doc, _) = glb_document(d_bytes.view_of())?
+    assert glbmat_has_ext(d_doc, "KHR_materials_dispersion")
+    let .Some(d_exts) = d_doc.materials[0].extensions else { fail err(ErrorKind.Verify, "expected d_exts") }
+    let .Some(d_val) = d_exts.KHR_materials_dispersion else { fail err(ErrorKind.Verify, "expected dispersion") }
+    assert std.f32.abs(d_val.dispersion - (20.0f32 / 64.2f32)) < 1.0e-5f32
+    let g_d = Geometry3D {}
+    let p_d = g_d.glb_scene(d_bytes.view_of())?
+    assert std.f32.abs(p_d[0].part.material.abbe - 64.2f32) < 1.0e-3f32
+
+    let (d_off, _) = glbmat_export_one(g, panel, Material3D { ior: 1.52, transmission: 0.0, abbe: 32.0 })?
+    assert !glbe_check_header(d_off.view_of(), true).contains("KHR_materials_dispersion")
+    let (d_zero, _) = glbmat_export_one(g, panel, Material3D { ior: 1.52, transmission: 1.0, abbe: 0.0 })?
+    assert !glbe_check_header(d_zero.view_of(), true).contains("KHR_materials_dispersion")
+
+    // base_ior == 1.0 must be emitted (not silently dropped to glTF default 1.5).
+    let (ior1, _) = glbmat_export_one(g, panel, Material3D { base_ior: 1.0 })?
+    let (ior1_doc, _) = glb_document(ior1.view_of())?
+    assert ior1_doc.extensionsUsed.len() == 1 && glbmat_has_ext(ior1_doc, "KHR_materials_ior")
+    let g_ior1 = Geometry3D {}
+    let p_ior1 = g_ior1.glb_scene(ior1.view_of())?
+    assert p_ior1[0].part.material.base_ior == 1.0f32 && p_ior1[0].part.material.ior == 0.0f32
+
+    let (ior15, _) = glbmat_export_one(g, panel, Material3D { base_ior: 1.5 })?
+    assert !glbe_check_header(ior15.view_of(), true).contains("KHR_materials_ior")
+
+    // All 8 extensions combined on one material produce valid comma-separated JSON.
+    let (all_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        emission: v3(3.0, 1.5, 0.5), ior: 1.62, transmission: 0.8, sigma_a: v3(0.2, 0.4, 0.6)
+        abbe: 32.0, clearcoat: 0.5, coat_roughness: 0.2
+        specular_weight: 0.6, specular_tint: v3(0.9, 0.8, 0.7)
+        fuzz_weight: 1.0, fuzz_color: v3(0.3, 0.4, 0.5), fuzz_roughness: 0.4
+    })?
+    let (all_doc, _) = glb_document(all_bytes.view_of())?
+    assert all_doc.extensionsUsed.len() == 8
+    let g_all = Geometry3D {}
+    let p_all = g_all.glb_scene(all_bytes.view_of())?
+    assert p_all.len() == 1 && std.f32.abs(p_all[0].part.material.abbe - 32.0f32) < 1.0e-3f32
+}
+
+test "bloodshot.glb_export_mat: GlbeMatKey keeps materials differing in each new field separate" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let map_a = g.image(1u32, 1u32, [60u8, 60u8, 60u8, 255u8])?
+    let map_b = g.image(1u32, 1u32, [180u8, 180u8, 180u8, 255u8])?
+
+    assert glbmat_pair_materials(g, panel, Material3D {}, Material3D { ao_map: map_a })? == 2
+    assert glbmat_pair_materials(g, panel, Material3D { ao_map: map_a }, Material3D { ao_map: map_b })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ao_map: map_a, ao_strength: 0.3 },
+        Material3D { ao_map: map_a, ao_strength: 0.8 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { clearcoat: 0.5 },
+        Material3D { clearcoat: 0.5, coat_roughness_map: map_a })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { clearcoat: 0.5, coat_roughness_map: map_a },
+        Material3D { clearcoat: 0.5, coat_roughness_map: map_b })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { specular_weight: 0.2 },
+        Material3D { specular_weight: 0.7 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { specular_tint: v3(1.0, 0.5, 0.5) },
+        Material3D { specular_tint: v3(1.0, 0.5, 0.8) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { fuzz_weight: 1.0, fuzz_color: v3(0.5, 0.2, 0.1) },
+        Material3D { fuzz_weight: 1.0, fuzz_color: v3(0.5, 0.4, 0.1) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { fuzz_weight: 0.25, fuzz_color: v3(0.8, 0.8, 0.8) },
+        Material3D { fuzz_weight: 0.75, fuzz_color: v3(0.8, 0.8, 0.8) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { fuzz_weight: 1.0, fuzz_color: v3(0.5, 0.5, 0.5), fuzz_roughness: 0.2 },
+        Material3D { fuzz_weight: 1.0, fuzz_color: v3(0.5, 0.5, 0.5), fuzz_roughness: 0.8 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.52, transmission: 1.0, abbe: 64.2 },
+        Material3D { ior: 1.52, transmission: 1.0, abbe: 32.0 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.52, transmission: 1.0, abbe: 0.0 },
+        Material3D { ior: 1.52, transmission: 1.0, abbe: 64.2 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { base_ior: 1.0 },
+        Material3D { base_ior: 1.5 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { base_ior: 1.0 },
+        Material3D { base_ior: 1.33 })? == 2
+}
+
+test "bloodshot.glb_export_mat: KHR_materials_scatter round-trips sigma_t, albedo, and phase_g" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let png = make_raw_png(1u32, 1u32, 8u8, 2u8, [0u8, 128u8, 128u8, 128u8])
+
+    // Import -> export -> import of chromatic KHR_materials_scatter + KHR_materials_volume.
+    let tx = "\"KHR_materials_transmission\":{\"transmissionFactor\":1.0}"
+    let vol = "\"KHR_materials_volume\":{\"thicknessFactor\":0.2,\"attenuationDistance\":0.5,\"attenuationColor\":[0.2,0.5,0.8]}"
+    let sc = "\"KHR_materials_scatter\":{\"scatterStrengthFactor\":1.0,\"multiscatterColorFactor\":[0.8,0.9,0.5],\"scatterAnisotropy\":0.5}"
+    let src_glb = pack_image_glb(png.view_of(), "image/png", "{\"extensions\":{$tx,$vol,$sc}}", true, "")
+    let m_in = g.glb_scene(src_glb.view_of())?[0].part.material
+
+    let (bytes, _) = glbmat_export_one(g, panel, m_in)?
+    let (doc, _) = glb_document(bytes.view_of())?
+    assert glbmat_has_ext(doc, "KHR_materials_volume")
+    assert glbmat_has_ext(doc, "KHR_materials_scatter")
+    let .Some(exts) = doc.materials[0].extensions else { fail err(ErrorKind.Verify, "expected extensions") }
+    let .Some(sc_out) = exts.KHR_materials_scatter else { fail err(ErrorKind.Verify, "expected KHR_materials_scatter") }
+    assert sc_out.scatterStrengthFactor == 1.0f32
+    assert std.f32.abs(sc_out.scatterAnisotropy - 0.5f32) < 1.0e-6f32
+    let .Some(ms) = sc_out.multiscatterColorFactor else { fail err(ErrorKind.Verify, "expected multiscatterColorFactor") }
+    assert ms.len() == 3
+    assert std.f32.abs(ms[0] - 0.8f32) < 1.0e-4f32
+    assert std.f32.abs(ms[1] - 0.9f32) < 1.0e-4f32
+    assert std.f32.abs(ms[2] - 0.5f32) < 1.0e-4f32
+
+    let g_rt = Geometry3D {}
+    let m_out = g_rt.glb_scene(bytes.view_of())?[0].part.material
+    assert m_out.sigma_a.sub(m_in.sigma_a).length() < 1.0e-4f32
+    assert m_out.sigma_s.sub(m_in.sigma_s).length() < 1.0e-4f32
+    assert m_out.sigma_a.add(m_out.sigma_s).sub(m_in.sigma_a.add(m_in.sigma_s)).length() < 1.0e-4f32
+    assert std.f32.abs(m_out.phase_g - 0.5f32) < 1.0e-6f32
+
+    // Colored sigma_a + sigma_s, negative phase_g, and a zero-extinction channel (sigma_t.z == 0).
+    let (neg_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.45, transmission: 1.0
+        sigma_a: v3(0.4, 1.2, 0.0), sigma_s: v3(1.6, 0.8, 0.0), phase_g: -0.35
+    })?
+    let (neg_doc, _) = glb_document(neg_bytes.view_of())?
+    let .Some(neg_exts) = neg_doc.materials[0].extensions else { fail err(ErrorKind.Verify, "expected neg exts") }
+    let .Some(neg_vol) = neg_exts.KHR_materials_volume else { fail err(ErrorKind.Verify, "expected neg vol") }
+    let .Some(neg_dist) = neg_vol.attenuationDistance else { fail err(ErrorKind.Verify, "expected neg dist") }
+    assert std.f32.abs(neg_dist - 0.5f32) < 1.0e-6f32
+    let g_neg = Geometry3D {}
+    let m_neg = g_neg.glb_scene(neg_bytes.view_of())?[0].part.material
+    assert m_neg.sigma_a.sub(v3(0.4, 1.2, 0.0)).length() < 1.0e-4f32
+    assert m_neg.sigma_s.sub(v3(1.6, 0.8, 0.0)).length() < 1.0e-4f32
+    assert m_neg.sigma_a.z == 0.0f32 && m_neg.sigma_s.z == 0.0f32
+    assert std.f32.abs(m_neg.phase_g - -0.35f32) < 1.0e-6f32
+
+    // Zero phase_g omits optional scatterAnisotropy and round-trips as 0.0.
+    let (z_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.25, 0.5, 0.1), sigma_s: v3(0.5, 0.25, 0.4), phase_g: 0.0
+    })?
+    let z_json = glbe_check_header(z_bytes.view_of(), true)
+    assert z_json.contains("KHR_materials_scatter") && !z_json.contains("scatterAnisotropy")
+    let g_z = Geometry3D {}
+    let m_z = g_z.glb_scene(z_bytes.view_of())?[0].part.material
+    assert m_z.sigma_a.sub(v3(0.25, 0.5, 0.1)).length() < 1.0e-4f32
+    assert m_z.sigma_s.sub(v3(0.5, 0.25, 0.4)).length() < 1.0e-4f32
+    assert m_z.phase_g == 0.0f32
+
+    // Pure scattering (sigma_a == 0) preserves full sigma_s and leaves sigma_a == 0.
+    let (pure_bytes, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.33, transmission: 1.0, sigma_a: v3(0.0, 0.0, 0.0), sigma_s: v3(0.5, 2.0, 1.0), phase_g: 0.25
+    })?
+    let g_pure = Geometry3D {}
+    let m_pure = g_pure.glb_scene(pure_bytes.view_of())?[0].part.material
+    assert m_pure.sigma_a.length() == 0.0f32
+    assert m_pure.sigma_s.sub(v3(0.5, 2.0, 1.0)).length() < 1.0e-4f32
+    assert std.f32.abs(m_pure.phase_g - 0.25f32) < 1.0e-6f32
+
+    // Out-of-range and non-finite phase_g clamp strictly inside (-1, 1) or normalize to 0.
+    let (hi_b, _) = glbmat_export_one(g, panel, Material3D { ior: 1.5, transmission: 1.0, sigma_s: v3(1.0, 1.0, 1.0), phase_g: 1.5 })?
+    let (lo_b, _) = glbmat_export_one(g, panel, Material3D { ior: 1.5, transmission: 1.0, sigma_s: v3(1.0, 1.0, 1.0), phase_g: -1.0 })?
+    let (nan_b, _) = glbmat_export_one(g, panel, Material3D { ior: 1.5, transmission: 1.0, sigma_s: v3(1.0, 1.0, 1.0), phase_g: std.f32.NAN })?
+    let g_cl = Geometry3D {}
+    assert std.f32.abs(g_cl.glb_scene(hi_b.view_of())?[0].part.material.phase_g - 0.999f32) < 1.0e-6f32
+    assert std.f32.abs(g_cl.glb_scene(lo_b.view_of())?[0].part.material.phase_g - -0.999f32) < 1.0e-6f32
+    assert g_cl.glb_scene(nan_b.view_of())?[0].part.material.phase_g == 0.0f32
+
+    // All 9 extensions combined on one material produce valid comma-separated JSON.
+    let (all9, _) = glbmat_export_one(g, panel, Material3D {
+        emission: v3(3.0, 1.5, 0.5), ior: 1.62, transmission: 0.8
+        sigma_a: v3(0.2, 0.4, 0.6), sigma_s: v3(0.6, 0.3, 0.1), phase_g: 0.4
+        abbe: 32.0, clearcoat: 0.5, coat_roughness: 0.2
+        specular_weight: 0.6, specular_tint: v3(0.9, 0.8, 0.7)
+        fuzz_weight: 1.0, fuzz_color: v3(0.3, 0.4, 0.5), fuzz_roughness: 0.4
+    })?
+    let (all9_doc, _) = glb_document(all9.view_of())?
+    assert all9_doc.extensionsUsed.len() == 9 && glbmat_has_ext(all9_doc, "KHR_materials_scatter")
+    let g_all9 = Geometry3D {}
+    let m_all9 = g_all9.glb_scene(all9.view_of())?[0].part.material
+    assert std.f32.abs(m_all9.abbe - 32.0f32) < 1.0e-3f32
+    assert m_all9.sigma_s.sub(v3(0.6, 0.3, 0.1)).length() < 1.0e-4f32
+}
+
+test "bloodshot.glb_export_mat: KHR_materials_scatter omits inactive cases and separates dedup keys" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+
+    // sigma_s == 0 omits KHR_materials_scatter and leaves KHR_materials_volume unchanged.
+    let (no_sc, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.3, 0.6, 0.9), phase_g: 0.6
+    })?
+    let (no_sc_doc, _) = glb_document(no_sc.view_of())?
+    assert glbmat_has_ext(no_sc_doc, "KHR_materials_volume")
+    assert !glbmat_has_ext(no_sc_doc, "KHR_materials_scatter")
+    assert !glbe_check_header(no_sc.view_of(), true).contains("KHR_materials_scatter")
+
+    // thin_thickness > 0 ignores sigma_s/phase_g and exports identically to sigma_s == 0.
+    let (thin_base, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.3, 0.6, 0.9), thin_thickness: 0.01
+    })?
+    let (thin_sc, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5, transmission: 1.0, sigma_a: v3(0.3, 0.6, 0.9), thin_thickness: 0.01
+        sigma_s: v3(2.0, 1.0, 0.5), phase_g: 0.5
+    })?
+    let thin_base_json = glbe_check_header(thin_base.view_of(), true)
+    let thin_sc_json = glbe_check_header(thin_sc.view_of(), true)
+    assert !thin_sc_json.contains("KHR_materials_scatter")
+    assert thin_sc_json == thin_base_json
+
+    // Non-transmissive material omits KHR_materials_scatter.
+    let (opaque_sc, _) = glbmat_export_one(g, panel, Material3D {
+        ior: 1.5, transmission: 0.0, sigma_s: v3(1.0, 1.0, 1.0), phase_g: 0.3
+    })?
+    assert !glbe_check_header(opaque_sc.view_of(), true).contains("KHR_materials_scatter")
+
+    // Dedup keeps materials differing only in sigma_s, albedo split (same sigma_t), or phase_g separate.
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.0, 0.0, 0.0) },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.5, 0.5, 0.5) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.5, 0.5, 0.5) },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.9, 0.5, 0.5) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.8, 0.8, 0.8) },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.8, 0.8, 0.8), sigma_s: v3(0.2, 0.2, 0.2) })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.8, 0.8, 0.8), phase_g: 0.2 },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.8, 0.8, 0.8), phase_g: -0.2 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.0, 0.0, 0.0), sigma_s: v3(1.0, 1.0, 1.0), phase_g: 0.0 },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.0, 0.0, 0.0), sigma_s: v3(1.0, 1.0, 1.0), phase_g: 0.4 })? == 2
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.8, 0.8, 0.8), phase_g: 0.3 },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), sigma_s: v3(0.8, 0.8, 0.8), phase_g: 0.3 })? == 1
+    assert glbmat_pair_materials(g, panel,
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), phase_g: 0.0 },
+        Material3D { ior: 1.5, transmission: 1.0, sigma_a: v3(0.2, 0.2, 0.2), phase_g: 0.6 })? == 1
+}
+
+test "bloodshot.glb_export_mat: alphaMode MASK, BLEND, and 1x1 uniform alpha round-trip" {
+    let rgba_row: [u8; 9] = [0u8, 255u8, 0u8, 0u8, 40u8, 0u8, 255u8, 0u8, 200u8]
+    let rgba_png = make_raw_png(2u32, 1u32, 8u8, 6u8, rgba_row)
+    let pbr_tex = "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}"
+
+    // MASK default 0.5 (omits alphaCutoff) and custom 0.25: import -> export -> import.
+    for (mat_json, want_cut, expect_key) in [
+        ("{\"alphaMode\":\"MASK\",$pbr_tex}", 0.5f32, false),
+        ("{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.25,$pbr_tex}", 0.25f32, true),
+    ] {
+        let g0 = Geometry3D {}
+        let p0 = g0.glb_scene(pack_image_glb(rgba_png.view_of(), "image/png", mat_json, true, "").view_of())?[0]
+        let (bytes, stats) = glbmat_export_one(g0, p0.part.mesh, p0.part.material)?
+        assert stats.materials == 1 && stats.textures == 1
+        let json = glbe_check_header(bytes.view_of(), true)
+        assert json.contains("\"alphaMode\":\"MASK\"") && json.contains("\"alphaCutoff\":") == expect_key
+        let (doc, bin_off) = glb_document(bytes.view_of())?
+        let .Some(pbr) = doc.materials[0].pbrMetallicRoughness else { fail err(ErrorKind.Verify, "expected pbr") }
+        let .Some(bct) = pbr.baseColorTexture else { fail err(ErrorKind.Verify, "expected baseColorTexture") }
+        let (w, h, px) = glbmat_decode_rgba8_png(glbmat_image_bytes(bytes.view_of(), doc, bin_off, bct.index)?.view_of())?
+        assert w == 2u32 && h == 1u32
+        assert px[0] == 255u8 && px[1] == 0u8 && px[2] == 0u8 && px[3] == 40u8
+        assert px[4] == 0u8 && px[5] == 255u8 && px[6] == 0u8 && px[7] == 200u8
+        let g1 = Geometry3D {}
+        let m1 = g1.glb_scene(bytes.view_of())?[0].part.material
+        assert m1.alpha_map.index > 0u32 && m1.alpha_map.wrap_u is .Clamp && m1.alpha_map.wrap_v is .Mirror
+        assert std.f32.abs(m1.alpha_cutoff - want_cut) < 1.0e-6f32
+        assert read_r16_texel(g1, m1.alpha_map, 0u64)?.2 == 40u32 * 257u32
+        assert read_r16_texel(g1, m1.alpha_map, 1u64)?.2 == 200u32 * 257u32
+    }
+
+    // BLEND textured with baseColorFactor[3] = 0.5 folds cleanly without double-multiplying.
+    let g_bl = Geometry3D {}
+    let bl_json = "{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.5],\"baseColorTexture\":{\"index\":0}}}"
+    let p_bl = g_bl.glb_scene(pack_image_glb(rgba_png.view_of(), "image/png", bl_json, true, "").view_of())?[0]
+    let (bl_bytes, _) = glbmat_export_one(g_bl, p_bl.part.mesh, p_bl.part.material)?
+    let bl_out = glbe_check_header(bl_bytes.view_of(), true)
+    assert bl_out.contains("\"alphaMode\":\"BLEND\"") && !bl_out.contains("alphaCutoff")
+    let g_bl2 = Geometry3D {}
+    let m_bl2 = g_bl2.glb_scene(bl_bytes.view_of())?[0].part.material
+    assert m_bl2.alpha_map.index > 0u32 && m_bl2.alpha_cutoff == 0.0f32
+    assert read_r16_texel(g_bl2, m_bl2.alpha_map, 0u64)?.2 == 20u32 * 257u32
+    assert read_r16_texel(g_bl2, m_bl2.alpha_map, 1u64)?.2 == 100u32 * 257u32
+
+    // Untextured 1x1 uniform alpha folds into baseColorFactor[3] with zero emitted textures.
+    let g_sc = Geometry3D {}
+    let sc_json = "{\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.2,0.4,0.6,0.35]}}"
+    let p_sc = g_sc.glb_scene(pack_image_glb(rgba_png.view_of(), "image/png", sc_json, false, "").view_of())?[0]
+    let (sc_bytes, sc_stats) = glbmat_export_one(g_sc, p_sc.part.mesh, p_sc.part.material)?
+    assert sc_stats.textures == 0
+    let (sc_doc, _) = glb_document(sc_bytes.view_of())?
+    assert sc_doc.materials[0].alphaMode is .Some("BLEND")
+    let .Some(sc_pbr) = sc_doc.materials[0].pbrMetallicRoughness else { fail err(ErrorKind.Verify, "expected pbr") }
+    let .Some(sc_bcf) = sc_pbr.baseColorFactor else { fail err(ErrorKind.Verify, "expected baseColorFactor") }
+    assert std.f32.abs(sc_bcf[3] - 0.35f32) < 1.0e-4f32
+    let g_sc2 = Geometry3D {}
+    let m_sc2 = g_sc2.glb_scene(sc_bytes.view_of())?[0].part.material
+    let (_, _, q_sc) = read_r16_texel(g_sc2, m_sc2.alpha_map, 0u64)?
+    assert std.f32.abs(q_sc.to_f32() / 65535.0f32 - 0.35f32) < 1.0e-4f32 && m_sc2.alpha_cutoff == 0.0f32
+
+    // 1x1 textured PNG with alpha 128 must not double-multiply into 0.25 on re-export.
+    let one_png = make_raw_png(1u32, 1u32, 8u8, 6u8, [0u8, 90u8, 120u8, 150u8, 128u8])
+    let g_one = Geometry3D {}
+    let p_one = g_one.glb_scene(pack_image_glb(one_png.view_of(), "image/png", "{\"alphaMode\":\"BLEND\",$pbr_tex}", true, "").view_of())?[0]
+    let (one_bytes, _) = glbmat_export_one(g_one, p_one.part.mesh, p_one.part.material)?
+    let g_one2 = Geometry3D {}
+    let m_one2 = g_one2.glb_scene(one_bytes.view_of())?[0].part.material
+    assert read_r16_texel(g_one2, m_one2.alpha_map, 0u64)?.2 == 128u32 * 257u32
+
+    // Fully discarded MASK (1x1 alpha 0, cutoff 1) folds cleanly with zero textures.
+    let g_cut = Geometry3D {}
+    let cut_json = "{\"alphaMode\":\"MASK\",\"alphaCutoff\":0.5,\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,1,1,0.2]}}"
+    let p_cut = g_cut.glb_scene(pack_image_glb(rgba_png.view_of(), "image/png", cut_json, false, "").view_of())?[0]
+    let (cut_bytes, cut_stats) = glbmat_export_one(g_cut, p_cut.part.mesh, p_cut.part.material)?
+    assert cut_stats.textures == 0
+    let g_cut2 = Geometry3D {}
+    let m_cut2 = g_cut2.glb_scene(cut_bytes.view_of())?[0].part.material
+    assert read_r16_texel(g_cut2, m_cut2.alpha_map, 0u64)?.2 == 0u32 && m_cut2.alpha_cutoff == 1.0f32
+}
+
+test "bloodshot.glb_export_mat: alpha_map packing, holdout/flip_y, and GlbeMatKey dedup" {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let a_2x1 = Map3D { wrap_u: .Clamp, ..g.image(2u32, 1u32, [64u8, 0u8, 0u8, 255u8, 192u8, 0u8, 0u8, 255u8])? }
+    let a_2x1_b = g.image(2u32, 1u32, [10u8, 0u8, 0u8, 255u8, 240u8, 0u8, 0u8, 255u8])?
+    let a_1x1_lo = g.image(1u32, 1u32, [77u8, 0u8, 0u8, 255u8])?
+    let a_1x1_hi = g.image(1u32, 1u32, [179u8, 0u8, 0u8, 255u8])?
+    let a_1x1_one = g.image(1u32, 1u32, [255u8, 0u8, 0u8, 255u8])?
+    // 1x2 albedo with stale alpha=12 paired with 2x1 alpha_map -> 2x2 packed PNG using alpha_map.r.
+    let alb_1x2 = g.image(1u32, 2u32, [10u8, 20u8, 30u8, 12u8, 40u8, 50u8, 60u8, 12u8])?
+    let alb_opaque = g.image(2u32, 1u32, [100u8, 110u8, 120u8, 255u8, 130u8, 140u8, 150u8, 255u8])?
+    let nm = g.image(1u32, 1u32, [128u8, 200u8, 255u8, 255u8])?
+
+    // alpha_map-only emits white RGB (255, 255, 255) and preserves alpha_map wrap + holdout/flip_normal_y.
+    let (ao_b, ao_st) = glbmat_export_one(g, panel, Material3D {
+        alpha_map: a_2x1, alpha_cutoff: 0.4, holdout: true, flip_normal_y: true, normal_map: nm
+    })?
+    assert ao_st.textures == 2
+    let (ao_doc, ao_off) = glb_document(ao_b.view_of())?
+    let .Some(ao_pbr) = ao_doc.materials[0].pbrMetallicRoughness else { fail err(ErrorKind.Verify, "expected pbr") }
+    let .Some(ao_bct) = ao_pbr.baseColorTexture else { fail err(ErrorKind.Verify, "expected baseColorTexture") }
+    let (aw, ah, apx) = glbmat_decode_rgba8_png(glbmat_image_bytes(ao_b.view_of(), ao_doc, ao_off, ao_bct.index)?.view_of())?
+    assert aw == 2u32 && ah == 1u32 && apx[0] == 255u8 && apx[1] == 255u8 && apx[2] == 255u8 && apx[3] == 64u8
+    assert apx[4] == 255u8 && apx[5] == 255u8 && apx[6] == 255u8 && apx[7] == 192u8
+    let .Some(ao_nt) = ao_doc.materials[0].normalTexture else { fail err(ErrorKind.Verify, "expected normalTexture") }
+    let (_, _, npx) = glbmat_decode_rgba8_png(glbmat_image_bytes(ao_b.view_of(), ao_doc, ao_off, ao_nt.index)?.view_of())?
+    assert npx[1] == 55u8
+
+    // Mismatched albedo (1x2) + alpha (2x1) resamples to 2x2 and overwrites stale albedo.a.
+    let (mm_b, _) = glbmat_export_one(g, panel, Material3D { albedo_map: alb_1x2, alpha_map: a_2x1 })?
+    let (mm_doc, mm_off) = glb_document(mm_b.view_of())?
+    let .Some(mm_pbr) = mm_doc.materials[0].pbrMetallicRoughness else { fail err(ErrorKind.Verify, "expected pbr") }
+    let .Some(mm_bct) = mm_pbr.baseColorTexture else { fail err(ErrorKind.Verify, "expected baseColorTexture") }
+    let (mw, mh, mpx) = glbmat_decode_rgba8_png(glbmat_image_bytes(mm_b.view_of(), mm_doc, mm_off, mm_bct.index)?.view_of())?
+    assert mw == 2u32 && mh == 2u32 && mpx[0] == 10u8 && mpx[3] == 64u8 && mpx[4] == 10u8 && mpx[7] == 192u8
+    assert mpx[8] == 40u8 && mpx[11] == 64u8 && mpx[12] == 40u8 && mpx[15] == 192u8
+
+    // Opaque albedo + 1x1 alpha folds into baseColorFactor[3] and reuses the single albedo texture.
+    let s_fold = Scene3D {}
+    s_fold.begin(glbmat_camera(), Trace3D {})
+    s_fold.instance(panel, Transform3D {}, Material3D { albedo_map: alb_opaque })
+    s_fold.instance(panel, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D { albedo_map: alb_opaque, alpha_map: a_1x1_lo })
+    let (_, fold_st) = export_scene_glb_stats(g, s_fold)?
+    assert fold_st.materials == 2 && fold_st.textures == 1
+
+    // holdout without alpha_map stays opaque (no alphaMode).
+    let (ho_b, _) = glbmat_export_one(g, panel, Material3D { holdout: true })?
+    assert !glbe_check_header(ho_b.view_of(), true).contains("alphaMode")
+
+    // GlbeMatKey dedup separation and shared packed image reuse.
+    assert glbmat_pair_materials(g, panel, Material3D {}, Material3D { alpha_map: a_1x1_one })? == 2
+    assert glbmat_pair_materials(g, panel, Material3D { alpha_map: a_1x1_lo }, Material3D { alpha_map: a_1x1_hi })? == 2
+    assert glbmat_pair_materials(g, panel, Material3D { alpha_map: a_2x1 }, Material3D { alpha_map: a_2x1_b })? == 2
+    assert glbmat_pair_materials(g, panel, Material3D { alpha_map: a_2x1, alpha_cutoff: 0.5 }, Material3D { alpha_map: a_2x1, alpha_cutoff: 0.25 })? == 2
+    assert glbmat_pair_materials(g, panel, Material3D { alpha_map: a_2x1, alpha_cutoff: 0.25 }, Material3D { alpha_map: a_2x1, alpha_cutoff: 0.25 })? == 1
+    assert glbmat_pair_materials(g, panel, Material3D { alpha_cutoff: 0.2 }, Material3D { alpha_cutoff: 0.8 })? == 1
+    let s_share = Scene3D {}
+    s_share.begin(glbmat_camera(), Trace3D {})
+    s_share.instance(panel, Transform3D {}, Material3D { albedo_map: alb_opaque, alpha_map: a_2x1 })
+    s_share.instance(panel, Transform3D.at(v3(2.0, 0.0, 0.0)), Material3D { albedo_map: alb_opaque, alpha_map: a_2x1, alpha_cutoff: 0.5 })
+    let (_, share_st) = export_scene_glb_stats(g, s_share)?
+    assert share_st.materials == 2 && share_st.textures == 1
+}

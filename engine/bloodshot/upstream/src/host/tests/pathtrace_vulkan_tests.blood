@@ -1,0 +1,665 @@
+/// Linux/Windows native trace probes. The missing-driver case also runs on
+/// CPU-only Linux. Set BLOODSHOT_TRACE=vulkan to require the live ICD tests.
+namespace bloodshot
+
+priv fn vulkan_panel(moving: bool) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
+        Trace3D { spp: 1u32, bounces: 1u32 },
+    )
+    if moving {
+        s.moving_instance(panel, Transform3D {}, Transform3D.at(v3(0.2, 0.0, 0.0)), Material3D {})
+    } else {
+        s.instance(panel, Transform3D {}, Material3D {})
+    }
+    let _ = trace_size(g, s, 8u32, 8u32)?
+}
+
+test "bloodshot: forced Vulkan rejects motion before discovery and fails closed without an ICD" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.sys.Env.var("BLOODSHOT_VULKAN_ERROR_CHILD") is .Some(_) {
+            for moving in [true, false] {
+                let reason = try {
+                    vulkan_panel(moving)?
+                    ""
+                } catch { Error { detail, .. } => detail }
+                assert reason.contains("Vulkan")
+                if moving { assert reason.contains("moving instances") }
+            }
+            return
+        }
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = [
+            "BLOODSHOT_TRACE=vulkan", "BLOODSHOT_VULKAN_ERROR_CHILD=1",
+            "VK_DRIVER_FILES=/nonexistent-bloodshot-icd.json",
+            "VK_ICD_FILENAMES=/nonexistent-bloodshot-icd.json",
+            std.sys.Process.self_path()?,
+        ]
+        let i = 0u64
+        while std.sys.Env.arg(i) is .Some(a) {
+            cmd.args.push(a)
+            i += 1
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            fail err(ErrorKind.Host, "Vulkan error probe: ${out.stderr} ${out.stdout}")
+        }
+    }
+}
+
+test "bloodshot: Vulkan cutout candidates share a mesh with an opaque draw and preserve sample order" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        for cutoff in [0.5f32, 0.51f32, 0.0f32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 5.0 },
+                Trace3D { spp: 33u32, bounces: 1u32, firefly_limit: 0.0, sample_key: .Some(7u64) },
+            )
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D {
+                alpha_map: mask, alpha_cutoff: cutoff, emission: v3(1.0, 0.0, 0.0)
+            })
+            s.instance(panel, Transform3D {}, Material3D { emission: v3(0.0, 1.0, 0.0) })
+            let a = trace_size(g, s, 17u32, 11u32)?
+            let b = trace_size(g, s, 17u32, 11u32)?
+            let sum = 0.0f32
+            for i in 0..a.len()/4 {
+                assert a[4*i] == b[4*i]
+                assert (a[4*i]+a[4*i+1]-1.0).abs() < 0.00001
+                sum += a[4*i]
+            }
+            let expected = if cutoff == 0.0 { 128.0f32/255.0 } else if cutoff == 0.5 { 1.0f32 } else { 0.0f32 }
+            assert (sum/187.0-expected).abs() < 0.03
+        }
+    }
+}
+
+test "bloodshot: Vulkan 24-panel illumination agrees with the analytic diffuse view factor" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // Look through the center of a 3 by 2 light at a white Lambertian
+        // plane one unit away. A narrow field approximates its center point.
+        for depth in [1u32, 2u32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 2.0 },
+                Trace3D { spp: 256u32, bounces: depth, firefly_limit: 0.0 },
+            )
+            s.instance(panel, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+            for i in 0..24 {
+                let x = (i % 6).to_f32() * 0.5 - 1.25
+                let y = (i / 6).to_f32() * 0.5 - 0.75
+                s.softbox(panel, v3(x, y, 1.0), v3(0.5, 0.0, 0.0), v3(0.0, -0.5, 0.0), v3(1.0, 1.0, 1.0))
+            }
+            let rgba = trace_size(g, s, 19u32, 13u32)?
+            let red = 0.0f32
+            for i in 0..rgba.len()/4 { red += rgba[4*i] }
+            // Integral of 1 / (pi * (1 + x*x + y*y)^2) over the rectangle.
+            // At one bounce NEE stands alone. At two it shares the estimate
+            // with the BSDF ray, so a missing MIS term fails one of the two.
+            assert (red / 247.0 - 0.63506454).abs() < 0.00635
+        }
+    }
+}
+
+test "bloodshot: Vulkan cutouts filter shadow candidates on camera-hidden instances" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        for cutoff in [0.5f32, 0.51f32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0), focus_distance: 1.0, fov_y_deg: 5.0 },
+                Trace3D { spp: 4u32, bounces: 1u32, firefly_limit: 0.0 },
+            )
+            s.instance(panel, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.5)), Material3D {
+                camera_visible: false, alpha_map: mask, alpha_cutoff: cutoff, emission: v3(0.0, 1.0, 0.0)
+            })
+            s.softbox(panel, v3(0.0, 0.0, 1.5), v3(0.5, 0.0, 0.0), v3(0.0, -0.5, 0.0), v3(10.0, 0.0, 0.0))
+            let rgba = trace_size(g, s, 8u32, 8u32)?
+            for i in 0..rgba.len()/4 {
+                assert rgba[4*i+1] == 0.0
+                if cutoff == 0.5 { assert rgba[4*i] == 0.0 }
+                else { assert rgba[4*i] > 0.2 }
+            }
+        }
+    }
+}
+
+test "bloodshot: two stochastic cutouts in one mesh transmit independently" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let sheets = Mesh3D.panel()
+        for i in 0..4 {
+            let u = (i % 2).to_f32()
+            let v = (i / 2).to_f32()
+            sheets.vertex(v3(u - 0.5, v - 0.5, 0.25), v3(0.0, 0.0, 1.0), u, v)
+        }
+        sheets.triangle(4, 5, 6)
+        sheets.triangle(6, 5, 7)
+        let pair = g.add(move sheets)
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 5.0 },
+            Trace3D { spp: 64u32, bounces: 1u32, firefly_limit: 0.0 },
+        )
+        s.instance(pair, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D { alpha_map: mask, alpha_cutoff: 0.0 })
+        s.instance(panel, Transform3D {}, Material3D { emission: v3(1.0, 0.0, 0.0) })
+        let rgba = trace_size(g, s, 17u32, 11u32)?
+        let red = 0.0f32
+        for i in 0..rgba.len()/4 { red += rgba[4*i] }
+        let pass = 127.0f32 / 255.0
+        assert (red / 187.0 - pass*pass).abs() < 0.025
+    }
+}
+
+priv fn vulkan_coat_probe(g: Geometry3D, panel: MeshId, mat: Material3D) -> V3
+        needs { Host } fails { Error } {
+    let s = Scene3D {}
+    let eye = v3(0.0, 0.0, 4.0)
+    let cam = Camera3D { eye, target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 1.0 }
+    s.begin(cam, Trace3D {
+        sample_key: .Some(23u64), spp: 16u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0
+    })
+    s.instance(panel, Transform3D {}.scaled(20.0, 20.0, 1.0), mat)
+    s.directional(panel, v3(0.6, 0.0, -0.8).unit(), 0.0, v3(4.0, 4.0, 4.0))
+    let px = trace_size(g, s, 8u32, 8u32)?
+    let n = px.len() / 4
+    let sum = v3(0.0, 0.0, 0.0)
+    for i in 0..n { sum = sum.add(v3(px[4 * i], px[4 * i + 1], px[4 * i + 2])) }
+    sum.mul(1.0 / n.to_f32())
+}
+
+test "bloodshot: Vulkan tinted coat_color darkening uses 2-way round-trip absorption" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let eta = 1.5f32
+        let alb = 0.8f32
+        let mu_i = 0.8f32
+        let base = Material3D {
+            albedo: v3(alb, alb, alb), roughness: 0.5, base_ior: eta, specular_weight: 0.0,
+            clearcoat: 1.0, coat_ior: eta, coat_roughness: 0.0,
+        }
+        let clear = vulkan_coat_probe(g, panel, base.clone())?
+        let unit_coat = vulkan_coat_probe(g, panel, Material3D {
+            coat_color: v3(1.0, 1.0, 1.0), ..base.clone()
+        })?
+        let tinted = vulkan_coat_probe(g, panel, Material3D {
+            coat_color: v3(1.0, 0.5, 0.25), ..base
+        })?
+        assert clear.x.to_bits() == unit_coat.x.to_bits()
+        assert clear.y.to_bits() == unit_coat.y.to_bits()
+        assert clear.z.to_bits() == unit_coat.z.to_bits()
+
+        // OpenPBR 1.0 Appendix F: coat_color is already T_coat^2 (two normal-incidence traversals).
+        let ef = std.f32.ln((10893.0 * eta - 1438.2) / (-774.4 * eta * eta + 10212.0 * eta + 1.0))
+        let kr = 1.0 - (1.0 - ef) / (eta * eta)
+        let mu_ti = std.f32.sqrt(1.0 - (1.0 - mu_i * mu_i) / (eta * eta))
+        let exp_p = 0.5 + 0.5 / mu_ti
+        let d1 = (1.0 - kr) / (1.0 - kr * alb)
+        let want_g = std.f32.pow(0.5, exp_p) * ((1.0 - kr) / (1.0 - kr * alb * 0.5)) / d1
+        let want_b = std.f32.pow(0.25, exp_p) * ((1.0 - kr) / (1.0 - kr * alb * 0.25)) / d1
+        let got_g = tinted.y / tinted.x
+        let got_b = tinted.z / tinted.x
+        std.sys.Stdio.eprintln(
+            "vk coat 2-way: clear_bits=${clear.x.to_bits()} clear=${clear.x} got_g=$got_g want_g=$want_g got_b=$got_b want_b=$want_b"
+        )
+        assert clear.x > 0.1
+        assert std.f32.abs(tinted.x - clear.x) < 1.0e-4
+        assert std.f32.abs(got_g - want_g) < 0.01
+        assert std.f32.abs(got_b - want_b) < 0.008
+    }
+}
+
+test "bloodshot: Vulkan Environment3D linear_filter wraps longitude, clamps latitude, and restores nearest" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let b = std.bytes.Bytes.new()
+        b.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 2\n")
+        // Distinct exponents: (1, 0, 0) and (0, 0, 4); must blend after RGBE decode.
+        b.push_bytes([128u8, 0u8, 0u8, 129u8, 0u8, 0u8, 128u8, 131u8])
+        let dome = Environment3D { image: g.hdr(b.view_of())? }
+
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 0.0), target: v3(0.0, 0.0, -1.0), focus_distance: 1.0, fov_y_deg: 24.0 },
+            Trace3D { sample_key: .Some(244u64), hdri: dome, spp: 8u32, bounces: 1u32, denoise_passes: 0u32 },
+        )
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 10.0)), Material3D {})
+        let original = trace_size(g, s, 256u32, 32u32)?
+
+        s.set_environment(Environment3D { linear_filter: true, ..dome })
+        let smooth = trace_size(g, s, 256u32, 32u32)?
+
+        // Toggling back to nearest reuses the cached dome and stays bit-identical.
+        s.set_environment(dome)
+        let restored = trace_size(g, s, 256u32, 32u32)?
+        for i in 0..restored.len() {
+            assert std.f32.to_bits(restored[i]) == std.f32.to_bits(original[i])
+        }
+
+        let jump = 0.0f32
+        let old_jump = 0.0f32
+        for x in 1..256u64 {
+            let i = (16 * 256 + x) * 4
+            let red = smooth[i]
+            let offset = (x.to_f32() + 0.5 - 128.0) * std.f32.tan(12.0 * std.f32.PI / 180.0) / 16.0
+            let d = std.f32.atan2(offset, 1.0).abs() / std.f32.PI
+            assert ((red - 0.5).abs() - d).abs() < 0.006
+            assert (red + smooth[i + 2] * 0.25 - 1.0).abs() < 0.002 && smooth[i + 1] == 0.0
+            jump = std.num.max<f32>(jump, (red - smooth[i - 4]).abs())
+            old_jump = std.num.max<f32>(old_jump, (original[i] - original[i - 4]).abs())
+        }
+        assert old_jump > 0.9 && jump < 0.01
+
+        // 1x2 RGBE: zenith red (1, 0, 0), nadir green (0, 1, 0). Latitude clamps at both poles.
+        let p = std.bytes.Bytes.new()
+        p.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 1\n")
+        p.push_bytes([128u8, 0u8, 0u8, 129u8, 0u8, 128u8, 0u8, 129u8])
+        let poles = Environment3D { image: g.hdr(p.view_of())?, linear_filter: true }
+        let dirs = [v3(0.0, 0.99, 0.14).unit(), v3(0.0, 0.0, 1.0), v3(0.0, -0.99, 0.14).unit()]
+        let samples: Vec<V3> = []
+        for dir in dirs {
+            let sp = Scene3D {}
+            sp.begin(
+                Camera3D { eye: v3(0.0, 0.0, 0.0), target: dir, focus_distance: 1.0, fov_y_deg: 2.0 },
+                Trace3D { sample_key: .Some(245u64), hdri: poles, spp: 4u32, bounces: 1u32, denoise_passes: 0u32 },
+            )
+            sp.instance(panel, Transform3D.at(dir.mul(-10.0)), Material3D {})
+            let frame = trace_size(g, sp, 4u32, 4u32)?
+            let sum = v3(0.0, 0.0, 0.0)
+            for i in 0..16u64 { sum = sum.add(v3(frame[4 * i], frame[4 * i + 1], frame[4 * i + 2])) }
+            samples.push(sum.mul(1.0 / 16.0))
+        }
+        assert samples[0].x > 0.99 && samples[0].y < 0.001
+        assert (samples[1].x - 0.5).abs() < 0.02 && (samples[1].y - 0.5).abs() < 0.02
+        assert samples[2].y > 0.99 && samples[2].x < 0.001
+
+        // Diffuse NEE (proposeLight) on a matte panel lit by a filtered 2x1 dome stays finite and non-zero in R and B.
+        let sn = Scene3D {}
+        sn.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 10.0 },
+            Trace3D { sample_key: .Some(246u64), hdri: Environment3D { linear_filter: true, ..dome }, spp: 32u32, bounces: 2u32, denoise_passes: 0u32 },
+        )
+        sn.instance(panel, Transform3D {}.scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 1.0, specular_weight: 0.0 })
+        let lit = trace_size(g, sn, 8u32, 8u32)?
+        let lsum = v3(0.0, 0.0, 0.0)
+        for i in 0..64u64 {
+            assert std.f32.is_finite(lit[4 * i]) && std.f32.is_finite(lit[4 * i + 2])
+            lsum = lsum.add(v3(lit[4 * i], lit[4 * i + 1], lit[4 * i + 2]))
+        }
+        let lmean = lsum.mul(1.0 / 64.0)
+        assert lmean.x > 0.1 && lmean.z > 0.5 && lmean.y == 0.0
+    }
+}
+
+test "bloodshot: Vulkan rough transmission softens glass, matches default at 0, and stays deterministic" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let slab = g.add(Mesh3D.slab(v3(6.0, 6.0, 0.2), 0.0))
+        let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 4.0 }
+        let s_def = Scene3D {}
+        s_def.begin(cam, Trace3D { sample_key: .Some(51u64), spp: 16u32, bounces: 4u32, firefly_limit: 0.0 })
+        s_def.instance(slab, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0 })
+        s_def.softbox(panel, v3(0.0, 0.0, -10.0), v3(0.20, 0.0, 0.0), v3(0.0, 8.0, 0.0), v3(4.0, 4.0, 4.0))
+        let s_zero = Scene3D {}
+        s_zero.begin(cam, Trace3D { sample_key: .Some(51u64), spp: 16u32, bounces: 4u32, firefly_limit: 0.0 })
+        s_zero.instance(slab, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 0.0 })
+        s_zero.softbox(panel, v3(0.0, 0.0, -10.0), v3(0.20, 0.0, 0.0), v3(0.0, 8.0, 0.0), v3(4.0, 4.0, 4.0))
+        let f_def = trace_size(g, s_def, 16u32, 8u32)?
+        let f_zero = trace_size(g, s_zero, 16u32, 8u32)?
+        for i in 0..f_def.len() { assert f_def[i].to_bits() == f_zero[i].to_bits() }
+
+        let s_rough = Scene3D {}
+        s_rough.begin(cam, Trace3D { sample_key: .Some(51u64), spp: 64u32, bounces: 6u32, firefly_limit: 0.0 })
+        s_rough.instance(slab, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 0.25 })
+        s_rough.softbox(panel, v3(0.0, 0.0, -10.0), v3(0.20, 0.0, 0.0), v3(0.0, 8.0, 0.0), v3(4.0, 4.0, 4.0))
+        let fa = trace_size(g, s_rough, 32u32, 8u32)?
+        let fb = trace_size(g, s_rough, 32u32, 8u32)?
+        for i in 0..fa.len() {
+            assert std.f32.is_finite(fa[i]) && fa[i] >= 0.0
+            assert fa[i].to_bits() == fb[i].to_bits()
+        }
+        let wing = 0.0f32
+        for y in 0..8u64 {
+            for x in 2..10u64 { wing += fa[4 * (y * 32 + x)] }
+        }
+        assert wing / 64.0 > 0.02
+
+        // Also accept transmission_roughness = 1.0 with thin-film coating.
+        let s_max = Scene3D {}
+        s_max.begin(cam, Trace3D { sample_key: .Some(52u64), spp: 8u32, bounces: 4u32, environment: v3(1.0, 1.0, 1.0) })
+        s_max.instance(slab, Transform3D {}, Material3D { ior: 1.5, transmission: 1.0, transmission_roughness: 1.0, film_thickness_nm: 300.0, film_ior: 1.38 })
+        let fm = trace_size(g, s_max, 8u32, 8u32)?
+        for i in 0..fm.len() { assert std.f32.is_finite(fm[i]) && fm[i] >= 0.0 }
+    }
+}
+
+priv fn spawn_vulkan_denoise_child(role: str, dir: str, aov_dir: str) -> str
+    needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let pairs: Vec<(str, str)> = [
+        ("BLOODSHOT_VK_DENOISE_ROLE", role.clone()),
+        ("BLOODSHOT_VK_DENOISE_DIR", dir.clone()),
+        ("BLOODSHOT_TRACE", "vulkan"),
+        ("BLOODSHOT_GPU_INFO", "1"),
+    ]
+    if aov_dir.len() > 0 { pairs.push(("BLOODSHOT_AOV_DIR", aov_dir.clone())) }
+    let out = reexec_self_with_env(
+        [
+            "BLOODSHOT_VK_DENOISE_ROLE", "BLOODSHOT_VK_DENOISE_DIR",
+            "BLOODSHOT_TRACE", "BLOODSHOT_GPU_INFO",
+            "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV", "BLOODSHOT_DENOISE",
+        ],
+        pairs.view_of(),
+    )?
+    if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+        let msg = "vulkan denoise child '$role' failed: stdout=${out.stdout} stderr=${out.stderr}"
+        std.sys.Stdio.eprintln(msg)
+        fail err(ErrorKind.Host, msg)
+    }
+    out.stderr
+}
+
+test "bloodshot: Vulkan runs atrous on GPU with compact readback, dark glossy parity, and AOVs" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_VK_P8_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P9_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P10_ROLE") ?? "").len() > 0 { return }
+        let role = std.sys.Env.var("BLOODSHOT_VK_DENOISE_ROLE") ?? ""
+        if role.len() == 0 && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let size = 32u32
+        let expected = size.to_u64() * size.to_u64() * 4u64
+        if role.len() > 0 {
+            let dir = std.sys.Env.var("BLOODSHOT_VK_DENOISE_DIR") ?? ""
+            if role == "sweep" {
+                for passes in [0u32, 1u32, 3u32, 4u32] {
+                    let px = render_wgpu_denoise_scene(passes, size)?
+                    assert_denoise_plate_finite(px.view_of(), expected)
+                    if passes == 3u32 { write_denoise_floats("$dir/p3a.bin", px.view_of())? }
+                }
+                let replay = render_wgpu_denoise_scene(3u32, size)?
+                assert_denoise_plate_finite(replay.view_of(), expected)
+                write_denoise_floats("$dir/p3b.bin", replay.view_of())?
+
+                // Dark half-glossy painted stripes: neutral near-black grey must not shift green/cyan.
+                for passes in [3u32, 4u32] {
+                    let dark = render_dark_glossy_stripes(StripeSpec {
+                        left: [18u8, 18u8, 18u8], right: [48u8, 10u8, 10u8],
+                        period: 8u32, roughness: 0.35, spp: 8u32, passes, seed: 17u64, bounces: 2u32,
+                    }, size)?
+                    assert_denoise_plate_finite(dark.view_of(), expected)
+                    let sr = 0.0f32; let sg = 0.0f32; let sb = 0.0f32; let cnt = 0u64
+                    for y in 0..size.to_u64() {
+                        for x in 0..size.to_u64() {
+                            if ((x / 8u64) % 2u64) == 0u64 {
+                                let i = 4u64 * (y * size.to_u64() + x)
+                                sr += dark[i]; sg += dark[i + 1u64]; sb += dark[i + 2u64]
+                                cnt += 1u64
+                            }
+                        }
+                    }
+                    let inv = 1.0f32 / cnt.to_f32()
+                    let mr = sr * inv; let mg = sg * inv; let mb = sb * inv
+                    assert (mg - mr).abs() < 0.005 && (mb - mr).abs() < 0.005
+                }
+            } else if role == "aov" {
+                let px = render_wgpu_denoise_scene(3u32, size)?
+                assert_denoise_plate_finite(px.view_of(), expected)
+                write_denoise_floats("$dir/p3_aov.bin", px.view_of())?
+            }
+            return
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed("vk-denoise")
+        let dir = "target/vk_denoise_${pid}_${nonce}"
+        let aov_dir = "$dir/aov"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        let sweep_err = spawn_vulkan_denoise_child("sweep", dir, "")?
+        // 32x32: passes=0 reads 1 x 96 B/px (98304 B); passes>0 reads 16 B/px + 16 B status (16400 B),
+        // not the 2 x 96 B/px (196608 B) raw diffuse+glossy Pixel planes.
+        assert sweep_err.contains("denoise=off, readback=98304 B")
+        assert sweep_err.contains("denoise=gpu, readback=16400 B")
+        assert !sweep_err.contains("readback=196608 B")
+        assert !sweep_err.contains("denoise=cpu")
+
+        let aov_err = spawn_vulkan_denoise_child("aov", dir, aov_dir)?
+        assert aov_err.contains("denoise=gpu")
+        assert std.sys.Fs.read("$aov_dir/f31_albedo.exr")?.len() > 0u64
+        assert std.sys.Fs.read("$aov_dir/f31_diffuse.exr")?.len() > 0u64
+        assert std.sys.Fs.read("$aov_dir/f31_specular.exr")?.len() > 0u64
+
+        let p3a = std.sys.Fs.read("$dir/p3a.bin")?
+        let p3b = std.sys.Fs.read("$dir/p3b.bin")?
+        let p3_aov = std.sys.Fs.read("$dir/p3_aov.bin")?
+        assert std.bytes.eq(p3a.view_of(), p3b.view_of())
+        assert std.bytes.eq(p3a.view_of(), p3_aov.view_of())
+    }
+}
+
+priv fn stamp_paint_alpha(mut g: Geometry3D, id: MeshId, alphas: [f32]) {
+    let sk = id.index.to_u64() * 4u64
+    let start = g.spans[sk].to_u64()
+    let count = (g.spans[sk + 1u64] & SPAN_COUNT_MASK).to_u64()
+    let base = (start + count) * 8u64
+    for i in 0..count {
+        g.vertices[base + i * 8u64 + 7u64] = 2.0f32 + alphas[i]
+    }
+}
+
+priv fn render_vulkan_parity_cases(dir: str, mode: str)
+    needs { Host, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let slab = g.add(Mesh3D.slab(v3(2.0, 2.0, 0.4), 0.0))
+    let opaque_mask = g.image(1u32, 1u32, [255u8, 0u8, 0u8, 255u8])?
+    let open_mask = g.image(1u32, 1u32, [0u8, 0u8, 0u8, 255u8])?
+    let p0 = Paint3D { tint: v3(1.0, 0.8, 0.6), source: v3(0.0, 0.0, 0.0) }
+    let painted_half = g.painted_mesh(Mesh3D.panel(), [p0, p0, p0, p0])?
+    // Mesh3D.panel() has 4 corners; left edge alpha=0.0, right edge alpha=1.0.
+    stamp_paint_alpha(mut g, painted_half, [0.0f32, 1.0f32, 0.0f32, 1.0f32])
+
+    let cam = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 0.3 }
+    let wide = Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 20.0 }
+
+    // 1. Plain holdout occludes bright emitter behind it.
+    let s1 = Scene3D {}
+    s1.begin(cam, Trace3D { sample_key: .Some(601u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.5, 0.5, 0.5) })
+    s1.instance(panel, Transform3D {}, Material3D { holdout: true, emission: v3(0.0, 12.0, 0.0) })
+    s1.instance(panel, Transform3D.at(v3(0.0, 0.0, -2.0)), Material3D { emission: v3(1.0, 0.0, 1.0) })
+    save_parity_case(dir, mode, "holdout_plain", g, s1, 8u32, 8u32)?
+
+    // 2. Holdout + open alpha_map lets background emitter through.
+    let s2 = Scene3D {}
+    s2.begin(cam, Trace3D { sample_key: .Some(602u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 })
+    s2.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D { holdout: true, alpha_map: open_mask, alpha_cutoff: 0.5, emission: v3(1.0, 0.0, 0.0) })
+    s2.instance(panel, Transform3D {}, Material3D { emission: v3(0.0, 1.0, 0.0) })
+    save_parity_case(dir, mode, "holdout_alpha_open", g, s2, 8u32, 8u32)?
+
+    // 3. Holdout + opaque alpha_map stays a holdout.
+    let s3 = Scene3D {}
+    s3.begin(cam, Trace3D { sample_key: .Some(603u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 })
+    s3.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D { holdout: true, alpha_map: opaque_mask, alpha_cutoff: 0.5, emission: v3(1.0, 0.0, 0.0) })
+    s3.instance(panel, Transform3D {}, Material3D { emission: v3(0.0, 1.0, 0.0) })
+    save_parity_case(dir, mode, "holdout_alpha_opaque", g, s3, 8u32, 8u32)?
+
+    // 4. Holdout cuts through analytic Fog before the fog veil; neighbor gets fog.
+    let s4 = Scene3D {}
+    s4.begin(wide, Trace3D {
+        sample_key: .Some(604u64), spp: 4u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0,
+        fog: Fog { density: 0.25, color: v3(0.4, 0.5, 0.6) },
+    })
+    s4.instance(panel, Transform3D.at(v3(-0.6, 0.0, 0.0)), Material3D { holdout: true, emission: v3(5.0, 0.0, 0.0) })
+    s4.instance(panel, Transform3D.at(v3(0.6, 0.0, 0.0)), Material3D { emission: v3(0.0, 0.2, 0.0) })
+    save_parity_case(dir, mode, "holdout_fog", g, s4, 16u32, 8u32)?
+
+    // 5. Painted alpha cutout: per-vertex alpha modulates alpha_map on primary and shadow rays.
+    let s5 = Scene3D {}
+    s5.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 16.0 },
+        Trace3D { sample_key: .Some(605u64), spp: 8u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s5.instance(painted_half, Transform3D.at(v3(0.0, 0.0, 0.5)), Material3D {
+        alpha_map: opaque_mask, alpha_cutoff: 0.5, emission: v3(1.0, 0.0, 0.0),
+    })
+    s5.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D { emission: v3(0.0, 1.0, 0.0) })
+    save_parity_case(dir, mode, "painted_alpha_primary", g, s5, 16u32, 8u32)?
+
+    let s6 = Scene3D {}
+    s6.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 16.0 },
+        Trace3D { sample_key: .Some(606u64), spp: 8u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s6.instance(panel, Transform3D {}.scaled(2.0, 2.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0, roughness: 1.0 })
+    s6.instance(painted_half, Transform3D.at(v3(0.0, 0.0, 0.5)), Material3D {
+        camera_visible: false, alpha_map: opaque_mask, alpha_cutoff: 0.5,
+    })
+    s6.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(std.f32.PI, std.f32.PI, std.f32.PI))
+    save_parity_case(dir, mode, "painted_alpha_shadow", g, s6, 16u32, 8u32)?
+
+    // 6. Spectral dispersion: tilted flint glass slab (smooth + rough) and prism ordering.
+    let s7 = Scene3D {}
+    s7.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 12.0 },
+        Trace3D { sample_key: .Some(607u64), spp: 24u32, bounces: 4u32, denoise_passes: 0u32, firefly_limit: 0.0 },
+    )
+    s7.instance(slab, Transform3D {}.yaw(0.45), Material3D { ior: 1.62, abbe: 20.0, transmission: 1.0 })
+    s7.instance(panel, Transform3D.at(v3(0.0, 0.0, -3.0)).scaled(0.35, 4.0, 1.0), Material3D { emission: v3(2.0, 2.0, 2.0) })
+    save_parity_case(dir, mode, "dispersion_smooth", g, s7, 24u32, 8u32)?
+
+    let s8 = Scene3D {}
+    s8.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 12.0 },
+        Trace3D { sample_key: .Some(608u64), spp: 24u32, bounces: 4u32, denoise_passes: 0u32, firefly_limit: 0.0, environment: v3(0.4, 0.5, 0.6) },
+    )
+    s8.instance(slab, Transform3D {}.yaw(0.3), Material3D { ior: 1.62, abbe: 25.0, transmission: 1.0, transmission_roughness: 0.2 })
+    save_parity_case(dir, mode, "dispersion_rough", g, s8, 12u32, 8u32)?
+
+    // 7. Mixed dispersive scene disables autoClearShadow (matches pt_clear_shadow).
+    let s9 = Scene3D {}
+    s9.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 4.0 },
+        Trace3D { sample_key: .Some(609u64), spp: 8u32, bounces: 4u32, denoise_passes: 1u32, firefly_limit: 10.0 },
+    )
+    s9.instance(panel, Transform3D {}.scaled(4.0, 4.0, 1.0), Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0, roughness: 1.0 })
+    s9.instance(slab, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D { camera_visible: false, ior: 1.5, transmission: 1.0 })
+    s9.instance(slab, Transform3D.at(v3(50.0, 0.0, 0.0)).scaled(0.05, 0.05, 0.05), Material3D { ior: 1.6, abbe: 25.0, transmission: 1.0 })
+    s9.directional(panel, v3(0.0, 0.0, -1.0), 0.0, v3(4.0, 4.0, 4.0))
+    save_parity_case(dir, mode, "dispersion_no_clear_shadow", g, s9, 8u32, 8u32)?
+}
+
+priv fn check_vulkan_parity(dir: str, name: str, max_tol: f64, rms_tol: f64)
+    needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let cpu = read_le_floats("${dir}/cpu_${name}.bin")?
+    let gpu = read_le_floats("${dir}/vulkan_${name}.bin")?
+    assert cpu.len() == gpu.len() && cpu.len() > 0
+    let max_abs = 0.0f64
+    let sum_sq = 0.0f64
+    let peak = 1.0f64
+    let exact = true
+    let count = 0u64
+    for i in 0..cpu.len() {
+        if i % 4 == 3 { continue }
+        assert std.f32.is_finite(gpu[i])
+        if std.f32.to_bits(cpu[i]) != std.f32.to_bits(gpu[i]) { exact = false }
+        let a = cpu[i].to_f64()
+        let b = gpu[i].to_f64()
+        if a.abs() > peak { peak = a.abs() }
+        let d = (a - b).abs()
+        if d > max_abs { max_abs = d }
+        sum_sq += d * d
+        count += 1
+    }
+    let rms = std.f64.sqrt(sum_sq / count.to_f64())
+    let psnr = if rms == 0.0 { 999.0 } else { 20.0 * std.f64.log10(peak / rms) }
+    std.sys.Stdio.eprintln("VK_PARITY ${name}: max_abs=${max_abs} rms=${rms} psnr=${psnr} bit_exact=${exact}")
+    if !(max_abs <= max_tol && rms <= rms_tol) {
+        fail err(ErrorKind.Host, "vulkan parity $name failed: max_abs=$max_abs (tol $max_tol) rms=$rms (tol $rms_tol)")
+    }
+}
+
+test "bloodshot: Vulkan holdout, painted alpha cutouts, and dispersion match Linux CPU" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        if (std.sys.Env.var("BLOODSHOT_VK_P8_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P9_ROLE") ?? "").len() > 0 { return }
+        if (std.sys.Env.var("BLOODSHOT_VK_P10_ROLE") ?? "").len() > 0 { return }
+        let role = std.sys.Env.var("BLOODSHOT_VK_PARITY_ROLE") ?? ""
+        if role.len() == 0 && (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        if role.len() > 0 {
+            let dir = std.sys.Env.var("BLOODSHOT_VK_PARITY_DIR") ?? ""
+            render_vulkan_parity_cases(dir, role)?
+            return
+        }
+        let (pid, nonce) = std.sys.Fs.temp_seed("vk-parity")
+        let dir = "target/vk_parity_${pid}_${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        for mode in ["cpu", "vulkan"] {
+            let out = reexec_self_with_env(
+                ["BLOODSHOT_VK_PARITY_ROLE", "BLOODSHOT_VK_PARITY_DIR", "BLOODSHOT_TRACE", "BLOODSHOT_GPU_INFO", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"],
+                [("BLOODSHOT_VK_PARITY_ROLE", mode.clone()), ("BLOODSHOT_VK_PARITY_DIR", dir.clone()), ("BLOODSHOT_TRACE", mode.clone()), ("BLOODSHOT_GPU_INFO", "1")],
+            )?
+            if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+                let msg = "vulkan parity child '$mode' failed: ${out.stderr} ${out.stdout}"
+                std.sys.Stdio.eprintln(msg)
+                fail err(ErrorKind.Host, msg)
+            }
+            if mode == "vulkan" {
+                assert !out.stderr.contains("vulkan unavailable")
+                assert out.stderr.contains("trace: vulkan ")
+            }
+        }
+        let cases = [
+            "holdout_plain", "holdout_alpha_open", "holdout_alpha_opaque", "holdout_fog",
+            "painted_alpha_primary", "painted_alpha_shadow",
+            "dispersion_smooth", "dispersion_rough", "dispersion_no_clear_shadow",
+        ]
+        for name in cases {
+            check_vulkan_parity(dir, name, 1.0e-4, 1.0e-5)?
+        }
+        // Confirm painted alpha splits the [-0.5, 0.5] panel (x=5 left open, x=10 right opaque).
+        let pa = read_le_floats("${dir}/vulkan_painted_alpha_primary.bin")?
+        assert pa[4 * (4 * 16 + 5)] < 0.01 && pa[4 * (4 * 16 + 10)] > 0.99
+        let ps = read_le_floats("${dir}/vulkan_painted_alpha_shadow.bin")?
+        assert ps[4 * (4 * 16 + 5)] > 0.9 && ps[4 * (4 * 16 + 10)] < 0.01
+        // Confirm holdout_plain is black, holdout_alpha_open passes green, and dispersion is non-trivial.
+        assert openpbr_mean(read_le_floats("${dir}/vulkan_holdout_plain.bin")?).y == 0.0
+        assert openpbr_mean(read_le_floats("${dir}/vulkan_holdout_alpha_open.bin")?).y > 0.99
+        let ds = openpbr_mean(read_le_floats("${dir}/vulkan_dispersion_smooth.bin")?)
+        assert ds.x > 0.05 && ds.z > 0.05
+        // Confirm mixed dispersive scene suppressed autoClearShadow (~0.04 indirect vs ~1.17 direct).
+        let nc = openpbr_mean(read_le_floats("${dir}/vulkan_dispersion_no_clear_shadow.bin")?)
+        assert nc.x < 0.1
+    }
+}

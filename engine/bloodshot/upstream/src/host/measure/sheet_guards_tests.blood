@@ -1,0 +1,427 @@
+/// Regression tests for `sheet` and `image` output guards, AppleDouble skipping,
+/// comma-bearing `--in` paths, edit-list `--count`, and anamorphic SAR scaling.
+namespace bloodshot
+
+priv fn sh_1082_write_solid_png(path: str, w: u32, h: u32, r: u8, g: u8, b: u8)
+    needs { std.sys.Fs } fails { Error } {
+    save_rgb_png(path, bloodshot.measure.RgbImage.filled(w, h, r, g, b))?
+}
+
+priv fn sh_1082_write_tiny_exr(path: str) needs { std.sys.Process } fails { Error } {
+    sheet_run_ffmpeg([
+        "-nostdin", "-y", "-loglevel", "error",
+        "-f", "lavfi", "-i", "color=c=red:s=4x4:d=0.04",
+        "-frames:v", "1", "-pix_fmt", "rgbaf32le", path.clone(),
+    ], path)?
+}
+
+test "sheet.guards: sheet and image refuse to overwrite inputs (#1082)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1082")
+        let root = "target/sh-1082-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let dir = std.path.join_in(flavor, root, "frames")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let a = std.path.join_in(flavor, dir, "a.png")
+        let b = std.path.join_in(flavor, dir, "b.png")
+        let ref_p = std.path.join_in(flavor, root, "ref.png")
+        sh_1082_write_solid_png(a, 16u32, 12u32, 10u8, 20u8, 30u8)?
+        sh_1082_write_solid_png(b, 16u32, 12u32, 40u8, 50u8, 60u8)?
+        sh_1082_write_solid_png(ref_p, 16u32, 12u32, 70u8, 80u8, 90u8)?
+        let a_orig = std.sys.Fs.read(a)?
+        let ref_orig = std.sys.Fs.read(ref_p)?
+
+        let a_dot = std.path.join_in(flavor, dir, "./a.png")
+        let a_up = std.path.join_in(flavor, root, "frames/../frames/a.png")
+
+        // sheet: exact, ./, .., directory member, and --ref.
+        assert run_sheet_args(["--in", a.clone(), "--out", a.clone()]) == 2u8
+        assert run_sheet_args(["--in", a.clone(), "--out", a_dot.clone()]) == 2u8
+        assert run_sheet_args(["--in", a.clone(), "--out", a_up.clone()]) == 2u8
+        assert run_sheet_args(["--in", dir.clone(), "--out", a.clone()]) == 2u8
+        assert run_sheet_args(["--in", a.clone(), "--ref", ref_p.clone(), "--out", ref_p.clone()]) == 2u8
+        assert std.sys.Fs.read(a)? == a_orig
+        assert std.sys.Fs.read(ref_p)? == ref_orig
+
+        // sheet: video input --in clip.mp4 --out clip.mp4.
+        let clip = std.path.join_in(flavor, root, "clip.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=10:d=0.2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", clip.clone(),
+        ], clip)?
+        let clip_orig = std.sys.Fs.read(clip)?
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_sheet_args(["--in", clip.clone(), "--out", clip.clone()]) == 2u8
+        let clip_err = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert clip_err.contains("must differ from input")
+        assert std.sys.Fs.read(clip)? == clip_orig
+
+        // image crop, grid, exr2png.
+        assert run_sheet_args(["image", "crop", a.clone(), "--rect", "0,0,8,8", "--out", a_dot.clone()]) == 2u8
+        assert run_sheet_args(["image", "grid", a.clone(), "--step", "4", "--out", a_up.clone()]) == 2u8
+        assert std.sys.Fs.read(a)? == a_orig
+
+        let exr = std.path.join_in(flavor, root, "in.exr")
+        sh_1082_write_tiny_exr(exr)?
+        let exr_orig = std.sys.Fs.read(exr)?
+        assert run_sheet_args(["image", "exr2png", exr.clone(), "--out", exr.clone()]) == 2u8
+        assert std.sys.Fs.read(exr)? == exr_orig
+
+        // Symlink aliases (POSIX; Fs.symlink is unsupported on Windows).
+        if !(std.os.target() is .Windows) {
+            let link_a = std.path.join_in(flavor, root, "link_a.png")
+            std.sys.Fs.symlink("frames/a.png", link_a)?
+            assert run_sheet_args(["--in", a.clone(), "--out", link_a.clone()]) == 2u8
+            assert run_sheet_args(["image", "crop", a.clone(), "--rect", "0,0,8,8", "--out", link_a.clone()]) == 2u8
+            assert run_sheet_args(["image", "grid", link_a.clone(), "--step", "4", "--out", a.clone()]) == 2u8
+            assert std.sys.Fs.read(a)? == a_orig
+
+            let link_dir = std.path.join_in(flavor, root, "frames_link")
+            std.sys.Fs.symlink("frames", link_dir)?
+            assert run_sheet_args(["image", "deflicker", "--in", dir.clone(), "--out", link_dir.clone()]) == 2u8
+            assert run_sheet_args(["image", "flash-limit", "--in", dir.clone(), "--out", link_dir.clone()]) == 2u8
+            assert std.sys.Fs.read(a)? == a_orig
+
+            // Cross-name alias: in/b.png -> ../out/a.png must not let out/a.png overwrite in/b.png.
+            let cross_in = std.path.join_in(flavor, root, "cross_in")
+            let cross_out = std.path.join_in(flavor, root, "cross_out")
+            std.sys.Fs.make_dir_all(cross_in)?
+            std.sys.Fs.make_dir_all(cross_out)?
+            let ci_a = std.path.join_in(flavor, cross_in, "a.png")
+            let ci_b = std.path.join_in(flavor, cross_in, "b.png")
+            let co_a = std.path.join_in(flavor, cross_out, "a.png")
+            sh_1082_write_solid_png(ci_a, 8u32, 8u32, 10u8, 10u8, 10u8)?
+            sh_1082_write_solid_png(co_a, 8u32, 8u32, 220u8, 220u8, 220u8)?
+            std.sys.Fs.symlink("../cross_out/a.png", ci_b)?
+            let co_a_orig = std.sys.Fs.read(co_a)?
+            assert run_sheet_args(["image", "deflicker", "--in", cross_in.clone(), "--out", cross_out.clone()]) == 2u8
+            assert run_sheet_args(["image", "flash-limit", "--in", cross_in.clone(), "--out", cross_out.clone()]) == 2u8
+            assert std.sys.Fs.read(co_a)? == co_a_orig
+        }
+
+        // Cross-name hard link: dest/b.png hard-linked to src/a.png must fail before the first write.
+        let hl_in = std.path.join_in(flavor, root, "hl_in")
+        let hl_out = std.path.join_in(flavor, root, "hl_out")
+        std.sys.Fs.make_dir_all(hl_in)?
+        std.sys.Fs.make_dir_all(hl_out)?
+        let hl_in_a = std.path.join_in(flavor, hl_in, "a.png")
+        let hl_in_b = std.path.join_in(flavor, hl_in, "b.png")
+        let hl_out_a = std.path.join_in(flavor, hl_out, "a.png")
+        let hl_out_b = std.path.join_in(flavor, hl_out, "b.png")
+        sh_1082_write_solid_png(hl_in_a, 8u32, 8u32, 15u8, 25u8, 35u8)?
+        sh_1082_write_solid_png(hl_in_b, 8u32, 8u32, 230u8, 210u8, 190u8)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(hl_in_a), std.path.OsPath.from_str(hl_out_b))?
+        let hl_in_a_orig = std.sys.Fs.read(hl_in_a)?
+        assert run_sheet_args(["image", "deflicker", "--in", hl_in.clone(), "--out", hl_out.clone()]) == 2u8
+        assert run_sheet_args(["image", "flash-limit", "--in", hl_in.clone(), "--out", hl_out.clone()]) == 2u8
+        assert std.sys.Fs.read(hl_in_a)? == hl_in_a_orig
+        assert !(std.sys.Fs.exists(hl_out_a)?)
+
+        // Distinct non-existent output inside the input directory still succeeds.
+        let ok_out = std.path.join_in(flavor, dir, "new_sheet.png")
+        assert run_sheet_args(["--in", dir.clone(), "--out", ok_out.clone()]) == 0u8
+        assert std.sys.Fs.exists(ok_out)?
+    }
+}
+
+test "sheet.guards: sheet and image reject non-.png output paths (#1086)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1086")
+        let root = "target/sh-1086-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let a = std.path.join_in(flavor, root, "a.png")
+        sh_1082_write_solid_png(a, 8u32, 8u32, 100u8, 120u8, 140u8)?
+        let exr = std.path.join_in(flavor, root, "a.exr")
+        sh_1082_write_tiny_exr(exr)?
+
+        for bad_name in ["out.jpg", "out.mp4", "out", ".png"] {
+            let bad = std.path.join_in(flavor, root, bad_name)
+            assert run_sheet_args(["--in", a.clone(), "--out", bad.clone()]) == 2u8
+            assert !(std.sys.Fs.exists(bad)?)
+            assert run_sheet_args(["image", "crop", a.clone(), "--rect", "0,0,4,4", "--out", bad.clone()]) == 2u8
+            assert !(std.sys.Fs.exists(bad)?)
+            assert run_sheet_args(["image", "grid", a.clone(), "--step", "2", "--out", bad.clone()]) == 2u8
+            assert !(std.sys.Fs.exists(bad)?)
+            assert run_sheet_args(["image", "exr2png", exr.clone(), "--out", bad.clone()]) == 2u8
+            assert !(std.sys.Fs.exists(bad)?)
+        }
+        let trailing = "${std.path.join_in(flavor, root, "out.png")}/"
+        assert run_sheet_args(["--in", a.clone(), "--out", trailing]) == 2u8
+
+        // Case-insensitive .PNG is accepted.
+        let upper = std.path.join_in(flavor, root, "OUT.PNG")
+        assert run_sheet_args(["--in", a.clone(), "--out", upper.clone()]) == 0u8
+        assert std.sys.Fs.exists(upper)?
+    }
+}
+
+test "sheet.guards: sheet skips AppleDouble sidecar files (#1085)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1085")
+        let root = "target/sh-1085-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let dir = std.path.join_in(flavor, root, "frames")
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        sh_1082_write_solid_png(std.path.join_in(flavor, dir, "frame0001.png"), 8u32, 8u32, 200u8, 0u8, 0u8)?
+        sh_1082_write_solid_png(std.path.join_in(flavor, dir, "frame0002.png"), 8u32, 8u32, 0u8, 200u8, 0u8)?
+        // AppleDouble magic header (not a valid PNG).
+        let sidecar: Vec<u8> = [0x00u8, 0x05u8, 0x16u8, 0x07u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8]
+        std.sys.Fs.write(std.path.join_in(flavor, dir, "._frame0001.png"), sidecar)?
+
+        let out = std.path.join_in(flavor, root, "sheet.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", dir, "--out", out, "--json"]) == 0u8
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt.contains("\"tiles\":2")
+    }
+}
+
+test "sheet.guards: sheet --in keeps existing comma-bearing file and dir names (#1090)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1090")
+        let root = "target/sh-1090-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let comma_dir = std.path.join_in(flavor, root, "dir,1")
+        std.sys.Fs.make_dir_all(comma_dir)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let comma_file = std.path.join_in(flavor, root, "a,b.png")
+        let f1 = std.path.join_in(flavor, comma_dir, "f1.png")
+        let f2 = std.path.join_in(flavor, comma_dir, "f2.png")
+        sh_1082_write_solid_png(comma_file, 8u32, 6u32, 10u8, 100u8, 200u8)?
+        sh_1082_write_solid_png(f1, 8u32, 6u32, 200u8, 10u8, 10u8)?
+        sh_1082_write_solid_png(f2, 8u32, 6u32, 10u8, 200u8, 10u8)?
+
+        let out_file = std.path.join_in(flavor, root, "out_file.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", comma_file.clone(), "--out", out_file, "--json"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"tiles\":1")
+
+        // Surrounding whitespace trims to the existing comma-bearing path before splitting.
+        let out_trim = std.path.join_in(flavor, root, "out_trim.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", " $comma_file ", "--out", out_trim, "--json"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"tiles\":1")
+
+        let out_dir = std.path.join_in(flavor, root, "out_dir.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", comma_dir, "--out", out_dir, "--json"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"tiles\":2")
+
+        // Comma-separated list of distinct existing files still splits.
+        let p1 = std.path.join_in(flavor, root, "p1.png")
+        let p2 = std.path.join_in(flavor, root, "p2.png")
+        sh_1082_write_solid_png(p1, 8u32, 6u32, 1u8, 2u8, 3u8)?
+        sh_1082_write_solid_png(p2, 8u32, 6u32, 4u8, 5u8, 6u8)?
+        let out_list = std.path.join_in(flavor, root, "out_list.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", "$p1,$p2", "--out", out_list, "--json"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"tiles\":2")
+    }
+}
+
+test "sheet.guards: sheet --count handles stream-copy-trimmed MP4 with edit list (#1084)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1084")
+        let root = "target/sh-1084-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let src = std.path.join_in(flavor, root, "src.mp4")
+        let trim = std.path.join_in(flavor, root, "trim.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=30:duration=3",
+            "-c:v", "libx264", "-g", "90", "-bf", "2", "-pix_fmt", "yuv420p", src.clone(),
+        ], src)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-ss", "1.0", "-i", src, "-c", "copy", trim.clone(),
+        ], trim)?
+
+        let (stored, _) = sheet_probe_video(trim)
+        let visible = sheet_count_video_frames(trim)
+        assert stored > visible && visible > 3
+
+        let out = std.path.join_in(flavor, root, "trim_sheet.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", trim.clone(), "--count", "3", "--cols", "3", "--gap", "0", "--out", out.clone(), "--json"]) == 0u8
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt.contains("\"tiles\":3")
+        assert txt.contains("\"f${visible - 1} ")
+        let img = load_rgb_image(out)?
+        assert img.width == 192u32 && img.height == 48u32
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", trim, "--frames", "0s,0.066667s,1s", "--out", out, "--json"]) == 0u8
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("\"f0 0.00s\",\"f3 0.10s\",\"f30 1.00s\"")
+    }
+}
+
+test "sheet.guards: sheet honors sample aspect ratio on anamorphic video (#1089)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1089")
+        let root = "target/sh-1089-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 720x576 with SAR 64:45 -> 1024x576 (16:9) display size.
+        let ana = std.path.join_in(flavor, root, "ana.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=720x576:rate=25:duration=0.08",
+            "-vf", "setsar=64/45", "-c:v", "libx264", "-pix_fmt", "yuv420p", ana.clone(),
+        ], ana)?
+
+        let out_full = std.path.join_in(flavor, root, "ana_full.png")
+        assert run_sheet_args(["--in", ana.clone(), "--frames", "0", "--gap", "0", "--out", out_full.clone()]) == 0u8
+        let full = load_rgb_image(out_full)?
+        assert full.width == 1024u32 && full.height == 576u32
+
+        let out_tw = std.path.join_in(flavor, root, "ana_tw.png")
+        assert run_sheet_args(["--in", ana, "--frames", "0", "--tile-w", "320", "--gap", "0", "--out", out_tw.clone()]) == 0u8
+        let scaled = load_rgb_image(out_tw)?
+        assert scaled.width == 320u32 && scaled.height == 180u32
+
+        // Exact integer half-up rounding: 19x17 with SAR 53:38 -> (19*53 + 19)/38 = 27x17 (not 26x17).
+        let odd_mov = std.path.join_in(flavor, root, "odd_sar.mov")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=green:s=19x17:r=10:d=0.1",
+            "-vf", "setsar=53/38", "-c:v", "png", odd_mov.clone(),
+        ], odd_mov)?
+        let out_odd = std.path.join_in(flavor, root, "odd_sar.png")
+        assert run_sheet_args(["--in", odd_mov, "--frames", "0", "--gap", "0", "--out", out_odd.clone()]) == 0u8
+        let odd_img = load_rgb_image(out_odd)?
+        assert odd_img.width == 27u32 && odd_img.height == 17u32
+
+        // Square-pixel (1:1, 0:1, N/A) and extreme/overflowing SAR filtergraphs stay unscaled.
+        let tv_vf = "scale=in_range=tv:out_range=pc,$SHEET_SRGB_PNG_TAG"
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=1:1\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=0:1\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=N/A\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=64:45\n").contains("scale=w=1024:h=576:")
+        assert sheet_parse_video_color_filter("width=19\nheight=17\npix_fmt=rgb24\nsample_aspect_ratio=53:38\n").contains("scale=w=27:h=17,setsar=1")
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=64:45\nrotation=90\n").contains("scale=w=576:h=1024:")
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=1000:1\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=100\nheight=100\npix_fmt=yuv420p\nsample_aspect_ratio=18446744073709551615:1\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=0\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=64:45\n") == tv_vf
+        assert sheet_parse_video_color_filter("width=720\nheight=576\npix_fmt=yuv420p\nsample_aspect_ratio=64:45\nrotation=-90\n").contains("scale=w=576:h=1024:")
+        assert sheet_sar_display_size(19u64, 17u64, 53u64, 38u64, false) == .Some((27u64, 17u64))
+        assert sheet_sar_display_size(17u64, 19u64, 38u64, 53u64, false) == .Some((17u64, 27u64))
+        assert sheet_sar_display_size(100u64, 100u64, 0xFFFF_FFFF_FFFF_FFFFu64, 1u64, false) == .None
+        assert sheet_sar_display_size(100u64, 100u64, 1u64, 1000u64, false) == .None
+    }
+}
+
+test "sheet.guards: sheet labels VFR video with actual PTS (#1122)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1122")
+        let root = "target/sh-1122-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1 s at 30 fps (f0..f29) followed by 3 s at 10 fps (f30..f59).
+        let vfr_mp4 = std.path.join_in(flavor, root, "vfr.mp4")
+        let vfr_mkv = std.path.join_in(flavor, root, "vfr.mkv")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=16x16:r=30:d=1",
+            "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=10:d=3",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]", "-map", "[v]",
+            "-fps_mode", "vfr", "-c:v", "libx264", "-pix_fmt", "yuv420p", vfr_mp4.clone(),
+        ], vfr_mp4)?
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-i", vfr_mp4.clone(), "-c", "copy", vfr_mkv.clone(),
+        ], vfr_mkv)?
+
+        let out_mp4 = std.path.join_in(flavor, root, "vfr_mp4.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", vfr_mp4.clone(), "--frames", "0,12,30,35,40", "--out", out_mp4, "--json"]) == 0u8
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt.contains("\"f0 0.00s\"")
+        assert txt.contains("\"f12 0.40s\"")
+        assert txt.contains("\"f30 1.00s\"")
+        assert txt.contains("\"f35 1.50s\"")
+        assert txt.contains("\"f40 2.00s\"")
+
+        let out_every = std.path.join_in(flavor, root, "vfr_every.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", vfr_mp4, "--every", "12", "--out", out_every, "--json"]) == 0u8
+        let txt_every = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt_every.contains("\"f12 0.40s\"")
+        assert txt_every.contains("\"f36 1.60s\"")
+
+        // MKV omits nb_frames and can report equal r_frame_rate/avg_frame_rate on VFR.
+        let out_mkv = std.path.join_in(flavor, root, "vfr_mkv.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", vfr_mkv, "--frames", "12,35", "--out", out_mkv, "--json"]) == 0u8
+        let txt_mkv = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt_mkv.contains("\"f12 0.40s\"")
+        assert txt_mkv.contains("\"f35 1.50s\"")
+    }
+}
+
+test "sheet.guards: sheet labels equal-header-rate 30/1 VFR MP4 with actual PTS (#1122-eq)" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("sh-1122-eq")
+        let root = "target/sh-1122-eq-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 120@30 (4s) + 30@10 (3s) + 120@60 (2s) + 60@30 (2s) = 330 frames in 11s:
+        // ffprobe reports both r_frame_rate=30/1 and avg_frame_rate=30/1 with start_pts=0.
+        let eq = std.path.join_in(flavor, root, "eq_vfr.mp4")
+        sheet_run_ffmpeg([
+            "-nostdin", "-y", "-loglevel", "error",
+            "-f", "lavfi", "-i", "color=c=red:s=16x16:r=30:d=4",
+            "-f", "lavfi", "-i", "color=c=green:s=16x16:r=10:d=3",
+            "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=60:d=2",
+            "-f", "lavfi", "-i", "color=c=yellow:s=16x16:r=30:d=2",
+            "-filter_complex", "[0:v][1:v][2:v][3:v]concat=n=4:v=1:a=0,settb=1/90000[v]",
+            "-map", "[v]", "-fps_mode", "vfr", "-video_track_timescale", "90000",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", eq.clone(),
+        ], eq)?
+        let .Some((meta, _)) = sheet_run_ffprobe([
+            "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=r_frame_rate,avg_frame_rate,nb_frames,start_pts",
+            "-of", "default=noprint_wrappers=1", "-i", eq.clone(),
+        ]) else { assert false; return }
+        assert meta.contains("r_frame_rate=30/1") && meta.contains("avg_frame_rate=30/1")
+        assert meta.contains("nb_frames=330") && meta.contains("start_pts=0")
+
+        let out = std.path.join_in(flavor, root, "eq.png")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_sheet_args(["--in", eq, "--frames", "0,120,150,270", "--out", out, "--json"]) == 0u8
+        let txt = std.sys.Stdio.Capture.stdout_text() ?? ""
+        assert txt.contains("\"f0 0.00s\"")
+        assert txt.contains("\"f120 4.00s\"")
+        assert txt.contains("\"f150 7.00s\"")
+        assert txt.contains("\"f270 9.00s\"")
+    }
+}
+
+test "sheet.guards: frame PTS parser ignores trailing CSV side-data column (#1122-sei)" {
+    let raw = "0,H.26[45] User Data Unregistered SEI message\n7200,H.26[45] User Data Unregistered SEI message\n7300,\n7400\n"
+    let pts = cli_1122_parse_frame_pts(raw)
+    assert pts.len() == 4u64
+    assert pts == [0i64, 7200i64, 7300i64, 7400i64]
+
+    let .Some(ppts) = cli_1122_parse_packet_pts("100,___,side\n0,K__,side\n") else {
+        assert false; return
+    }
+    assert ppts.len() == 2u64
+    assert ppts == [0i64, 100i64]
+}

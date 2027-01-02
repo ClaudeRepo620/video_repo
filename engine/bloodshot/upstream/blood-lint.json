@@ -1,0 +1,8 @@
+{
+  "lexicon": true,
+  "allow": [],
+  "affine": [
+    "bloodshot.Coupled",
+    "bloodshot.Hooked"
+  ]
+}

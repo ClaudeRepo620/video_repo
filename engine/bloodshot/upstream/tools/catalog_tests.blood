@@ -1,0 +1,345 @@
+/// Unit tests for `tools/catalog.blood`.
+namespace tools.catalog
+
+test "tools.catalog: short truncates by code points, words splits camelCase and sh_quote escapes" {
+    assert short("hello world", 11) == "hello world"
+    assert short("alpha beta gamma", 12) == "alpha beta…"
+    assert short("a² ± b² = c²", 8) == "a² ±…"
+    assert short("abcdefghij", 5) == "abcd…"
+    assert words("sRGB") == ["s", "rgb"]
+    assert words("aBCd") == ["a", "bcd"]
+    assert words("CameraRig.push_in") == ["camera", "rig", "push", "in"]
+    assert sh_quote("") == "''" && sh_quote("plain") == "plain" && sh_quote("a'b") == "'a'\"'\"'b'"
+    assert raw_json_array("[[1,2],\"x]\"] trailing") == .Some("[[1,2],\"x]\"]")
+}
+
+test "tools.catalog: declarations, enum variants, authoring filter and doc calls" {
+    let idx = Index { entries: [], by_name: Map.new(), films: Map.new() }
+    let src =
+        "/// Module doc (tag 7).\n/// `foo.bar(1)`\n///     let x = bloodshot.demo.Mode.run()\nnamespace bloodshot.demo\npriv struct Hidden { x: u64 }\n/// Public kind.\npub enum Mode {\n    /// Fast path.\n    Fast,\n    Slow { ms: u64 },\n}\npub enum DemoError { Bad }\npub struct Box { w: u64, h: u64 }\npub fn Mode.run() -> u64 needs { S } { 1 }\npub fn bench_skip() {}\npub const LIMIT: u64 = 4\nconst PRIVATE_CONST: u64 = 1\n"
+    collect_declarations(mut idx, "src/core/demo.blood", src)
+    assert get_idx(idx, "bloodshot.demo.Hidden").is_none() && get_idx(idx, "bloodshot.demo.bench_skip").is_none()
+    assert get_idx(idx, "bloodshot.demo.PRIVATE_CONST").is_none() && get_idx(idx, "bloodshot.demo.LIMIT").is_some()
+    let mi = get_idx(idx, "bloodshot.demo.Mode") ?? 999
+    assert idx.entries[mi].variants == .Some(["Fast", "Slow"])
+    assert get_idx(idx, "bloodshot.demo.Mode.Fast").is_some() && get_idx(idx, "bloodshot.demo.DemoError.Bad").is_none()
+    let bi = get_idx(idx, "bloodshot.demo.Box") ?? 999
+    assert idx.entries[bi].signature == .Some("pub struct Box { w: u64, h: u64 }")
+    let ri = get_idx(idx, "bloodshot.demo.Mode.run") ?? 999
+    assert idx.entries[ri].signature == .Some("pub fn Mode.run() -> u64 needs { S }")
+    let snips: Vec<(str, Example)> = []
+    collect_doc_calls("src/core/demo.blood", src, mut snips)
+    assert snips.len() == 2 && snips[0].0 == "foo.bar" && snips[1].0 == "bloodshot.demo.Mode.run"
+}
+
+test "tools.catalog: fuzzy matching handles typos and short transpositions" {
+    let vocab: Set<str> = Set.new()
+    for w in ["gaussian", "blur", "shadow", "color", "corner"] { let _ = vocab.insert(w.clone()) }
+    let sorted = vocab.items(); sorted.sort()
+    assert close_matches("gausian", sorted.view_of(), vocab) == ["gaussian"]
+    assert has_str(close_matches("blru", sorted.view_of(), vocab).view_of(), "blur")
+    assert normalize("blurs", vocab) == "blur" && normalize("blurred", vocab) == "blurred"
+}
+
+test "tools.catalog: parse_args handles flags, overflow, separator and errors" {
+    let a = parse_args(["--json", "--limit=+5", "blur"]) catch {
+        Refused { .. } => Args { query: "", json: false, limit: .None, help: false }
+    }
+    assert a.json && a.limit == .Some(5) && a.query == "blur"
+    let big = parse_args(["--limit", "999999999999999999999"]) catch {
+        Refused { .. } => Args { query: "", json: false, limit: .None, help: false }
+    }
+    assert big.limit == .Some(std.i64.MAX.to_u64())
+    let sep = parse_args(["--", "--foo"]) catch { Refused { .. } => Args { query: "", json: false, limit: .None, help: false } }
+    assert sep.query == "--foo"
+    assert try { let _ = parse_args(["--limit", "0"])?; false } catch { Refused { detail } => detail == "--limit must be positive" }
+    assert try {
+        let _ = parse_args(["--limit", "--json"])?; false
+    } catch {
+        Refused { detail } => detail == "argument --limit: expected one argument"
+    }
+    assert try {
+        let _ = parse_args(["--foo", "bar", "--baz"])?; false
+    } catch {
+        Refused { detail } => detail == "unrecognized arguments: --foo --baz"
+    }
+}
+
+test "tools.catalog: hermetic checkout indexes declarations, commands, recipes and film call sites" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("catalog-test")
+        let root = "target/catalog-test-$pid-$nonce"
+        std.sys.Fs.make_dir_all("$root/src/stage/text")?
+        std.sys.Fs.make_dir_all("$root/src/stage")?
+        std.sys.Fs.make_dir_all("$root/src/examples/studies")?
+        std.sys.Fs.make_dir_all("$root/scripts")?
+        std.sys.Fs.make_dir_all("$root/src/project/cli")?
+        std.sys.Fs.make_dir_all("$root/src/project/schema")?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.write_text("$root/src/package.blood",
+            "include: [\"src/stage/text/*.blood\", \"src/stage/*.blood\", \"src/examples/studies/*.blood\"]\n")?
+        std.sys.write_text("$root/src/stage/text/reveal.blood",
+            "/// Text tools.\nnamespace bloodshot\npub struct TypeBox { w: f32 }\npub fn TypeBox.measure() -> TypeBox { TypeBox { w: 1.0 } }\npub enum TextReveal { Fade }\n")?
+        std.sys.write_text("$root/src/stage/frame.blood",
+            "/// Stage tools.\nnamespace bloodshot\npub struct Stage {}\npub fn Stage.text() {}\n")?
+        std.sys.write_text("$root/src/examples/studies/demo.blood",
+            "fn draw(s: bloodshot.Stage) {\n    let tb = bloodshot.TypeBox.measure()\n    s.text()\n}\n")?
+        std.sys.write_text("$root/scripts/bloodshot",
+            "  frame)\n  ./scripts/bloodshot frame <film>  Render one frame\n  project)\n  ./scripts/bloodshot project --help  Edit a project\n")?
+        std.sys.write_text("$root/src/project/cli/dispatch.blood",
+            "  (\"apply\", \"Apply ops\"),\n  (\"schema\", \"Print schema\"),\n")?
+        for m in ["schema_core", "schema_planners", "schema_effects"] {
+            std.sys.write_text("$root/src/project/schema/$m.blood", "")?
+        }
+        let (code, out, err) = run_in(root, ["animate text"], .Some("{\"ok\":true,\"version\":1}"))?
+        assert code == 0 && err.len() == 0 && out.contains("Animate text") && out.contains("TypeBox.measure → TextReveal → Stage.text")
+        assert out.contains("src/examples/studies/demo.blood:2")
+        let (ec, eo, ee) = run_in(root, ["--json", "--limit", "0"], .Some("{\"ok\":true}"))?
+        assert ec == 2 && ee.len() == 0 && eo == "{\"ok\": false, \"message\": \"--limit must be positive\"}\n"
+        let (nc, no, _) = run_in(root, ["the and of"], .Some("{\"ok\":true}"))?
+        assert nc == 0 && no == "No matching bloodshot entries.\n"
+    }
+}
+test "tools.catalog: indexes bloodshot API and commands in this checkout" {
+    provide { std.sys.SystemFs } {
+        let idx = build_catalog(".", .None)?
+        assert get_idx(idx, "bloodshot.Stage.surface").is_some()
+        assert get_idx(idx, "bloodshot.TypeBox.measure").is_some()
+        assert get_idx(idx, "bloodshot.write_wav_i24").is_some()
+        assert get_idx(idx, "bloodshot.FilmParams.apply_cli_overrides").is_some()
+        assert get_idx(idx, "bloodshot frame").is_some()
+        assert get_idx(idx, "bloodshot project init").is_some()
+        let .Some(ai) = get_idx(idx, "Animate text") else { assert false; return }
+        assert idx.entries[ai].steps == .Some(["bloodshot.TypeBox.measure", "bloodshot.TextReveal", "bloodshot.Stage.text"])
+        for e in idx.entries { assert !e.name.starts_with("motion.") }
+        let rows = search(idx, "Stage.surface")
+        assert rows.len() > 0 && idx.entries[rows[0]].name == "bloodshot.Stage.surface"
+        for (q, want) in [
+            ("transparent_shadows", "bloodshot.Material3D.transparent_shadows"),
+            ("wetness_mesh_uv", "bloodshot.Material3D.wetness_mesh_uv"),
+            ("split_glass", "bloodshot.Trace3D.split_glass"),
+            ("ao_strength", "bloodshot.Weathering.ao_strength"),
+            ("cast_shadow", "bloodshot.AreaLight.cast_shadow"),
+        ] {
+            assert get_idx(idx, want).is_some()
+            let hits = search(idx, q)
+            assert hits.len() > 0 && std.slice.any(hits.view_of()) { i => idx.entries[i].name == want }
+        }
+        let .Some(tsi) = get_idx(idx, "bloodshot.Material3D.transparent_shadows") else { assert false; return }
+        assert idx.entries[tsi].kind == "field" && idx.entries[tsi].summary.contains("shadow rays")
+    }
+}
+
+test "tools.catalog: indexes pub struct fields with docstrings and skips priv fields" {
+    let idx = Index { entries: [], by_name: Map.new(), films: Map.new() }
+    let src =
+        "namespace bloodshot.demo\n/// A surface.\npub struct Surf {\n    /// Let shadows pass.\n    @std.Json(omit_empty)\n    pub clear_shadow: bool = false\n    pub tint: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 },\n    priv secret: u32 = 0u32\n}\npub struct Pair { pub a: f32, pub b: f32 }\npub struct SurfError { pub code: u32 }\n"
+    collect_declarations(mut idx, "src/core/surf.blood", src)
+    let .Some(ci) = get_idx(idx, "bloodshot.demo.Surf.clear_shadow") else { assert false; return }
+    assert idx.entries[ci].kind == "field"
+    assert idx.entries[ci].source == "src/core/surf.blood:6"
+    assert idx.entries[ci].signature == .Some("pub clear_shadow: bool = false")
+    assert idx.entries[ci].summary == "Let shadows pass."
+    let .Some(ti) = get_idx(idx, "bloodshot.demo.Surf.tint") else { assert false; return }
+    assert idx.entries[ti].signature == .Some("pub tint: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }")
+    assert idx.entries[ti].summary == ""
+    assert get_idx(idx, "bloodshot.demo.Surf.secret").is_none()
+    assert get_idx(idx, "bloodshot.demo.Pair.a").is_some() && get_idx(idx, "bloodshot.demo.Pair.b").is_some()
+    assert get_idx(idx, "bloodshot.demo.SurfError.code").is_none()
+}
+
+test "tools.catalog: wrapper wiring and rename-sensitive constants" {
+    provide { std.sys.SystemFs } {
+        let runner = std.sys.Fs.read_text("src/project/render/runner.blood")?
+        assert runner.contains("\"BLOODSHOT_WRAPPER\"")
+        assert !runner.contains("\"scripts/bloodshot\"")
+        assert !runner.contains("\"scripts/motion\"")
+        let env_sh = std.sys.Fs.read_text("scripts/lib/env.sh")?
+        assert env_sh.contains("BLOODSHOT_WRAPPER=\"$$ROOT/scripts/bloodshot\"")
+        assert !env_sh.contains("scripts/motion")
+        assert std.sys.Fs.stat("scripts/bloodshot")?.kind is .File
+
+        let take = std.sys.Fs.read_text("tools/transport/take.blood")?
+        assert take.contains("bloodshot.$${film}.$${film}_scene()")
+        assert !take.contains("motion.$${film}")
+    }
+}
+
+test "tools.catalog: example_film_name ignores nested multi-file film subdirectories" {
+    assert example_film_name("src/examples/studies/demo.blood") == .Some("demo")
+    assert example_film_name("src/examples/studies/demo/main.blood") == .Some("demo")
+    assert example_film_name("src/examples/studies/demo/helper.blood") == .None
+    assert example_film_name("src/examples/studies/demo/props/lamp.blood") == .None
+    assert example_film_name("src/examples/studies/demo/props/main.blood") == .None
+    assert example_film_name("src/examples/studies/demo/props/detail/bulb.blood") == .None
+}
+
+priv fn has_balanced_delimiters(s: str) -> bool {
+    let paren: u64 = 0; let bracket: u64 = 0; let brace: u64 = 0; let angle: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let next: u8 = if i + 1 < s.len() { s.byte(i + 1) } else { 0 }
+        if b == '/' && next == '/' {
+            i = std.text.skip_bytes(s, i + 2) { c => c != '\n' }
+            continue
+        }
+        if b == '/' && next == '*' {
+            let j = i + 2; let depth: u64 = 1
+            while j < s.len() && depth > 0 {
+                if s.matches_at(j, "/*") { depth += 1; j += 2 }
+                else if s.matches_at(j, "*/") { depth -= 1; j += 2 }
+                else { j += 1 }
+            }
+            if depth > 0 { return false }
+            i = j; continue
+        }
+        if b == '"' {
+            let j = i + 1; let closed = false
+            while j < s.len() {
+                if s.byte(j) == '\\' && j + 1 < s.len() { j += 2; continue }
+                if s.byte(j) == '"' { j += 1; closed = true; break }
+                j += 1
+            }
+            if !closed { return false }
+            i = j; continue
+        }
+        if b == '\'' {
+            let j = i + 1
+            if j < s.len() && s.byte(j) == '\\' {
+                j += 2
+                while j < s.len() && s.byte(j) != '\'' && s.byte(j) != '\n' && j - i <= 12 { j += 1 }
+            } else if j < s.len() && s.byte(j) != '\'' && s.byte(j) != '\n' {
+                j += 1
+                while j < s.len() && (s.byte(j) & 0xC0) == 0x80 { j += 1 }
+            }
+            if j < s.len() && s.byte(j) == '\'' { i = j + 1; continue }
+        }
+        if (b == '-' || b == '=') && next == '>' { i += 2; continue }
+        if b == '(' { paren += 1 }
+        else if b == ')' { if paren == 0 { return false }; paren -= 1 }
+        else if b == '[' { bracket += 1 }
+        else if b == ']' { if bracket == 0 { return false }; bracket -= 1 }
+        else if b == '{' { brace += 1 }
+        else if b == '}' { if brace == 0 { return false }; brace -= 1 }
+        else if b == '<' {
+            if next == '=' || next == '<' { i += 2; continue }
+            if i > 0 && is_word(s.byte(i - 1)) && next != ' ' && next != '\t' { angle += 1 }
+        } else if b == '>' {
+            if angle > 0 { angle -= 1 }
+            else if next == '=' || next == '>' { i += 2; continue }
+            else if i == 0 || !is_space(s.byte(i - 1)) { return false }
+        }
+        i += 1
+    }
+    paren == 0 && bracket == 0 && brace == 0 && angle == 0
+}
+
+test "tools.catalog: preserves signatures with default struct literals, generics, literals and comments" {
+    let idx = Index { entries: [], by_name: Map.new(), films: Map.new() }
+    let big_vals = std.text.join([
+        "1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011,",
+        "1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 1023,",
+        "1024, 1025, 1026, 1027, 1028, 1029, 1030, 1031, 1032, 1033, 1034, 1035,",
+        "1036, 1037, 1038, 1039, 1040, 1041, 1042, 1043, 1044, 1045, 1046, 1047,",
+        "1048, 1049, 1050, 1051, 1052, 1053, 1054, 1055, 1056, 1057, 1058, 1059",
+    ], "\n    ")
+    let src = std.text.join([
+        "namespace bloodshot.demo",
+        "pub fn eval(x: i32, opts: Bar = Bar { a: 1, b: Inner { c: 2 } }) -> Result<i32, str> needs { S } fails { E } { x }",
+        "pub fn multi(",
+        "    tag: str = \"a { b, c } // not comment /* ok */\", // trailing { (",
+        "    ch: u8 = '{', /* block { , */",
+        "    mask: u32 = 1 << 4,",
+        "    shift: u32 = 8 >> 1,",
+        "    ok: bool = 1 <= 2 && 3 >= 2,",
+        "    cb: fn(i32, i32) -> i32,",
+        "    style: Style = Style {},",
+        ") -> Option<Vec<u32>> fails { E } {",
+        "    .None",
+        "}",
+        "pub fn pair<A, B: Bound<A>>(m: Map<A, Result<Vec<B>, str>> = Map.new()) -> Option<Vec<B>> { .None }",
+        "pub struct Bag {",
+        "    pub pins: Map<str, u64>",
+        "    pub nested: Map<str, Result<Vec<u8>, str>> = Map.new(),",
+        "    pub lanes: simd<f32, 4>",
+        "    pub tight:Vec<u32>=[]",
+        "    pub url: str = \"https://example.com/a,b{c}\"",
+        "    pub sep: u8 = ','",
+        "    pub cb: fn(i32, i32) -> Result<i32, str>",
+        "    pub cfg: Bar = Bar {",
+        "        a: 1,",
+        "        b: 2,",
+        "    }",
+        "}",
+        "pub struct Inline { pub m: Map<str, u32>, pub b: Bar = Bar {} } // note",
+        "pub enum Shape {",
+        "    Plane { normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }, hit: Hit = Hit {} }",
+        "    Call(fn(i32) -> i32)",
+        "    Empty",
+        "}",
+        "pub type Rate = u32 where self >= 1 && self <= 240",
+        "pub type Alias = Map<",
+        "    str,",
+        "    Result<u32, str>",
+        ">",
+        "pub const ORIGIN: str = \"https://example.com/v1\" // trailing",
+        "pub const SMALL: [u8; 2] = [",
+        "    1,",
+        "    2,",
+        "]",
+        "pub const BIG: [u16; 60] = [",
+        "    $big_vals",
+        "]",
+        "pub const SHADER: str = \"",
+        "inline float f(float x) { return x; }",
+        "\"",
+    ], "\n")
+    collect_declarations(mut idx, "src/core/delims.blood", src)
+    assert entry_sig(idx, "bloodshot.demo.eval") ==
+        "pub fn eval(x: i32, opts: Bar = Bar { a: 1, b: Inner { c: 2 } }) -> Result<i32, str> needs { S } fails { E }"
+    assert entry_sig(idx, "bloodshot.demo.multi") ==
+        "pub fn multi(tag: str = \"a { b, c } // not comment /* ok */\", ch: u8 = '{', mask: u32 = 1 << 4, shift: u32 = 8 >> 1, ok: bool = 1 <= 2 && 3 >= 2, cb: fn(i32, i32) -> i32, style: Style = Style {}) -> Option<Vec<u32>> fails { E }"
+    assert entry_sig(idx, "bloodshot.demo.pair") ==
+        "pub fn pair<A, B: Bound<A>>(m: Map<A, Result<Vec<B>, str>> = Map.new()) -> Option<Vec<B>>"
+    assert entry_sig(idx, "bloodshot.demo.Bag.pins") == "pub pins: Map<str, u64>"
+    assert entry_sig(idx, "bloodshot.demo.Bag.nested") == "pub nested: Map<str, Result<Vec<u8>, str>> = Map.new()"
+    assert entry_sig(idx, "bloodshot.demo.Bag.lanes") == "pub lanes: simd<f32, 4>"
+    assert entry_sig(idx, "bloodshot.demo.Bag.tight") == "pub tight:Vec<u32>=[]"
+    assert entry_sig(idx, "bloodshot.demo.Bag.url") == "pub url: str = \"https://example.com/a,b{c}\""
+    assert entry_sig(idx, "bloodshot.demo.Bag.sep") == "pub sep: u8 = ','"
+    assert entry_sig(idx, "bloodshot.demo.Bag.cb") == "pub cb: fn(i32, i32) -> Result<i32, str>"
+    assert entry_sig(idx, "bloodshot.demo.Bag.cfg") == "pub cfg: Bar = Bar { a: 1, b: 2 }"
+    assert entry_sig(idx, "bloodshot.demo.Inline") == "pub struct Inline { pub m: Map<str, u32>, pub b: Bar = Bar {} }"
+    assert entry_sig(idx, "bloodshot.demo.Inline.m") == "pub m: Map<str, u32>"
+    let .Some(si) = get_idx(idx, "bloodshot.demo.Shape") else { assert false; return }
+    assert idx.entries[si].variants == .Some(["Plane", "Call", "Empty"])
+    assert get_idx(idx, "bloodshot.demo.Shape.V3").is_none()
+    assert entry_sig(idx, "bloodshot.demo.Shape.Plane") ==
+        "Plane { normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }, hit: Hit = Hit {} }"
+    assert entry_sig(idx, "bloodshot.demo.Shape.Call") == "Call(fn(i32) -> i32)"
+    assert entry_sig(idx, "bloodshot.demo.Rate") == "pub type Rate = u32 where self >= 1 && self <= 240"
+    assert entry_sig(idx, "bloodshot.demo.Alias") == "pub type Alias = Map<str, Result<u32, str>>"
+    assert entry_sig(idx, "bloodshot.demo.ORIGIN") == "pub const ORIGIN: str = \"https://example.com/v1\""
+    assert entry_sig(idx, "bloodshot.demo.SMALL") == "pub const SMALL: [u8; 2] = [1, 2]"
+    assert entry_sig(idx, "bloodshot.demo.BIG") == "pub const BIG: [u16; 60]"
+    assert entry_sig(idx, "bloodshot.demo.SHADER") == "pub const SHADER: str"
+}
+
+test "tools.catalog: every real src signature has balanced delimiters and closed strings" {
+    provide { std.sys.SystemFs } {
+        let idx = build_catalog(".", .None)?
+        let bad: Vec<str> = []
+        for e in idx.entries {
+            if e.kind == "command" || e.kind == "recipe" || e.kind == "module" { continue }
+            if e.signature is .Some(sig) && !has_balanced_delimiters(sig) {
+                bad.push("${e.kind} ${e.name}: $sig")
+            }
+        }
+        assert bad.len() == 0
+        let .Some(ci) = get_idx(idx, "bloodshot.Collider") else { assert false; return }
+        assert idx.entries[ci].variants == .Some(["Plane", "Sphere", "Box", "Capsule", "Cylinder", "Sdf"])
+        let .Some(fi) = get_idx(idx, "bloodshot.Force") else { assert false; return }
+        assert idx.entries[fi].variants == .Some(["Gravity", "Drag", "Wind", "Buoyancy", "Plane", "Collide"])
+    }
+}

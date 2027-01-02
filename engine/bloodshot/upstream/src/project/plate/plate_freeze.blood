@@ -1,0 +1,254 @@
+/// Seal live stream-plate sources into portable plate.take/1 bundles and freeze CLI dispatch.
+namespace bloodshot
+
+priv fn proj_bi_write_text(path: str, text: str) needs { std.sys.Fs } fails { ProjError } {
+    let payload = std.bytes.Bytes.with_capacity(text.len() + 1u64)
+    payload.push_str(text); payload.push_byte(10u8)
+    try { std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move payload))? } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, path))
+    }
+}
+priv fn proj_bi_sha256_file(path: str) -> str needs { std.sys.Fs } fails { ProjError } {
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, path))
+    }
+    proj_sha256_bytes(data.view_of())
+}
+priv fn proj_bi_json_pretty_ascii(v: PJson) -> str fails { ProjError } {
+    proj_json_dumps(v, ProjJsonOptions { sort_keys: false, ensure_ascii: true, indent: 2, item_sep: ",", key_sep: ": " })?
+}
+priv fn proj_bi_seq_entry(count: i64, origin: i64, manifest_sha: str, layer_name: str) -> PJson {
+    let e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut e, "pattern", PJson.Str("plates/frame_%04d.exr"))
+    pjson_obj_push(mut e, "count", PJson.Int(count))
+    pjson_obj_push(mut e, "frame_origin", PJson.Int(origin))
+    pjson_obj_push(mut e, "manifest", PJson.Str("plates/manifest.json"))
+    pjson_obj_push(mut e, "sha256", PJson.Str(manifest_sha.clone()))
+    if layer_name.len() > 0u64 { pjson_obj_push(mut e, "layer", PJson.Str(layer_name.clone())) }
+    let top: Vec<PJsonEntry> = []
+    pjson_obj_push(mut top, "sequence", PJson.Obj(move e))
+    PJson.Obj(move top)
+}
+
+priv struct ProjBiFreezeRow { name: str, json: PJson }
+
+/// Seal live type:stream_plate sources into portable plate.take/1 bundles from the persistent cache.
+priv fn proj_bi_freeze(doc: PJson, media: [ProjMediaMetadata], out_dir: str, only: [str], allow_dirty: bool) -> PJson
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Host } fails { ProjError } {
+    let order: Vec<u64> = []
+    for i in 0..media.len() { order.push(i) }
+    order.sort_by { a: u64, b: u64 => proj_str_cmp(media[a].id.clone(), media[b].id.clone()) }
+    let live: Vec<ProjBiFreezeRow> = []
+    for oi in 0..order.len() {
+        let info = media[order[oi]]
+        if pjson_has(info.json, "stream_plate") {
+            live.push(ProjBiFreezeRow { name: info.id.clone(), json: pjson_clone(info.json) })
+        }
+    }
+    proj_require(live.len() > 0u64, "media", "project has no live stream-plate sources to freeze")?
+    let selected: Vec<u64> = []
+    if only.len() > 0u64 {
+        let seen = Set.new<str>()
+        for i in 0..only.len() {
+            let name = only[i].clone()
+            let idx: i64 = -1i64
+            for li in 0..live.len() { if live[li].name == name { idx = li.to_i64(); break } }
+            proj_require(idx >= 0i64, "media", "${proj_bw_repr_str(name)} is not a live stream-plate source")?
+            if !seen.contains(name.clone()) {
+                let _ = seen.insert(name); selected.push(idx.to_u64())
+            }
+        }
+    } else {
+        for li in 0..live.len() { selected.push(li) }
+    }
+    let root = try { std.sys.Fs.resolve(out_dir)? } catch { std.sys.IoError { .. } => proj_sv_abs(out_dir) }
+    if proj_sv_stat_follow(root) is .Some(rst) {
+        proj_require(rst.kind is std.sys.FileKind.Dir, "out",
+            "expected a new or empty output directory: $root")?
+        let entries = try { std.sys.Fs.list(root)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, root))
+        }
+        proj_require(entries.len() == 0u64, "out", "expected a new or empty output directory: $root")?
+    }
+    try { std.sys.Fs.make_dir_all(root)? } catch {
+        std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, root))
+    }
+    let size_pj = pjson_get(doc, "size") ?? PJson.Null
+    let rate_pj = pjson_get(doc, "rate") ?? PJson.Null
+    let takes_e: Vec<PJsonEntry> = []
+    for si in 0..selected.len() {
+        let name = live[selected[si]].name.clone()
+        let source = pjson_clone(live[selected[si]].json)
+        let meta = pjson_get(source, "stream_plate") ?? PJson.Null
+        let session = pjson_get_str(meta, "session") ?? ""
+        let r = pjson_get(meta, "render") ?? PJson.Null
+        let origin = pjson_get_i64(source, "frame_origin") ?? 0
+        let count = pjson_get_i64(source, "frames") ?? 0
+        proj_require(count <= PROJ_TK_MAX_FRAMES, "media.$name.frames",
+            "freeze requires an explicit frame count <= $PROJ_TK_MAX_FRAMES")?
+        let info = proj_bi_wire_session_info(session, true, proj_bi_render_camera(r), 30.0)?
+        let (pid0, gen_before) = proj_bi_check_info(info, pjson_clone(meta), session)?
+        let _ = pid0
+        let dirty = pjson_truthy(pjson_get(info, "dirty") ?? PJson.Bool(false))
+        proj_require(allow_dirty || !dirty, "media.$name",
+            "stream-plate session ${proj_bw_repr_str(session)} has unsaved edits; save it or pass --allow-dirty")?
+        let frame_list: Vec<i64> = []
+        let fi0 = 0i64
+        while fi0 < count { frame_list.push(origin + fi0); fi0 += 1 }
+        let frames_copy: Vec<i64> = []
+        for fi in 0..frame_list.len() { frames_copy.push(frame_list[fi]) }
+        let body = proj_bi_make_seq_body(r, move frames_copy)
+        let sixty = 60.0 * count.to_f64()
+        let timeout = if sixty > 300.0 { sixty } else { 300.0 }
+        let rep = proj_bi_wire_render_sequence(session, move body, timeout)?
+        let rep_gen = proj_bi_uint_text(pjson_get(rep, "producer_generation") ?? PJson.Null) ?? ""
+        proj_require(rep_gen == gen_before, "media.$name", "session changed while freezing; retry")?
+        let by_frame = Map.new<i64, str>()
+        let rep_frames = pjson_get(rep, "frames") ?? PJson.Arr([])
+        if rep_frames is .Arr(items) {
+            for ii in 0..items.len() {
+                let f = pjson_get_i64(items[ii], "frame") ?? 0
+                let plate = proj_bi_check_plate(pjson_get(items[ii], "path") ?? PJson.Null, .None)?
+                let _ = by_frame.insert(f, plate)
+            }
+        }
+        for fi in 0..frame_list.len() {
+            proj_require(by_frame.lookup(frame_list[fi]).is_some(), "media.$name",
+                "stream-plate RenderSequence omitted requested frames")?
+        }
+        let take_dir = std.path.join_in(std.path.host_flavor(), root, name)
+        let plates_dir = std.path.join_in(std.path.host_flavor(), take_dir, "plates")
+        try { std.sys.Fs.create_dir_mode(take_dir, 448u32)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, take_dir))
+        }
+        try { std.sys.Fs.create_dir_mode(plates_dir, 448u32)? } catch {
+            std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, plates_dir))
+        }
+        let pattern = "frame_%04d.exr"
+        let digests_e: Vec<PJsonEntry> = []
+        for fi in 0..frame_list.len() {
+            let f = frame_list[fi]
+            let fname = proj_exr_format_frame(pattern, f)?
+            let src_path = by_frame.lookup(f) ?? ""
+            let dst = std.path.join_in(std.path.host_flavor(), plates_dir, fname)
+            let _ = try { std.sys.Fs.copy_file(src_path, dst)? } catch {
+                std.sys.IoError { kind, .. } => fail proj_failed(proj_bw_oserror(kind, src_path))
+            }
+            let digest = proj_bi_sha256_file(dst)?
+            pjson_obj_push(mut digests_e, fname, PJson.Str(digest))
+        }
+        let seq_e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut seq_e, "version", PJson.Int(1))
+        pjson_obj_push(mut seq_e, "pattern", PJson.Str(pattern.clone()))
+        pjson_obj_push(mut seq_e, "range", PJson.Arr([PJson.Int(origin), PJson.Int(origin + count)]))
+        pjson_obj_push(mut seq_e, "frames", PJson.Int(count))
+        pjson_obj_push(mut seq_e, "size", pjson_clone(size_pj))
+        pjson_obj_push(mut seq_e, "rate", pjson_clone(rate_pj))
+        pjson_obj_push(mut seq_e, "sha256", PJson.Obj(move digests_e))
+        let seq_manifest_path = std.path.join_in(std.path.host_flavor(), plates_dir, "manifest.json")
+        let seq_txt = proj_bi_json_pretty_ascii(PJson.Obj(move seq_e))?
+        proj_bi_write_text(seq_manifest_path, seq_txt)?
+        let manifest_sha = proj_bi_sha256_file(seq_manifest_path)?
+        let passes_e: Vec<PJsonEntry> = []
+        let meta_layer_v = pjson_get(meta, "layer") ?? PJson.Null
+        let meta_layer_s = pjson_as_str(meta_layer_v) ?? ""
+        let layer_map = pjson_get(meta, "layers") ?? PJson.Null
+        let primary_role = if pjson_get_bool(r, "film_transparent", false) { "beauty" } else { "plate" }
+        let passes_v = pjson_get(meta, "passes") ?? PJson.Arr([])
+        let is_beauty = passes_v is .Arr(pitems0)
+            && pitems0.len() == 1u64 && pjson_str_eq(pitems0[0], "beauty")
+        if pjson_truthy(pjson_clone(meta_layer_v)) {
+            pjson_obj_push(mut passes_e, primary_role,
+                proj_bi_seq_entry(count, origin, manifest_sha, meta_layer_s))
+        } else if is_beauty {
+            let blv = proj_bi_layer_map_get(pjson_clone(layer_map), "beauty") ?? PJson.Str("")
+            let bls = pjson_as_str(blv) ?? ""
+            pjson_obj_push(mut passes_e, primary_role,
+                proj_bi_seq_entry(count, origin, manifest_sha, bls))
+        } else if passes_v is .Arr(pitems) {
+            for pi in 0..pitems.len() {
+                let role = pjson_as_str(pitems[pi]) ?? ""
+                if role.len() == 0u64 { continue }
+                let lv = proj_bi_layer_map_get(pjson_clone(layer_map), role) ?? PJson.Str("")
+                let ls = pjson_as_str(lv) ?? ""
+                pjson_obj_push(mut passes_e, role, proj_bi_seq_entry(count, origin, manifest_sha, ls))
+            }
+        }
+        let take_e: Vec<PJsonEntry> = []
+        pjson_obj_push(mut take_e, "schema", PJson.Str("plate.take/1"))
+        pjson_obj_push(mut take_e, "size", pjson_clone(size_pj))
+        pjson_obj_push(mut take_e, "rate", pjson_clone(rate_pj))
+        pjson_obj_push(mut take_e, "available", PJson.Arr([PJson.Int(origin), PJson.Int(origin + count)]))
+        pjson_obj_push(mut take_e, "frame_origin", PJson.Int(origin))
+        pjson_obj_push(mut take_e, "passes", PJson.Obj(move passes_e))
+        let take_path = std.path.join_in(std.path.host_flavor(), take_dir, "take.json")
+        proj_bi_write_text(take_path.clone(), proj_bi_json_pretty_ascii(PJson.Obj(move take_e))?)?
+        let _ = proj_tk_validate_take(take_path)?
+        let re: Vec<PJsonEntry> = []
+        pjson_obj_push(mut re, "take", PJson.Str(take_path.clone()))
+        pjson_obj_push(mut re, "frames", PJson.Int(count))
+        pjson_obj_push(mut re, "available", PJson.Arr([PJson.Int(origin), PJson.Int(origin + count)]))
+        pjson_obj_push(mut re, "rendered", pjson_get(rep, "rendered_count") ?? PJson.Int(0))
+        pjson_obj_push(mut re, "cached", pjson_get(rep, "cached_count") ?? PJson.Int(0))
+        pjson_obj_push(mut re, "sequence_digest", pjson_get(rep, "sequence_digest") ?? PJson.Null)
+        pjson_obj_push(mut re, "manifest_sha256", PJson.Str(manifest_sha))
+        pjson_obj_push(mut takes_e, name, PJson.Obj(move re))
+    }
+    let out_e: Vec<PJsonEntry> = []
+    pjson_obj_push(mut out_e, "out", PJson.Str(root))
+    pjson_obj_push(mut out_e, "takes", PJson.Obj(move takes_e))
+    PJson.Obj(move out_e)
+}
+
+priv fn proj_dispatch_freeze(args: [str]) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Host } fails { ProjError } {
+    let start: u64 = if args.len() > 0u64 && args[0] == "freeze" { 1u64 } else { 0u64 }
+    let pos: Vec<str> = []
+    let out_arg: Option<str> = .None
+    let media_arg: Option<Vec<str>> = .None
+    let allow_dirty = false
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" { i += 1u64; continue }
+        else if a == "-o" || a == "--out" || a.starts_with("--out=") || a.starts_with("-o=") {
+            let flag = if a == "-o" || a.starts_with("-o=") { "-o" } else { "--out" }
+            out_arg = .Some(proj_take_flag_val(args, mut i, flag)?)
+        }
+        else if a == "--allow-dirty" { allow_dirty = true }
+        else if a == "--media" || a.starts_with("--media=") {
+            let ids: Vec<str> = []
+            if a.starts_with("--media=") {
+                let one = a[8u64..a.len()].clone()
+                if one.len() == 0u64 { fail project_usage("argument --media: expected at least one value") }
+                ids.push(one)
+            } else {
+                let got = false
+                while i + 1u64 < args.len() {
+                    let nxt = args[i + 1u64]
+                    if nxt.starts_with("-") { break }
+                    i += 1u64; ids.push(nxt.clone()); got = true
+                }
+                if !got { fail project_usage("argument --media: expected at least one value") }
+            }
+            media_arg = .Some(move ids)
+        }
+        else if a == "--" {
+            i += 1u64
+            while i < args.len() { pos.push(args[i].clone()); i += 1u64 }
+            break
+        }
+        else if a.starts_with("-") && a.len() > 1u64 { fail project_usage("unrecognized argument: $a") }
+        else { pos.push(a.clone()) }
+        i += 1u64
+    }
+    if pos.len() != 1u64 { fail project_usage("freeze requires exactly one project path") }
+    let .Some(out_s) = out_arg else { fail project_usage("the following arguments are required: -o/--out") }
+    let path = std.sys.Fs.resolve(pos[0].clone()) ?? pos[0].clone()
+    let base = std.path.parent_in(std.path.host_flavor(), path) ?? "."
+    let doc = proj_read_json_file(path)?
+    let val = proj_validate_doc(pjson_clone(doc), base, false)?
+    let only: Vec<str> = match media_arg { .Some(v) => v, .None => [] }
+    let res = proj_bi_freeze(pjson_clone(doc), val.media.view_of(), out_s, only.view_of(), allow_dirty)?
+    proj_json_encode(proj_wrap_ok(pjson_obj_entries(res)))?
+}

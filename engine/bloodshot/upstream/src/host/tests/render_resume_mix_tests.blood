@@ -1,0 +1,676 @@
+/// Hermetic tests ensuring plain `--stills`/`--still` and `--resume` cannot mix unstamped
+/// outputs under a valid `.resume.json` or `meta.json` stamp.
+namespace bloodshot
+
+test "bloodshot.capture: mixing plain --stills or --still with --stills --resume fails closed" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-mix-stills")
+        let root = "target/resume-mix-stills-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 1. Resume -> plain -> resume: plain --stills invalidates .resume.json and the
+        //    subsequent --resume fails closed before drawing without rewriting files.
+        let batch = "$root/batch"
+        let (rc0, _, err0) = invoke_param_resume_cli(
+            ["--stills", batch.clone(), "--at", "f0,f1", "--set", "key_x=4", "--resume", "--json"],
+            0,
+        )?
+        assert rc0 == 0u8 && err0.is_empty()
+        assert std.sys.Fs.exists("$batch/.resume.json")?
+        let f0_pos = std.sys.Fs.read("$batch/f0.png")?
+        let f1_pos = std.sys.Fs.read("$batch/f1.png")?
+
+        // An invalid plain --stills invocation fails before removing .resume.json.
+        let (rc_bad_arg, _, _) = invoke_param_resume_cli(
+            ["--stills", batch.clone(), "--at", "f999", "--set", "key_x=-4"],
+            999,
+        )?
+        assert rc_bad_arg == 1u8
+        assert std.sys.Fs.exists("$batch/.resume.json")?
+
+        let (rc1, _, err1) = invoke_param_resume_cli(
+            ["--stills", batch.clone(), "--at", "f0", "--set", "key_x=-4"],
+            0,
+        )?
+        assert rc1 == 0u8 && err1.is_empty()
+        assert !std.sys.Fs.exists("$batch/.resume.json")?
+        let f0_neg = std.sys.Fs.read("$batch/f0.png")?
+        assert f0_neg != f0_pos
+        assert std.sys.Fs.read("$batch/f1.png")? == f1_pos
+
+        let (rc2, _, err2) = invoke_param_resume_cli(
+            ["--stills", batch.clone(), "--at", "f0,f1", "--set", "key_x=4", "--resume", "--json"],
+            999,
+        )?
+        assert rc2 == 1u8
+        assert err2.contains("unstamped still") && err2.contains("f0.png") && err2.contains(".resume.json")
+        assert !std.sys.Fs.exists("$batch/.resume.json")?
+        assert std.sys.Fs.read("$batch/f0.png")? == f0_neg
+        assert std.sys.Fs.read("$batch/f1.png")? == f1_pos
+
+        // 2. Plain -> resume: plain --stills leaves no .resume.json; --resume refuses to adopt f0.png.
+        let fresh = "$root/fresh"
+        let (rc_p0, _, err_p0) = invoke_param_resume_cli(
+            ["--stills", fresh.clone(), "--at", "f0", "--set", "key_x=-4"],
+            0,
+        )?
+        assert rc_p0 == 0u8 && err_p0.is_empty()
+        assert !std.sys.Fs.exists("$fresh/.resume.json")?
+        let fresh_f0 = std.sys.Fs.read("$fresh/f0.png")?
+
+        let (rc_p1, _, err_p1) = invoke_param_resume_cli(
+            ["--stills", fresh.clone(), "--at", "f0,f1", "--set", "key_x=4", "--resume", "--json"],
+            999,
+        )?
+        assert rc_p1 == 1u8
+        assert err_p1.contains("unstamped still") && err_p1.contains("f0.png") && err_p1.contains(".resume.json")
+        assert !std.sys.Fs.exists("$fresh/.resume.json")?
+        assert std.sys.Fs.read("$fresh/f0.png")? == fresh_f0
+        assert !std.sys.Fs.exists("$fresh/f1.png")?
+
+        // 3. Disjoint subset: requesting only f1 still rejects unstamped f0.png before stamping.
+        let (rc_sub, _, err_sub) = invoke_param_resume_cli(
+            ["--stills", fresh.clone(), "--at", "f1", "--set", "key_x=4", "--resume", "--json"],
+            999,
+        )?
+        assert rc_sub == 1u8
+        assert err_sub.contains("unstamped still") && err_sub.contains("f0.png")
+        assert !std.sys.Fs.exists("$fresh/.resume.json")?
+        assert std.sys.Fs.read("$fresh/f0.png")? == fresh_f0
+        assert !std.sys.Fs.exists("$fresh/f1.png")?
+
+        // 4. Unrelated files without .resume.json do not block --stills --resume.
+        let mixed = "$root/unrelated"
+        std.sys.Fs.make_dir_all(mixed)?
+        std.sys.Fs.write("$mixed/notes.txt", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("$mixed/reference.png", std.bytes.of_str("ref"))?
+        std.sys.Fs.write("$mixed/f.png", std.bytes.of_str("no-digits"))?
+        std.sys.Fs.write("$mixed/f0_ref.png", std.bytes.of_str("suffix"))?
+        std.sys.Fs.write("$mixed/f0.png.tmp", std.bytes.of_str("partial"))?
+        let (rc_ok, _, err_ok) = invoke_param_resume_cli(
+            ["--stills", mixed.clone(), "--at", "f0", "--set", "key_x=4", "--resume"],
+            0,
+        )?
+        assert rc_ok == 0u8 && err_ok.is_empty()
+        assert std.sys.Fs.exists("$mixed/.resume.json")?
+        assert std.sys.Fs.exists("$mixed/f0.png")?
+        assert std.sys.Fs.read_text("$mixed/notes.txt")? == "keep"
+
+        // 5. --still invalidates sibling .resume.json only when writing a still frame filename.
+        let (rc_other, _, err_other) = invoke_param_resume_cli(
+            ["--still", "$mixed/other.png", "--at", "f0", "--set", "key_x=-4"],
+            0,
+        )?
+        assert rc_other == 0u8 && err_other.is_empty()
+        assert std.sys.Fs.exists("$mixed/.resume.json")?
+
+        let (rc_still_bad, _, _) = invoke_param_resume_cli(
+            ["--still", "$mixed/f0.png", "--at", "f999", "--match-render", "--set", "key_x=-4"],
+            999,
+        )?
+        assert rc_still_bad == 1u8
+        assert std.sys.Fs.exists("$mixed/.resume.json")?
+
+        let (rc_still, _, err_still) = invoke_param_resume_cli(
+            ["--still", "$mixed/f0.png", "--at", "f0", "--set", "key_x=-4"],
+            0,
+        )?
+        assert rc_still == 0u8 && err_still.is_empty()
+        assert !std.sys.Fs.exists("$mixed/.resume.json")?
+        let (rc_after_still, _, err_after_still) = invoke_param_resume_cli(
+            ["--stills", mixed.clone(), "--at", "f0", "--set", "key_x=4", "--resume"],
+            999,
+        )?
+        assert rc_after_still == 1u8 && err_after_still.contains("unstamped still")
+        assert !std.sys.Fs.exists("$mixed/.resume.json")?
+
+        // 6. Unstamped --negative EXR without .resume.json fails closed without deleting it.
+        let neg = "$root/neg"
+        std.sys.Fs.make_dir_all(neg)?
+        let exr_bytes: Vec<u8> = [0x76u8, 0x2fu8, 0x31u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        std.sys.Fs.write("$neg/f0.exr", exr_bytes)?
+        let (rc_neg, _, err_neg) = invoke_param_resume_cli(
+            ["--stills", neg.clone(), "--at", "f0", "--negative", "--resume"],
+            999,
+        )?
+        assert rc_neg == 1u8
+        assert err_neg.contains("unstamped still") && err_neg.contains("f0.exr") && err_neg.contains(".resume.json")
+        assert !std.sys.Fs.exists("$neg/.resume.json")?
+        assert std.sys.Fs.read("$neg/f0.exr")? == exr_bytes
+    }
+}
+
+test "bloodshot.capture: --render --resume rejects unstamped staged frames without meta.json" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-mix-render")
+        let root = "target/resume-mix-render-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let staged_png = bloodshot.measure.encode_png_rgba(32u32, 32u32, Vec.filled(32 * 32 * 4, 180u8).view_of())
+        let f0_path = resume_frame_path(stage_dir, 0)
+        std.sys.Fs.write(f0_path, staged_png)?
+
+        let (rc, _, err_txt) = invoke_param_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            999,
+        )?
+        assert rc == 1u8
+        assert err_txt.contains("unstamped staged frame") && err_txt.contains("f000000.png") && err_txt.contains("meta.json")
+        assert !std.sys.Fs.exists("$stage_dir/meta.json")?
+        assert std.sys.Fs.read(f0_path)? == staged_png
+        assert !std.sys.Fs.exists(out_mp4)?
+    }
+}
+
+@derive(Copy)
+priv struct ImageResumeWitness {
+    priv min_allowed_frame: u64
+    priv plate: Option<VideoPlate> = .None
+}
+
+impl Painter for ImageResumeWitness {
+    fn draw(r: ImageResumeWitness, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        assert s.frame >= r.min_allowed_frame
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x101010u32, 1.0)) })
+        let root = v.open_stack("img-resume", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+        let rect = ui.Rect.new(0.0, 0.0, 32.0, 32.0)
+        if r.plate is .Some(plate) { st.video(plate, s.t_ns, rect, 1.0) } else { st.image(1u32, rect, 1.0) }
+    }
+}
+
+priv fn solid_rgba_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity(n * 4)
+    for _ in 0..n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(255u8)
+    }
+    bloodshot.measure.encode_png_rgba(w, h, px.view_of())
+}
+
+priv fn run_image_resume_cli(
+    args: Vec<str>,
+    img_path: str,
+    min_allowed_frame: u64,
+) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { Error } {
+    run_images_resume_cli(args, [ImageSpec { slot: 1u32, path: img_path.clone() }], min_allowed_frame)?
+}
+
+priv fn run_images_resume_cli(
+    args: Vec<str>,
+    move images: Vec<ImageSpec>,
+    min_allowed_frame: u64,
+    plate: Option<VideoPlate> = .None,
+) -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock,
+    ui.WindowHost, Host, TextHost
+} fails { Error } {
+    let .Ok(opts) = parse_request(args) else {
+        fail err(ErrorKind.Cli, "failed to parse test CLI args")
+    }
+    let spec = CanvasSpec {
+        width_px: EvenPx(32u32)
+        height_px: EvenPx(32u32)
+        fps: Fps(10u32)
+        scale: BackingScale.OneX
+        shutter_samples: SubSamples(1u8)
+        shutter_deg: ShutterDeg(0u16)
+        ..CanvasSpec.hd1080p60()
+    }
+    let dur = frame_to_ns(4, spec.fps)
+    let scene = Scene<ImageResumeWitness> {
+        title: "ImageResume"
+        spec
+        duration_ns: dur
+        rig: ImageResumeWitness { min_allowed_frame, plate }
+        tl: CompiledTimeline.empty(dur)
+        audio: []
+        images: move images
+    }
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let rc = run_scene_cli(scene, move opts)
+    let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+    let err_txt = std.sys.Stdio.Capture.stderr_text() ?? ""
+    (rc, out, err_txt)
+}
+
+test "bloodshot.capture: --stills and --render --resume reject replaced same-size image assets" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-image-asset")
+        let root = "target/resume-image-asset-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let img_path = "$root/badge.png"
+        let red_png = solid_rgba_png(16u32, 16u32, 200u8, 0u8, 0u8)
+        let blue_png = solid_rgba_png(16u32, 16u32, 0u8, 0u8, 200u8)
+        assert red_png.len() == blue_png.len() && red_png != blue_png
+        std.sys.Fs.write(img_path, red_png)?
+
+        // 1. --stills --resume: seed f0 with red image, then verify unchanged image reuses f0.
+        let stills_dir = "$root/stills"
+        let (rc0, _, err0) = run_image_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0", "--resume"],
+            img_path,
+            0,
+        )?
+        assert rc0 == 0u8 && err0.is_empty()
+        let f0_before = std.sys.Fs.read("$stills_dir/f0.png")?
+        let stamp_before = std.sys.Fs.read("$stills_dir/.resume.json")?
+        let stills_meta = std.sys.Fs.read_text("$stills_dir/.resume.json")?
+
+        let (rc_same, out_same, err_same) = run_image_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1", "--resume"],
+            img_path,
+            1,
+        )?
+        assert rc_same == 0u8 && err_same.is_empty() && out_same.contains("skipped")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.exists("$stills_dir/f1.png")?
+
+        // Seed an interrupted --render --resume stage from the red-image stamp.
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let render_meta = stills_meta.replace("\"kind\":\"stills\"", "\"kind\":\"render\"").replace("\"end_frame\":0", "\"end_frame\":4")
+        let staged_png = solid_rgba_png(32u32, 32u32, 180u8, 180u8, 180u8)
+        std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 0), staged_png)?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 1), staged_png)?
+
+        // 2. Overwrite badge.png in place with same dimensions and same byte length (blue).
+        std.sys.Fs.write(img_path, blue_png)?
+
+        // --stills --resume must fail closed before drawing or modifying cached frames/stamp.
+        let (rc_sb, _, err_sb) = run_image_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"],
+            img_path,
+            999,
+        )?
+        assert rc_sb == 1u8
+        assert err_sb.contains("settings do not match") && err_sb.contains("assets") && err_sb.contains("badge.png")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.read("$stills_dir/.resume.json")? == stamp_before
+        assert !std.sys.Fs.exists("$stills_dir/f2.png")?
+
+        // --render --resume must also fail closed before drawing or modifying staged frames.
+        let (rc_rb, _, err_rb) = run_image_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            img_path,
+            999,
+        )?
+        assert rc_rb == 1u8
+        assert err_rb.contains("settings do not match") && err_rb.contains("assets") && err_rb.contains("badge.png")
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 0))? == staged_png
+        assert std.sys.Fs.read(resume_frame_path(stage_dir, 1))? == staged_png
+        assert !std.sys.Fs.exists(out_mp4)?
+
+        // 3. Restoring the original red bytes lets --render --resume reuse both staged frames.
+        std.sys.Fs.write(img_path, red_png)?
+        let (rc_rok, out_rok, _) = run_image_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            img_path,
+            2,
+        )?
+        assert rc_rok == 0u8 && out_rok.contains("resumed 2/4")
+        assert std.sys.Fs.exists(out_mp4)?
+        assert !std.sys.Fs.exists(stage_dir)?
+    }
+}
+
+test "bloodshot.capture: resume asset digest skips non-file specs, hashes fonts, and rejects missing/legacy" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-asset-digest")
+        let root = "target/resume-asset-digest-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // Non-file ImageSpec entries and system font family names are skipped without touching disk.
+        let non_file_imgs: Vec<ImageSpec> = [
+            ImageSpec { slot: 0u32, path: "$root/ignored-zero.png" },
+            ImageSpec { slot: 1u32, path: "" },
+            ImageSpec.sf_symbol(2u32, "bolt.fill", 16.0, .Regular, ui.Color.from_rgb(0xFFFFFFu32, 1.0)),
+        ]
+        let family_fonts: Vec<FontSpec> = [FontSpec { slot: 16u8, spec: "Georgia" }]
+        assert collect_resume_assets_json(non_file_imgs.view_of(), family_fonts.view_of())? == "{}"
+
+        // Canonical sorted output regardless of registration order, plus file-backed font and #member.
+        let img_a = "$root/a.png"
+        let img_b = "$root/b.png"
+        let font_ttc = "$root/faces.ttc"
+        std.sys.Fs.write(img_a, std.bytes.of_str("aaaa"))?
+        std.sys.Fs.write(img_b, std.bytes.of_str("bbbb"))?
+        std.sys.Fs.write(font_ttc, std.bytes.of_str("font-v1"))?
+        let order_1: Vec<ImageSpec> = [
+            ImageSpec { slot: 2u32, path: img_b.clone() },
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+        ]
+        let order_2: Vec<ImageSpec> = [
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+            ImageSpec { slot: 2u32, path: img_b.clone() },
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+        ]
+        let fonts: Vec<FontSpec> = [FontSpec { slot: 17u8, spec: "$font_ttc#DemoFace" }]
+        let d1 = collect_resume_assets_json(order_1.view_of(), fonts.view_of())?
+        let d2 = collect_resume_assets_json(order_2.view_of(), fonts.view_of())?
+        assert d1 == d2 && d1.contains("font:17:$font_ttc#DemoFace")
+        std.sys.Fs.write(font_ttc, std.bytes.of_str("font-v2"))?
+        let d3 = collect_resume_assets_json(order_1.view_of(), fonts.view_of())?
+        assert d3 != d1
+
+        // Missing image asset fails cleanly with Io and leaves no .resume.json behind.
+        let missing_dir = "$root/missing-stills"
+        let (rc_miss, _, err_miss) = run_image_resume_cli(
+            ["--stills", missing_dir.clone(), "--at", "f0", "--resume"],
+            "$root/does-not-exist.png",
+            999,
+        )?
+        assert rc_miss == 1u8 && err_miss.contains("cannot read image asset")
+        assert !std.sys.Fs.exists("$missing_dir/.resume.json")?
+
+        // Legacy v3 stamps (and v4 stamps omitting `assets`) fail closed.
+        let v3_json = legacy_v2_stamp_json("stills", 0)
+            .replace("\"version\":2", "\"version\":3")
+            .replace("\"params\":{}}", "\"params\":{},\"env\":{}}")
+        let v3_dir = "$root/legacy-v3"
+        std.sys.Fs.make_dir_all(v3_dir)?
+        std.sys.Fs.write("$v3_dir/.resume.json", std.bytes.of_str(v3_json))?
+        let (rc_v3, _, err_v3) = run_image_resume_cli(
+            ["--stills", v3_dir.clone(), "--at", "f0", "--resume"],
+            img_a,
+            999,
+        )?
+        assert rc_v3 == 1u8 && err_v3.contains("settings do not match") && err_v3.contains("assets")
+
+        let v4_no_assets = v3_json.replace("\"version\":3", "\"version\":4")
+        let v4_dir = "$root/v4-no-assets"
+        std.sys.Fs.make_dir_all(v4_dir)?
+        std.sys.Fs.write("$v4_dir/.resume.json", std.bytes.of_str(v4_no_assets))?
+        let (rc_v4, _, err_v4) = run_image_resume_cli(
+            ["--stills", v4_dir.clone(), "--at", "f0", "--resume"],
+            img_a,
+            999,
+        )?
+        assert rc_v4 == 1u8 && err_v4.contains("settings do not match") && err_v4.contains("assets")
+    }
+}
+
+test "bloodshot.capture: resume asset stamp resolves duplicate image and font slots last-wins" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-dup-slot")
+        let root = "target/resume-dup-slot-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let img_a = "$root/a.png"
+        let img_b = "$root/b.png"
+        let font_a = "$root/a.ttf"
+        let font_b = "$root/b.ttf"
+        std.sys.Fs.write(img_a, solid_rgba_png(16u32, 16u32, 220u8, 0u8, 0u8))?
+        std.sys.Fs.write(img_b, solid_rgba_png(16u32, 16u32, 0u8, 0u8, 220u8))?
+        std.sys.Fs.write(font_a, std.bytes.of_str("font-a"))?
+        std.sys.Fs.write(font_b, std.bytes.of_str("font-b"))?
+        let no_imgs: Vec<ImageSpec> = []
+        let no_fonts: Vec<FontSpec> = []
+
+        // Duplicate image slots match upload_scene_images (last non-empty slot != 0 wins).
+        let only_a = collect_resume_assets_json([ImageSpec { slot: 1u32, path: img_a.clone() }], no_fonts.view_of())?
+        let only_b = collect_resume_assets_json([ImageSpec { slot: 1u32, path: img_b.clone() }], no_fonts.view_of())?
+        let ab = collect_resume_assets_json([
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+            ImageSpec { slot: 1u32, path: img_b.clone() },
+        ], no_fonts.view_of())?
+        let ba = collect_resume_assets_json([
+            ImageSpec { slot: 1u32, path: img_b.clone() },
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+        ], no_fonts.view_of())?
+        assert ab == only_b && ba == only_a && ab != ba
+
+        // Empty-path entries are no-ops; a non-empty sf_symbol overrides an earlier file on the same slot.
+        let white = ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+        let a_then_empty = collect_resume_assets_json([
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+            ImageSpec { slot: 1u32, path: "" },
+            ImageSpec.sf_symbol(1u32, "", 16.0, .Regular, white),
+        ], no_fonts.view_of())?
+        assert a_then_empty == only_a
+        let a_then_sym = collect_resume_assets_json([
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+            ImageSpec.sf_symbol(1u32, "bolt.fill", 16.0, .Regular, white),
+        ], no_fonts.view_of())?
+        let sym_then_a = collect_resume_assets_json([
+            ImageSpec.sf_symbol(1u32, "bolt.fill", 16.0, .Regular, white),
+            ImageSpec { slot: 1u32, path: img_a.clone() },
+        ], no_fonts.view_of())?
+        assert a_then_sym == "{}" && sym_then_a == only_a
+
+        // Duplicate font slots match apply_scene_fonts (last-wins, including family-name overrides).
+        let f_only_a = collect_resume_assets_json(no_imgs.view_of(), [FontSpec { slot: 16u8, spec: font_a.clone() }])?
+        let f_only_b = collect_resume_assets_json(no_imgs.view_of(), [FontSpec { slot: 16u8, spec: font_b.clone() }])?
+        let f_ab = collect_resume_assets_json(no_imgs.view_of(), [
+            FontSpec { slot: 16u8, spec: font_a.clone() },
+            FontSpec { slot: 16u8, spec: font_b.clone() },
+        ])?
+        let f_ba = collect_resume_assets_json(no_imgs.view_of(), [
+            FontSpec { slot: 16u8, spec: font_b.clone() },
+            FontSpec { slot: 16u8, spec: font_a.clone() },
+        ])?
+        assert f_ab == f_only_b && f_ba == f_only_a && f_ab != f_ba
+        let f_a_then_fam = collect_resume_assets_json(no_imgs.view_of(), [
+            FontSpec { slot: 16u8, spec: font_a.clone() },
+            FontSpec { slot: 16u8, spec: "Georgia" },
+        ])?
+        let f_fam_then_a = collect_resume_assets_json(no_imgs.view_of(), [
+            FontSpec { slot: 16u8, spec: "Georgia" },
+            FontSpec { slot: 16u8, spec: font_a.clone() },
+        ])?
+        assert f_a_then_fam == "{}" && f_fam_then_a == f_only_a
+
+        // Shadowed unreadable file entries still fail with ErrorKind.Io, matching runtime registration.
+        let bad_img = try {
+            let _ = collect_resume_assets_json([
+                ImageSpec { slot: 1u32, path: "$root/missing.png" },
+                ImageSpec { slot: 1u32, path: img_b.clone() },
+            ], no_fonts.view_of())?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Io }
+        let bad_font = try {
+            let _ = collect_resume_assets_json(no_imgs.view_of(), [
+                FontSpec { slot: 16u8, spec: "$root/missing.ttf" },
+                FontSpec { slot: 16u8, spec: font_b.clone() },
+            ])?
+            false
+        } catch { Error { kind, .. } => kind is ErrorKind.Io }
+        assert bad_img && bad_font
+
+        // End-to-end: --stills --resume and --render --resume reject reordered duplicate slots.
+        let stills_dir = "$root/stills"
+        let (rc0, _, err0) = run_images_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0", "--resume"],
+            [ImageSpec { slot: 1u32, path: img_a.clone() }, ImageSpec { slot: 1u32, path: img_b.clone() }],
+            0,
+        )?
+        assert rc0 == 0u8 && err0.is_empty()
+        let f0_before = std.sys.Fs.read("$stills_dir/f0.png")?
+        let stamp_before = std.sys.Fs.read("$stills_dir/.resume.json")?
+        let stills_meta = std.sys.Fs.read_text("$stills_dir/.resume.json")?
+
+        let (rc_flip, _, err_flip) = run_images_resume_cli(
+            ["--stills", stills_dir.clone(), "--at", "f0,f1", "--resume"],
+            [ImageSpec { slot: 1u32, path: img_b.clone() }, ImageSpec { slot: 1u32, path: img_a.clone() }],
+            999,
+        )?
+        assert rc_flip == 1u8 && err_flip.contains("settings do not match") && err_flip.contains("assets")
+        assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+        assert std.sys.Fs.read("$stills_dir/.resume.json")? == stamp_before
+        assert !std.sys.Fs.exists("$stills_dir/f1.png")?
+
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let render_meta = stills_meta.replace("\"kind\":\"stills\"", "\"kind\":\"render\"").replace("\"end_frame\":0", "\"end_frame\":4")
+        std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+        let (rc_rflip, _, err_rflip) = run_images_resume_cli(
+            ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"],
+            [ImageSpec { slot: 1u32, path: img_b.clone() }, ImageSpec { slot: 1u32, path: img_a.clone() }],
+            999,
+        )?
+        assert rc_rflip == 1u8 && err_rflip.contains("settings do not match") && err_rflip.contains("assets")
+        assert !std.sys.Fs.exists(out_mp4)?
+    }
+}
+
+priv fn write_solid_mp4(path: str, r: u8, g: u8, b: u8) needs {
+    std.sys.Fs, std.sys.Process, Host
+} fails { Error } {
+    let spec = CanvasSpec {
+        width_px: EvenPx(128u32)
+        height_px: EvenPx(64u32)
+        fps: Fps(10u32)
+        ..CanvasSpec.hd1080p60()
+    }
+    let backend = if std.os.target_os() != 1u8 { Backend.Ffmpeg } else { Backend.AvFoundation }
+    let enc = Encoder.open(path, spec, [], RenderOptions { format: Format.Mp4H264, backend })?
+    let n = spec.frame_bytes()
+    let pixels: buf<u8> = std.buf.filled<u8>(n, 255u8)
+    for i in 0..(n / 4) {
+        let p = i * 4
+        std.buf.set(mut pixels, p, b)
+        std.buf.set(mut pixels, p + 1, g)
+        std.buf.set(mut pixels, p + 2, r)
+    }
+    for _ in 0..4 {
+        try { enc.write_frame(std.buf.slice<u8>(pixels, 0, n))? } catch {
+            e => {
+                enc.abort()
+                fail e
+            }
+        }
+    }
+    enc.close()?
+}
+
+test "bloodshot.capture: --stills and --render --resume reject replaced VideoSource plates" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live,
+        std.sys.Stdio.Capture, ui.WindowHost, Host, TextHost
+    } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("resume-video-asset")
+        let root = "target/resume-video-asset-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        let plate_path = "$root/plate.mp4"
+        let blue_path = "$root/blue.mp4"
+        write_solid_mp4(plate_path, 220u8, 0u8, 0u8)?
+        write_solid_mp4(blue_path, 0u8, 0u8, 220u8)?
+        let red_bytes = std.sys.Fs.read(plate_path)?
+        let blue_bytes = std.sys.Fs.read(blue_path)?
+        assert red_bytes != blue_bytes
+
+        let no_imgs: Vec<ImageSpec> = []
+        let no_fonts: Vec<FontSpec> = []
+        let stills_dir = "$root/stills"
+        let f0_before: Vec<u8> = []
+        let stamp_before: Vec<u8> = []
+        let stills_meta: str = ""
+        {
+            let v1 = VideoSource.open(plate_path)?
+            defer v1.close()
+            let d_one = collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of())?
+            {
+                let v1_dup = VideoSource.open(plate_path)?
+                defer v1_dup.close()
+                assert collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of())? == d_one
+            }
+            let (rc0, _, err0) = run_images_resume_cli(
+                ["--stills", stills_dir.clone(), "--at", "f0", "--resume"], [], 0, .Some(v1.plate()),
+            )?
+            assert rc0 == 0u8 && err0.is_empty()
+            f0_before = std.sys.Fs.read("$stills_dir/f0.png")?
+            stamp_before = std.sys.Fs.read("$stills_dir/.resume.json")?
+            stills_meta = std.sys.Fs.read_text("$stills_dir/.resume.json")?
+
+            let (rc_same, out_same, err_same) = run_images_resume_cli(
+                ["--stills", stills_dir.clone(), "--at", "f0,f1", "--resume"], [], 1, .Some(v1.plate()),
+            )?
+            assert rc_same == 0u8 && err_same.is_empty() && out_same.contains("skipped")
+            assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+            assert std.sys.Fs.exists("$stills_dir/f1.png")?
+        }
+        // Closed VideoSource handles are no longer stamped.
+        assert collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of())? == "{}"
+
+        let out_mp4 = "$root/out.mp4"
+        let stage_dir = resume_stage_dir(out_mp4)
+        std.sys.Fs.make_dir_all(stage_dir)?
+        let render_meta = stills_meta.replace("\"kind\":\"stills\"", "\"kind\":\"render\"").replace("\"end_frame\":0", "\"end_frame\":4")
+        let staged_png = solid_rgba_png(32u32, 32u32, 180u8, 180u8, 180u8)
+        std.sys.Fs.write("$stage_dir/meta.json", std.bytes.of_str(render_meta))?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 0), staged_png)?
+        std.sys.Fs.write(resume_frame_path(stage_dir, 1), staged_png)?
+
+        // Replace plate.mp4 in place with same dimensions and duration, different pixels.
+        std.sys.Fs.write(plate_path, blue_bytes)?
+        {
+            let v2 = VideoSource.open(plate_path)?
+            defer v2.close()
+            let (rc_sb, _, err_sb) = run_images_resume_cli(
+                ["--stills", stills_dir.clone(), "--at", "f0,f1,f2", "--resume"], [], 999, .Some(v2.plate()),
+            )?
+            assert rc_sb == 1u8 && err_sb.contains("settings do not match") && err_sb.contains("assets") && err_sb.contains("plate.mp4")
+            assert std.sys.Fs.read("$stills_dir/f0.png")? == f0_before
+            assert std.sys.Fs.read("$stills_dir/.resume.json")? == stamp_before
+            assert !std.sys.Fs.exists("$stills_dir/f2.png")?
+
+            let (rc_rb, _, err_rb) = run_images_resume_cli(
+                ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"], [], 999, .Some(v2.plate()),
+            )?
+            assert rc_rb == 1u8 && err_rb.contains("settings do not match") && err_rb.contains("assets") && err_rb.contains("plate.mp4")
+            assert std.sys.Fs.read(resume_frame_path(stage_dir, 0))? == staged_png
+            assert std.sys.Fs.read(resume_frame_path(stage_dir, 1))? == staged_png
+            assert !std.sys.Fs.exists(out_mp4)?
+        }
+        assert stills_meta.contains("video:$plate_path")
+
+        // Restoring the original plate lets --render --resume reuse both staged frames.
+        std.sys.Fs.write(plate_path, red_bytes)?
+        {
+            let v3 = VideoSource.open(plate_path)?
+            defer v3.close()
+            let (rc_rok, out_rok, _) = run_images_resume_cli(
+                ["--render", out_mp4.clone(), "--backend", "ffmpeg", "--no-audio", "--no-verify", "--resume"], [], 2, .Some(v3.plate()),
+            )?
+            assert rc_rok == 0u8 && out_rok.contains("resumed 2/4")
+            assert std.sys.Fs.exists(out_mp4)? && !std.sys.Fs.exists(stage_dir)?
+        }
+        assert collect_resume_assets_json(no_imgs.view_of(), no_fonts.view_of())? == "{}"
+    }
+}

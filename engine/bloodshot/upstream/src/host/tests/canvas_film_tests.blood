@@ -1,0 +1,483 @@
+/// The float canvas behind Metal project renders (`src/mac/canvas_film_mac.m`) and the encoder
+/// layouts it writes, measured against arithmetic rather than stored pictures.
+namespace bloodshot
+
+priv const FILM_W: u64 = 128u64
+priv const FILM_H: u64 = 64u64
+priv const FILM_WASHES: u64 = 24u64
+priv const FILM_WASH: f64 = 0.0004
+
+priv fn film_clip(at: u64, end: u64, rgb: u32, opacity: f32) -> ProjectClip {
+    ProjectClip {
+        file: 0, at, duration: end - at, source_in: 0, speed_num: 1, speed_den: 1
+        rect: [0.0f32, 0.0, FILM_W.to_f32(), FILM_H.to_f32()], crop: [0.0f32, 0.0, 0.0, 0.0]
+        gradient: .Some(ProjectGradient { from_rgb: rgb, to_rgb: rgb })
+        opacity, blend: "normal", effects: [], curves: []
+    }
+}
+
+/// Thin red washes over a near-black base. Each one moves the picture by less than a code, so a
+/// canvas that rounds in between loses them. Frame 0 is empty.
+priv fn film_washes(codec: str, end: u64) -> ProjectManifest {
+    let clips: Vec<ProjectClip> = [film_clip(1, end, 0x140405u32, 1.0)]
+    for _ in 0..FILM_WASHES { clips.push(film_clip(1, end, 0xfa1d14u32, FILM_WASH.to_f32())) }
+    ProjectManifest {
+        width: FILM_W.to_u32(), height: FILM_H.to_u32(), rate_num: 30, rate_den: 1, start: 0, end
+        codec: codec.clone(), quality: 18u8, files: [], clips
+    }
+}
+
+/// What the washes add up to, in 8-bit sRGB codes, red first.
+priv fn film_expected() -> [f64; 3] {
+    let base: [f64; 3] = [20.0, 4.0, 5.0]
+    let ink: [f64; 3] = [250.0, 29.0, 20.0]
+    let out: [f64; 3] = [0.0; 3]
+    for c in 0..3 {
+        let light = film_light(base[c])
+        for _ in 0..FILM_WASHES { light = light * (1.0 - FILM_WASH) + film_light(ink[c]) * FILM_WASH }
+        out[c] = 255.0 * (if light <= 0.0031308 { 12.92 * light } else { 1.055 * std.f64.pow(light, 1.0 / 2.4) - 0.055 })
+    }
+    out
+}
+
+priv fn film_light(code: f64) -> f64 {
+    let v = code / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// Mean of a BGRA picture, red first.
+priv fn film_mean(pixels: [u8]) -> [f64; 3] {
+    let mean: [f64; 3] = [0.0; 3]
+    let n = pixels.len / 4
+    for i in 0..n {
+        for c in 0..3 { mean[c] += pixels[i * 4 + 2 - c].to_f64() / n.to_f64() }
+    }
+    mean
+}
+
+priv fn film_frame(p: ProjectManifest, frame: u64, deep: bool) -> buf<u8>
+    needs { std.sys.Fs, ui.WindowHost, Host, TextHost } fails { Error } {
+    let spec = CanvasSpec { deep, ..project_spec(p)? }
+    let session = new_project_session(p.files.len(), false)
+    defer close_project_session(move session)
+    let scene = load_project_session(mut session, p, spec, "unused.png", true)?
+    prepare_comps(mut session.children, frame)?
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    let t_ns = frame_to_ns(frame, spec.fps)
+    h.frame(scene, t_ns)
+    let lx = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, t_ns, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
+    pixels
+}
+
+test "float canvas: thin washes add up as they should, and a frame repeats byte for byte" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host, TextHost } {
+        let p = film_washes("png", 2)
+        let want = film_expected()
+        let bytes = FILM_W * FILM_H * 4
+        let first = film_frame(p, 1, true)?
+        let mean = film_mean(std.buf.slice<u8>(first, 0, bytes))
+        assert (mean[0] - want[0]).abs() < 0.1
+        // pkg/ui dithers the 8-bit base itself, and its noise leans by a fraction of a code near black.
+        assert (mean[1] - want[1]).abs() < 0.3 && (mean[2] - want[2]).abs() < 0.3
+        let again = film_frame(p, 1, true)?
+        for i in 0..bytes { assert std.buf.get<u8>(first, i) == std.buf.get<u8>(again, i) }
+        // The 8-bit canvas still rounds after every layer.
+        let coarse = film_frame(p, 1, false)?
+        let rounded = film_mean(std.buf.slice<u8>(coarse, 0, bytes))
+        assert (rounded[0] - want[0]).abs() > 0.5
+    }
+}
+
+test "float canvas: a child composition reaches its parent before it is rounded" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host, TextHost } {
+        // Half the washes inside the child and half on top of it: the same picture as all in one.
+        let child = ProjectManifest { transparent: true, ..film_washes("prores", 2) }
+        let above: Vec<ProjectClip> = []
+        for _ in 0..(FILM_WASHES / 2) { above.push(child.clips.pop()?) }
+        let shown = film_clip(0, 2, 0u32, 1.0)
+        shown.gradient = .None
+        shown.comp = 1u32
+        let clips: Vec<ProjectClip> = [move shown]
+        for wash in above { clips.push(wash.clone()) }
+        let parent = ProjectManifest { comps: [std.json.encode(child)], clips, ..film_washes("png", 2) }
+        let direct = film_frame(film_washes("png", 2), 1, true)?
+        let nested = film_frame(parent, 1, true)?
+        for i in 0..(FILM_W * FILM_H * 4) { assert std.buf.get<u8>(direct, i) == std.buf.get<u8>(nested, i) }
+    }
+}
+
+@derive(Copy)
+priv struct FilmStamps { x: f32 }
+
+impl Painter for FilmStamps {
+    fn draw(rig: FilmStamps, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let ground = ui.Color.from_rgb(0x140405u32, 1.0)
+        let _ = draw_panel(mut v, "ground", ui.Rect.new(0.0, 0.0, FILM_W.to_f32(), FILM_H.to_f32()), PanelSpec { fill: ground })
+        let bar = bloodshot.gpu.ShaderKind.bar(0.5, 0.0, 5.0, 1.0)
+        stage.shader(ui.Rect.new(rig.x, 16.0, 32.0, 32.0), bar, 0.0, 1.0)
+        stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().faded(0.5))
+        stage.shader(ui.Rect.new(rig.x + 64.0, 16.0, 32.0, 32.0), bar, 0.0, 1.0)
+        stage.layer_end(v)
+        v.end(move root)
+    }
+}
+
+test "float canvas: shader stamps on the ground and in a layer land as they do on the 8-bit one" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let plain = CanvasSpec { width_px: EvenPx(FILM_W.to_u32()), height_px: EvenPx(FILM_H.to_u32()), scale: BackingScale.OneX,
+            ..CanvasSpec.hd1080p60() }
+        let shots: [buf<u8>; 2] = [film_stamped(plain)?, film_stamped(CanvasSpec { deep: true, ..plain })?]
+        let lit: [u64; 2] = [0u64; 2]
+        for y in 0..FILM_H {
+            for x in 0..FILM_W {
+                let red = film_red(shots[0], x, y)
+                assert (red - film_red(shots[1], x, y)).abs() <= 2.0
+                if red >= 40.0 { lit[x / (FILM_W / 2)] += 1 }
+            }
+        }
+        assert lit[0] > 0 && lit[1] > 0
+    }
+}
+
+priv fn film_stamped(spec: CanvasSpec) -> buf<u8> needs { ui.WindowHost, Host } fails { Error } {
+    let scene = Scene<FilmStamps> {
+        title: "Stamps", spec, duration_ns: ms(100), rig: FilmStamps { x: 16.0 }
+        tl: CompiledTimeline.empty(ms(100))
+        audio: []
+    }
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    let post = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+    pixels
+}
+
+priv fn film_red(pixels: buf<u8>, x: u64, y: u64) -> f64 { std.buf.get<u8>(pixels, (y * FILM_W + x) * 4 + 2).to_f64() }
+
+test "float canvas: a filtered layer sees nothing of the layer drawn before it" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, ui.WindowHost, Host, TextHost } {
+        let half = film_clip(1, 2, 0xfa1d14u32, 0.5)
+        half.rect = [0.0f32, 0.0, 64.0, 64.0]
+        let soft = film_clip(1, 2, 0xfa1d14u32, 1.0)
+        soft.rect = [96.0f32, 24.0, 16.0, 16.0]
+        soft.effects = [ProjectEffect { kind: "blur", args: [2.0f32, 0.0] }]
+        let p = film_washes("png", 2)
+        p.clips = [film_clip(1, 2, 0x000000u32, 1.0), move half, move soft]
+        let pixels = film_frame(p, 1, true)?
+        // Half of the red's light, then the soft square, then bare ground.
+        assert (film_red(pixels, 20, 32) - 184.4).abs() <= 2.0
+        assert (film_red(pixels, 104, 32) - 250.0).abs() <= 2.0
+        assert film_red(pixels, 80, 8) <= 2.0
+    }
+}
+
+/// Where `tag` starts in `data`.
+priv fn film_find(data: [u8], tag: [u8]) -> Option<u64> {
+    if data.len < tag.len { return .None }
+    for i in 0..(data.len - tag.len + 1) {
+        if std.bytes.eq(data[i..(i + tag.len)], tag) { return .Some(i) }
+    }
+    .None
+}
+
+test "float canvas: movies store the codec's own layout with the right colour, tags and keyframes" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio, ui.WindowHost, Host,
+        TextHost } {
+        let Option.Some(dir) = open_test_dir("canvas_film") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let want = film_expected()
+        for (codec, name, tag) in [
+            ("hevc_videotoolbox", "a.mp4", "hvc1"), ("h264_videotoolbox", "b.mp4", "avc1"), ("prores", "c.mov", "ap4h")
+        ] {
+            let path = std.path.join_in(std.path.host_flavor(), dir, name)
+            let p = ProjectManifest { keyframe_interval: if codec == "prores" { 0u32 } else { 5u32 }, ..film_washes(codec, 12) }
+            if codec == "hevc_videotoolbox" {
+                // The same colour through a shutter and an adjustment over the whole picture.
+                p.shutter_samples = 8u8
+                p.shutter_deg = 180u16
+                p.clips.push(ProjectClip {
+                    adjustment: true, gradient: .None, effects: [ProjectEffect { kind: "blur", args: [3.0f32, 1.0] }]
+                    ..film_clip(1, 12, 0u32, 1.0)
+                })
+            }
+            play_project(p, path)?
+            let file = std.sys.Fs.read(path)?
+            let data = file.view_of()
+            assert film_find(data, tag).is_some()
+            if codec != "prores" {
+                // Players can start before the whole file arrives.
+                let (Option.Some(moov), Option.Some(mdat)) =
+                    (film_find(data, "moov"), film_find(data, "mdat")) else { assert false; return }
+                assert moov < mdat
+                let Option.Some(sync) = film_find(data, "stss") else { assert false; return }
+                assert data[sync + 11] >= 3u8 && data[sync + 11] < 12u8
+            }
+            if codec == "hevc_videotoolbox" {
+                let Option.Some(hvcc) = film_find(data, "hvcC") else { assert false; return }
+                assert (data[hvcc + 5] & 31u8) == 2u8  // Main10
+            }
+            let movie = VideoSource.open(path)?
+            defer movie.close()
+            let pixels = std.buf.filled<u8>(FILM_W * FILM_H * 4, 0u8)
+            let out = std.buf.slice_mut<u8>(mut pixels, 0, FILM_W * FILM_H * 4)
+            assert movie.frame_bgra(ms(200), mut out)? != 0
+            let mean = film_mean(out)
+            // One 8-bit chroma step is two codes of blue.
+            let room = if codec == "h264_videotoolbox" { 1.6 } else { 1.0 }
+            for c in 0..3 { assert (mean[c] - want[c]).abs() < room }
+            // Re-importing onto a deep canvas must preserve the same sRGB-encoded dark tones
+            // (not lift >8-bit HEVC Main10 / ProRes 4444 through the Rec.709 inverse OETF).
+            let plate = ProjectClip { gradient: .None, ..film_clip(0, 12, 0u32, 1.0) }
+            let readback = ProjectManifest {
+                files: [path.clone()], clips: [plate], ..film_washes("png", 12)
+            }
+            let deep_px = film_frame(readback, 6, true)?
+            let deep_mean = film_mean(std.buf.slice<u8>(deep_px, 0, FILM_W * FILM_H * 4))
+            for c in 0..3 { assert (deep_mean[c] - want[c]).abs() < room }
+        }
+    }
+}
+
+test "float canvas: an encoder and its canvas must agree" {
+    if std.os.target_os() != 1u8 { return }
+    provide { std.sys.SystemFs, Host } {
+        let Option.Some(dir) = open_test_dir("canvas_film_refuse") else { assert false; return }
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = std.path.join_in(std.path.host_flavor(), dir, "out.mp4")
+        let none = std.bytes.Bytes.with_capacity(0)
+        // Keyframes mean nothing to ProRes.
+        assert Host.av_open_with_bitrate(path, 64, 64, 30, 2, 0, 18, 0u32, 5u32, 0, none.view_of()) == 0
+        let h = Host.av_open_with_bitrate(path, 64, 64, 30, AV_CODEC_DEEP | 1, 0, 18, 0u32, 0u32, 0, none.view_of())
+        assert h != 0
+        let bgra = std.buf.filled<u8>(64 * 64 * 4, 0u8)
+        assert Host.av_write_frame(h, std.buf.slice<u8>(bgra, 0, 64 * 64 * 4)) == 0
+        assert Host.canvas_begin(h, 0u32, 0.0, 0u32) == 0
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("float canvas")
+        let _ = Host.av_abort(h)
+        let coarse = Host.av_open_with_bitrate(path, 64, 64, 30, 2, 1, 18, 0u32, 0u32, 0, none.view_of())
+        assert coarse != 0
+        assert Host.canvas_begin(coarse, 0u32, 0.0, CANVAS_DEEP) == 0
+        let _ = Host.av_abort(coarse)
+        // 4:2:0 has no odd edge, and one frame's samples share one canvas.
+        assert Host.av_open_with_bitrate(path, 65, 64, 30, AV_CODEC_DEEP | 1, 0, 18, 0u32, 0u32, 0, none.view_of()) == 0
+        assert Host.canvas_begin(0, 1u32, 0.5, CANVAS_BLUR_FIRST) == 1
+        assert Host.canvas_begin(0, 1u32, 0.5, CANVAS_BLUR_LAST | CANVAS_DEEP) == 0
+    }
+}
+
+priv struct FilmGraded {
+    grade: bloodshot.gpu.CinemaGrade
+    highlight: bool
+}
+
+impl Painter for FilmGraded {
+    fn draw(rig: FilmGraded, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let w = FILM_W.to_f32()
+        let h = FILM_H.to_f32()
+        let dark = ui.Color.srgb(4u8, 0u8, 1u8, 1.0)
+        let crimson = ui.Color.srgb(64u8, 8u8, 6u8, 1.0)
+        let _ = draw_panel(mut v, "bg", ui.Rect.new(0.0, 0.0, w, h), PanelSpec { fill: dark })
+        stage.fill_quad_gradient(
+            [
+                ui.canvas.Pt { x: 0.0, y: 0.0 },
+                ui.canvas.Pt { x: w, y: 0.0 },
+                ui.canvas.Pt { x: w, y: h },
+                ui.canvas.Pt { x: 0.0, y: h },
+            ],
+            [dark, crimson, crimson, dark],
+            1.0,
+        )
+        if rig.highlight {
+            let hot = ui.Color.srgb(255u8, 220u8, 210u8, 1.0)
+            let _ = draw_panel(mut v, "hot", ui.Rect.new(56.0, 4.0, 16.0, 12.0), PanelSpec { fill: hot })
+        }
+        stage.set_cinema_grade(rig.grade)
+        v.end(move root)
+    }
+}
+
+priv fn film_graded(spec: CanvasSpec, grade: bloodshot.gpu.CinemaGrade, highlight: bool) -> buf<u8>
+    needs { ui.WindowHost, Host } fails { Error } {
+    let scene = Scene<FilmGraded> {
+        title: "Graded", spec, duration_ns: ms(100), rig: FilmGraded { grade: grade.clone(), highlight }
+        tl: CompiledTimeline.empty(ms(100))
+        audio: []
+    }
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    let post = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+    pixels
+}
+
+test "float canvas: CinemaGrade grades a dark-red gradient in linear light and matches 8-bit" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let plain = CanvasSpec {
+            width_px: EvenPx(FILM_W.to_u32()), height_px: EvenPx(FILM_H.to_u32()),
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60()
+        }
+        let deep = CanvasSpec { deep: true, ..plain }
+        let bytes = FILM_W * FILM_H * 4
+        let n_px = (FILM_W * FILM_H).to_f64()
+
+        // No-grain path (stays in linear light without an sRGB round-trip).
+        let clean = bloodshot.gpu.CinemaGrade { grain: 0.0, ..bloodshot.gpu.CinemaGrade.crimson_halation() }
+        let ungraded = film_graded(deep, bloodshot.gpu.CinemaGrade.none(), true)?
+        let deep_clean = film_graded(deep, clean, true)?
+        let deep_again = film_graded(deep, clean, true)?
+        let eight_clean = film_graded(plain, clean, true)?
+
+        let changed: u64 = 0
+        let sum_diff = 0.0
+        for i in 0..(FILM_W * FILM_H) {
+            let base = i * 4
+            assert std.buf.get<u8>(deep_clean, base + 3) == 255u8
+            for c in 0..3 {
+                let d = std.buf.get<u8>(deep_clean, base + c)
+                let u = std.buf.get<u8>(ungraded, base + c)
+                let e = std.buf.get<u8>(eight_clean, base + c)
+                assert d == std.buf.get<u8>(deep_again, base + c)
+                if d != u { changed += 1 }
+                let diff = (d.to_f64() - e.to_f64()).abs()
+                assert diff <= 3.0
+                sum_diff += diff
+            }
+        }
+        assert changed > FILM_W * FILM_H / 2
+        assert sum_diff / (n_px * 3.0) < 1.0
+
+        // Smoothness along a dark-red gradient row away from the highlight (no banding cliffs).
+        let row: u64 = 48
+        for x in 1..FILM_W {
+            let step = (film_red(deep_clean, x, row) - film_red(deep_clean, x - 1, row)).abs()
+            assert step <= 3.0
+        }
+
+        // Grain + print-tooth path (shaped in sRGB, converted back to linear before film_output).
+        let textured = bloodshot.gpu.CinemaGrade {
+            print_tooth: 0.5, grain_seed: 17u32, ..bloodshot.gpu.CinemaGrade.crimson_halation()
+        }
+        let deep_tex = film_graded(deep, textured, false)?
+        let eight_tex = film_graded(plain, textured, false)?
+        let tex_diff = 0.0
+        for i in 0..bytes {
+            if i % 4 == 3 {
+                assert std.buf.get<u8>(deep_tex, i) == 255u8
+            } else {
+                let diff = (std.buf.get<u8>(deep_tex, i).to_f64() - std.buf.get<u8>(eight_tex, i).to_f64()).abs()
+                assert diff <= 3.0
+                tex_diff += diff
+            }
+        }
+        assert tex_diff / (n_px * 3.0) < 1.0
+
+        // Unknown tail bits remain explicitly refused on the float canvas.
+        let sh = open_headless_for(deep, "TailRefuse", [], [])?
+        defer sh.close()
+        assert Host.canvas_begin(0, 0u32, 0.0, CANVAS_DEEP) == 1
+        let lens = LensPose.identity().gpu_params(FILM_H.to_f32(), false)
+        let grade = bloodshot.gpu.CinemaGrade.none().gpu_params(FILM_H.to_f32())
+        let empty: [f32; 0] = []
+        assert Host.canvas_arm_base(sh.host_handle(), FILM_W.to_u32(), FILM_H.to_u32(), 1.0,
+            empty, 0u32, 4u32, 1u32, lens, grade, 0u32) == 0
+        assert c_last_error_str(HostErrorChannel.Canvas).contains("unsupported tail pass")
+    }
+}
+
+priv struct FilmScene3D {
+    panel: MeshId
+    grade: bloodshot.gpu.CinemaGrade
+}
+
+impl Painter for FilmScene3D {
+    fn draw(rig: FilmScene3D, _sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let cam = Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 40.0 }
+        stage.scene3d.begin(cam, Trace3D { sample_key: .Some(19u64), spp: 2u32, bounces: 1u32, denoise_passes: 0u32 })
+        stage.scene3d.instance(rig.panel, Transform3D {}.scaled(4.0, 4.0, 1.0),
+            Material3D { emission: v3(0.35, 0.025, 0.02) })
+        // Translucent 2D overlay ink composited over the graded Scene3D plate.
+        let ink = ui.Color.srgb(220u8, 230u8, 250u8, 1.0)
+        stage.under(ui.engine.quad(ui.Rect.new(8.0, 8.0, 16.0, 16.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+            0.0, 0.0, ink, ui.Color.clear(), 0.0, 0.0, 0.0, 0.5))
+        stage.set_cinema_grade(rig.grade)
+        v.end(move root)
+    }
+}
+
+priv fn film_scene3d_frame(spec: CanvasSpec, grade: bloodshot.gpu.CinemaGrade) -> buf<u8>
+    needs { ui.WindowHost, Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let scene = Scene<FilmScene3D> {
+        title: "Deep3D", spec, duration_ns: ms(100), geometry: move g,
+        rig: FilmScene3D { panel, grade: grade.clone() },
+        tl: CompiledTimeline.empty(ms(100)), audio: [],
+    }
+    let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
+    defer sh.close()
+    let h = EvalHarness.new(scene)
+    h.frame(scene, 0)
+    let post = PostScratch.new()
+    let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
+    capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut post, mut out)?
+    pixels
+}
+
+test "float canvas: Scene3D scene-linear plate grades with CinemaGrade and matches 8-bit" {
+    if std.os.target_os() != 1u8 { return }
+    provide { ui.WindowHost, Host } {
+        let w = 64u64
+        let h = 32u64
+        let plain = CanvasSpec {
+            width_px: EvenPx(w.to_u32()), height_px: EvenPx(h.to_u32()),
+            scale: BackingScale.OneX, ..CanvasSpec.hd1080p60()
+        }
+        let deep = CanvasSpec { deep: true, ..plain }
+        let grade = bloodshot.gpu.CinemaGrade { grain: 0.0, ..bloodshot.gpu.CinemaGrade.crimson_halation() }
+        let d1 = film_scene3d_frame(deep, grade)?
+        let d2 = film_scene3d_frame(deep, grade)?
+        let e1 = film_scene3d_frame(plain, grade)?
+        let sum_diff = 0.0
+        for i in 0..(w * h) {
+            let base = i * 4
+            assert std.buf.get<u8>(d1, base + 3) == 255u8
+            for c in 0..3 {
+                let dv = std.buf.get<u8>(d1, base + c)
+                let ev = std.buf.get<u8>(e1, base + c)
+                assert dv == std.buf.get<u8>(d2, base + c)
+                let diff = (dv.to_f64() - ev.to_f64()).abs()
+                assert diff <= 3.0
+                sum_diff += diff
+            }
+        }
+        // Plate is visibly dark red and overlay ink is brighter in blue.
+        let bg = (16 * w + 48) * 4
+        let ov = (16 * w + 16) * 4
+        assert std.buf.get<u8>(d1, bg + 2) > 40u8 && std.buf.get<u8>(d1, bg + 2) > std.buf.get<u8>(d1, bg) + 30u8
+        assert std.buf.get<u8>(d1, ov) > std.buf.get<u8>(d1, bg) + 40u8
+        assert sum_diff / ((w * h * 3).to_f64()) < 1.0
+    }
+}

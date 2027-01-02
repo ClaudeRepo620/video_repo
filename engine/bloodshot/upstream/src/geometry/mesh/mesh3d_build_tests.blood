@@ -1,0 +1,360 @@
+/// Hermetic tests for `Mesh3D.slab_segs`, `Mesh3D.cylinder`, and the
+/// append-in-place builders in `mesh3d_build.blood`.
+namespace bloodshot
+
+priv fn test_mesh_clean(m: Mesh3D) -> bool {
+    let nv = m.positions.len()
+    let ni = m.indices.len()
+    if nv == 0 || ni == 0 || ni % 3 != 0 { return false }
+    if m.normals.len() != nv || m.uvs.len() != nv { return false }
+    for i in 0..nv {
+        let p = m.positions[i]
+        let n = m.normals[i]
+        let uv = m.uvs[i]
+        if !is_finite_v3(p) || !is_finite_v3(n) { return false }
+        if !std.f32.is_finite(uv.u) || !std.f32.is_finite(uv.v) { return false }
+        if std.f32.abs(n.length() - 1.0) > 1.0e-3 { return false }
+    }
+    for t in 0..(ni / 3) {
+        let i0 = m.indices[3 * t].to_u64()
+        let i1 = m.indices[3 * t + 1].to_u64()
+        let i2 = m.indices[3 * t + 2].to_u64()
+        if i0 >= nv || i1 >= nv || i2 >= nv { return false }
+        let (cx, cy, cz) = triangle_cross_f64(m.positions[i0], m.positions[i1], m.positions[i2])
+        let area2 = cx * cx + cy * cy + cz * cz
+        if !(area2 > 1.0e-24) || !std.f64.is_finite(area2) { return false }
+        let gn = v3(cx.to_f32(), cy.to_f32(), cz.to_f32())
+        let na = m.normals[i0].add(m.normals[i1]).add(m.normals[i2])
+        if gn.dot(na) <= 0.0 { return false }
+    }
+    true
+}
+
+priv fn test_signed_volume(m: Mesh3D) -> f64 {
+    let sum = 0.0f64
+    for t in 0..(m.indices.len() / 3) {
+        let a = m.positions[m.indices[3 * t].to_u64()]
+        let b = m.positions[m.indices[3 * t + 1].to_u64()]
+        let c = m.positions[m.indices[3 * t + 2].to_u64()]
+        let bx = b.x.to_f64(); let by = b.y.to_f64(); let bz = b.z.to_f64()
+        let cx = c.x.to_f64(); let cy = c.y.to_f64(); let cz = c.z.to_f64()
+        let px = by * cz - bz * cy
+        let py = bz * cx - bx * cz
+        let pz = bx * cy - by * cx
+        sum += a.x.to_f64() * px + a.y.to_f64() * py + a.z.to_f64() * pz
+    }
+    sum / 6.0
+}
+
+/// Returns `(unmatched_directed_edges, euler_v_minus_e_plus_f)` after welding positions.
+priv fn test_topology(m: Mesh3D, eps: f32) -> (u64, i64) {
+    let w = m.welded(eps)
+    let tris = w.indices.len() / 3
+    let dir_counts: Map<u64, u32> = Map.with_capacity(tris * 3)
+    let undir: Set<u64> = Set.new()
+    let used_v: Set<u32> = Set.new()
+    for t in 0..tris {
+        let gs = [w.indices[3 * t], w.indices[3 * t + 1], w.indices[3 * t + 2]]
+        for k in 0..3 {
+            let a = gs[k]
+            let b = gs[(k + 1) % 3]
+            let _ = used_v.insert(a)
+            let dk = directed_edge_key(a, b)
+            dir_counts.insert(dk, (dir_counts.lookup(dk) ?? 0u32) + 1u32)
+            let _ = undir.insert(mops_edge_key(a, b))
+        }
+    }
+    let bad = 0u64
+    for t in 0..tris {
+        let gs = [w.indices[3 * t], w.indices[3 * t + 1], w.indices[3 * t + 2]]
+        for k in 0..3 {
+            let a = gs[k]
+            let b = gs[(k + 1) % 3]
+            let fwd = dir_counts.lookup(directed_edge_key(a, b)) ?? 0u32
+            let rev = dir_counts.lookup(directed_edge_key(b, a)) ?? 0u32
+            if fwd != 1u32 || rev != 1u32 { bad += 1 }
+        }
+    }
+    let euler = used_v.len().to_i64() - undir.len().to_i64() + tris.to_i64()
+    (bad, euler)
+}
+
+test "bloodshot.mesh3d_build: slab_segs triangle counts and slab_arclen parity" {
+    let sz = v3(2.0, 1.0, 0.6)
+    let s0 = Mesh3D.slab_segs(sz, 0.1, 0)
+    let s1 = Mesh3D.slab_segs(sz, 0.1, 1)
+    let s2 = Mesh3D.slab_segs(sz, 0.1, 2)
+    let s3 = Mesh3D.slab_segs(sz, 0.1, 3)
+    let s4 = Mesh3D.slab_segs(sz, 0.1, 4)
+    let s8 = Mesh3D.slab_segs(sz, 0.1, 8)
+    let arc = Mesh3D.slab_arclen(sz, 0.1)
+    assert s0.indices.len() / 3 == 12
+    assert s1.indices.len() / 3 == 108
+    assert s2.indices.len() / 3 == 300
+    assert s3.indices.len() / 3 == 588
+    assert s4.indices.len() / 3 == 972
+    assert s8.indices.len() / 3 == 3468
+    assert s8.positions.len() == arc.positions.len()
+    for i in 0..s8.positions.len() {
+        assert s8.positions[i].x == arc.positions[i].x
+        assert s8.uvs[i].u == arc.uvs[i].u && s8.uvs[i].v == arc.uvs[i].v
+    }
+    assert test_mesh_clean(s1) && test_mesh_clean(s2) && test_mesh_clean(s3)
+    let (bad2, chi2) = test_topology(s2, 1.0e-5)
+    assert bad2 == 0 && chi2 == 2i64
+    assert test_signed_volume(s2) > 0.9 && test_signed_volume(s2) < 1.2
+}
+
+test "bloodshot.mesh3d_build: quads and axis-aligned, oriented, reflected, and beveled boxes" {
+    let q = Mesh3D {}
+    q.push_quad(
+        [v3(0.0, 0.0, 0.0), v3(2.0, 0.0, 0.0), v3(2.0, 1.0, 0.0), v3(0.0, 1.0, 0.0)],
+        UV3D { u: 0.0, v: 0.0 }, UV3D { u: 4.0, v: 2.0 },
+    )
+    assert q.positions.len() == 4 && q.indices.len() == 6 && test_mesh_clean(q)
+    assert q.normals[0].z > 0.999 && q.uvs[2].u == 4.0 && q.uvs[2].v == 2.0
+
+    // Swapped lo/hi still produces outward CCW box with exact volume.
+    let b = Mesh3D {}
+    b.push_box(v3(2.0, 3.0, 1.0), v3(0.0, 0.0, 0.0), 2.0)
+    assert b.positions.len() == 24 && b.indices.len() == 36 && test_mesh_clean(b)
+    assert std.f64.abs(test_signed_volume(b) - 6.0) < 1.0e-5
+    let (bad_b, chi_b) = test_topology(b, 1.0e-6)
+    assert bad_b == 0 && chi_b == 2i64
+
+    let bu = Mesh3D {}
+    bu.push_box_unit_uv(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    assert test_mesh_clean(bu)
+    for i in 0..bu.uvs.len() {
+        assert bu.uvs[i].u >= 0.0 && bu.uvs[i].u <= 1.0
+        assert bu.uvs[i].v >= 0.0 && bu.uvs[i].v <= 1.0
+    }
+
+    // Oriented box with negative-determinant reflection stays outward.
+    let bx = Mesh3D {}
+    let xf = Transform3D.at(v3(1.0, 2.0, 3.0)).yaw(0.7).scaled(-1.0, 2.0, 1.0)
+    bx.push_box_xform(v3(1.0, 1.0, 1.0), xf, 1.0)
+    assert test_mesh_clean(bx)
+    assert std.f64.abs(test_signed_volume(bx) - 2.0) < 1.0e-4
+
+    let bb = Mesh3D {}
+    bb.push_beveled_box(v3(1.0, 0.5, 0.5), 0.05, 2, Transform3D.at(v3(0.0, 1.0, 0.0)))
+    assert bb.indices.len() / 3 == 300 && test_mesh_clean(bb)
+
+    // push_beveled_aabb matches push_beveled_box at the midpoint (even with swapped corners).
+    let ba = Mesh3D {}
+    ba.push_beveled_aabb(v3(0.5, 1.25, 0.25), v3(-0.5, 0.75, -0.25), 0.05, 2)
+    assert ba.positions.len() == bb.positions.len() && test_mesh_clean(ba)
+    for i in 0..ba.positions.len() {
+        assert ba.positions[i].sub(bb.positions[i]).length() < 1.0e-6
+    }
+    let ba_deg = Mesh3D {}
+    ba_deg.push_beveled_aabb(v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 0.05, 2)
+    assert ba_deg.positions.len() == 0
+
+    // push_box_world_uv keeps adjacent coplanar faces seamlessly aligned and un-mirrored.
+    let w1 = Mesh3D {}
+    let w2 = Mesh3D {}
+    w1.push_box_world_uv(v3(1.0, 2.0, 3.0), v3(0.0, 0.0, 1.0), 0.5)
+    w2.push_box_world_uv(v3(1.0, 0.0, 1.0), v3(3.0, 2.0, 3.0), 0.5)
+    assert test_mesh_clean(w1) && test_mesh_clean(w2)
+    assert std.f64.abs(test_signed_volume(w1) - 4.0) < 1.0e-4
+    assert std.f64.abs(test_signed_volume(w2) - 8.0) < 1.0e-4
+    let shared = 0u64
+    for i in 0..w1.positions.len() {
+        for j in 0..w2.positions.len() {
+            if w1.positions[i].sub(w2.positions[j]).length() < 1.0e-6 &&
+               w1.normals[i].sub(w2.normals[j]).length() < 1.0e-6 {
+                assert std.f32.abs(w1.uvs[i].u - w2.uvs[j].u) < 1.0e-6
+                assert std.f32.abs(w1.uvs[i].v - w2.uvs[j].v) < 1.0e-6
+                shared += 1
+            }
+        }
+    }
+    // 4 coplanar faces (+Z, -Z, +Y, -Y) x 2 shared corner vertices along x = 1.
+    assert shared == 8u64
+    // Every face is un-mirrored (p0 -> p2 increases both u and v for positive uv_per_m).
+    for f in 0..6 {
+        let k = f * 4
+        assert w1.uvs[k + 2].u > w1.uvs[k].u && w1.uvs[k + 2].v > w1.uvs[k].v
+    }
+    let w_deg = Mesh3D {}
+    w_deg.push_box_world_uv(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 1.0), 1.0)
+    assert w_deg.positions.len() == 0
+}
+
+test "bloodshot.mesh3d_build: cylinder, tube, cone, strut, and continuous sagging cable" {
+    let cyl = Mesh3D.cylinder(0.5, 2.0, 16, true)
+    assert test_mesh_clean(cyl)
+    let (bad_c, chi_c) = test_topology(cyl, 1.0e-5)
+    assert bad_c == 0 && chi_c == 2i64
+    assert test_signed_volume(cyl) > 1.4 && test_signed_volume(cyl) < 1.6
+
+    // Cone (r1 = 0) has sloped normals, no degenerate side tris, and flat bottom cap.
+    let cone = Mesh3D {}
+    cone.push_tube(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), TubeOptions { r0: 1.0, r1: 0.0, segments: 12, cap: true })
+    assert test_mesh_clean(cone)
+    assert std.f32.abs(cone.normals[0].y - 0.70710678) < 1.0e-4
+    let (bad_k, chi_k) = test_topology(cone, 1.0e-5)
+    assert bad_k == 0 && chi_k == 2i64
+
+    // Vertical and diagonal struts.
+    let st = Mesh3D {}
+    st.push_strut(v3(0.0, 0.0, 0.0), v3(0.0, 3.0, 0.0), 0.1, 0.2)
+    assert test_mesh_clean(st)
+    assert std.f64.abs(test_signed_volume(st) - (3.0 * 0.2 * 0.4)) < 1.0e-5
+    let stdiag = Mesh3D {}
+    stdiag.push_strut(v3(1.0, 0.0, -1.0), v3(3.0, 2.0, 1.0), 0.05, 0.08)
+    assert test_mesh_clean(stdiag) && test_signed_volume(stdiag) > 0.0
+    let (bad_s, chi_s) = test_topology(stdiag, 1.0e-5)
+    assert bad_s == 0 && chi_s == 2i64
+
+    // Continuous sagging cable is watertight and drops by `sag` at midpoint.
+    let cab = Mesh3D {}
+    cab.push_cable(v3(0.0, 2.0, 0.0), v3(4.0, 2.0, 0.0), CableOptions { sag: 0.5, radius: 0.05, steps: 16, segments: 8 })
+    assert test_mesh_clean(cab) && test_signed_volume(cab) > 0.0
+    let (lo, _) = mesh_bounds(cab)
+    assert std.f32.abs(lo.y - 1.45) < 0.01
+    let (bad_w, chi_w) = test_topology(cab, 1.0e-5)
+    assert bad_w == 0 && chi_w == 2i64
+}
+
+test "bloodshot.mesh3d_build: push_mesh (incl. mirrored non-uniform scale) and disc" {
+    let unit_box = Mesh3D {}
+    unit_box.push_box(v3(-0.5, -0.5, -0.5), v3(0.5, 0.5, 0.5), 1.0)
+    let dst = Mesh3D {}
+    dst.push_mesh(unit_box, Transform3D.at(v3(0.0, 0.0, 0.0)))
+    // Mirrored non-uniform scale (det = -6) must keep outward CCW winding & inverse-transpose normals.
+    let mirror = Transform3D.at(v3(5.0, 0.0, 0.0)).yaw(0.4).scaled(-2.0, 3.0, 1.0)
+    dst.push_mesh(unit_box, mirror)
+    assert test_mesh_clean(dst)
+    assert std.f64.abs(test_signed_volume(dst) - 7.0) < 1.0e-4
+
+    // Sloped normal under non-uniform scale matches inverse-transpose.
+    let cone = Mesh3D {}
+    cone.push_tube(v3(0.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), TubeOptions { r0: 1.0, r1: 0.0, segments: 12, cap: true })
+    let stretched = Mesh3D {}
+    stretched.push_mesh(cone, Transform3D {}.scaled(2.0, 1.0, 2.0))
+    assert test_mesh_clean(stretched)
+    // Original slope (nr, ny) = (1, 1)/sqrt(2); scaled by (2, 1, 2) -> normal (1/2, 1) -> ny = 2/sqrt(5).
+    assert std.f32.abs(stretched.normals[0].y - (2.0 / std.f32.sqrt(5.0))) < 1.0e-4
+
+    // Non-finite transform is a safe no-op.
+    let prev_n = dst.positions.len()
+    dst.push_mesh(unit_box, Transform3D.at(v3(std.f32.NAN, 0.0, 0.0)))
+    assert dst.positions.len() == prev_n
+
+    // Disc faces +Y with planar [0, 1]^2 UVs (+u = +X, +v = -Z).
+    let d = Mesh3D.disc(0.5, 24)
+    assert test_mesh_clean(d) && d.indices.len() == 24 * 3
+    for i in 0..d.positions.len() {
+        assert std.f32.abs(d.positions[i].y) < 1.0e-6
+        assert d.normals[i].distance(v3(0.0, 1.0, 0.0)) < 1.0e-6
+        assert d.uvs[i].u >= -1.0e-6 && d.uvs[i].u <= 1.0 + 1.0e-6
+        assert d.uvs[i].v >= -1.0e-6 && d.uvs[i].v <= 1.0 + 1.0e-6
+    }
+    assert Mesh3D.disc(0.5, 2).positions.is_empty()
+    assert Mesh3D.disc(0.0, 12).positions.is_empty()
+}
+
+test "bloodshot.mesh3d_parts: hex_nut, arc_shell, perforated_plate, and lathe_scalloped" {
+    // Solid chamfered hex bolt head (genus 0 => chi = 2).
+    let bolt = Mesh3D.hex_nut(1.0, 0.5, 0.0, 0.08)
+    assert test_mesh_clean(bolt)
+    let (bad_b, chi_b) = test_topology(bolt, 1.0e-5)
+    assert bad_b == 0 && chi_b == 2i64
+    let v_bolt = test_signed_volume(bolt)
+    // Unchamfered hex area = sqrt(3)/2 * W^2 = 0.8660; * 0.5 = 0.4330.
+    assert v_bolt > 0.3 && v_bolt < 0.433
+
+    // Bored chamfered hex nut (genus 1 => chi = 0), including clamped large bore.
+    let nut = Mesh3D.hex_nut(1.0, 0.5, 0.25, 0.06)
+    assert test_mesh_clean(nut)
+    let (bad_n, chi_n) = test_topology(nut, 1.0e-5)
+    assert bad_n == 0 && chi_n == 0i64
+    assert test_signed_volume(nut) > 0.15 && test_signed_volume(nut) < v_bolt
+    let nut_big = Mesh3D.hex_nut(1.0, 0.5, 9.0, 0.5)
+    assert test_mesh_clean(nut_big) && test_topology(nut_big, 1.0e-5).0 == 0
+    assert test_meshes_identical(nut, Mesh3D.hex_nut(1.0, 0.5, 0.25, 0.06))
+
+    // Partial arc shell (genus 0), negative sweep, full ring (genus 1), and solid wedge.
+    let arc = Mesh3D.arc_shell(ArcShellOptions {
+        r_inner: 0.4, r_outer: 0.5, height: 0.8, start_rad: 0.2, sweep_rad: 1.5 * std.f32.PI, segments: 24
+    })
+    assert test_mesh_clean(arc)
+    let (bad_a, chi_a) = test_topology(arc, 1.0e-5)
+    assert bad_a == 0 && chi_a == 2i64 && test_signed_volume(arc) > 0.1
+    let arc_neg = Mesh3D.arc_shell(ArcShellOptions {
+        r_inner: 0.4, r_outer: 0.5, height: 0.8, start_rad: 1.0, sweep_rad: -std.f32.PI, segments: 16
+    })
+    assert test_mesh_clean(arc_neg) && test_topology(arc_neg, 1.0e-5).0 == 0 && test_signed_volume(arc_neg) > 0.05
+    let ring = Mesh3D.arc_shell(ArcShellOptions {
+        r_inner: 0.4, r_outer: 0.5, height: 0.8, start_rad: 0.0, sweep_rad: std.f32.TAU, segments: 24
+    })
+    let (bad_r, chi_r) = test_topology(ring, 1.0e-5)
+    assert test_mesh_clean(ring) && bad_r == 0 && chi_r == 0i64
+    let wedge = Mesh3D.arc_shell(ArcShellOptions {
+        r_inner: 0.0, r_outer: 0.5, height: 0.6, start_rad: 0.0, sweep_rad: 0.5 * std.f32.PI, segments: 12
+    })
+    assert test_mesh_clean(wedge) && test_topology(wedge, 1.0e-5).0 == 0 && test_signed_volume(wedge) > 0.05
+
+    // 6x6 chamfered perforated plate: watertight, 0 boundary edges, genus 36 => chi = 2 - 72 = -70.
+    let plate_opts = PerforatedPlateOptions {
+        width: 1.0, depth: 1.0, thickness: 0.04, margin: 0.08,
+        cols: 6u32, rows: 6u32, hole_radius: 0.04, chamfer: 0.005, hole_segs: 12u32
+    }
+    let plate = Mesh3D.perforated_plate(plate_opts)
+    assert test_mesh_clean(plate)
+    let (bad_p, chi_p) = test_topology(plate, 1.0e-5)
+    assert bad_p == 0 && chi_p == -70i64
+    let vp = test_signed_volume(plate)
+    assert vp > 0.02 && vp < 0.04
+    assert test_meshes_identical(plate, Mesh3D.perforated_plate(plate_opts))
+
+    // Non-square 3x2 plate with zero margin, zero chamfer, non-multiple-of-4 hole_segs (10 -> 12).
+    let p0 = Mesh3D.perforated_plate(PerforatedPlateOptions {
+        width: 0.9, depth: 0.4, thickness: 0.03, margin: 0.0,
+        cols: 3u32, rows: 2u32, hole_radius: 0.05, chamfer: 0.0, hole_segs: 10u32
+    })
+    let (bad_p0, chi_p0) = test_topology(p0, 1.0e-5)
+    assert test_mesh_clean(p0) && bad_p0 == 0 && chi_p0 == -10i64
+    assert Mesh3D.perforated_plate(PerforatedPlateOptions { margin: 0.6 }).positions.is_empty()
+
+    // Per-station scalloped lathe: 0 amp at rim/base => exact circle, nonzero mid => fluted.
+    let prof = [
+        profile3d(0.0, 0.0),
+        profile3d(0.5, 0.0),
+        profile3d(0.5, 0.5),
+        profile3d(0.5, 1.0),
+        profile3d(0.0, 1.0),
+    ]
+    let amps = [0.0f32, 0.0, 0.12, 0.0, 0.0]
+    let cup = Mesh3D.lathe_scalloped(prof, amps, ScallopOptions {
+        segments: 48u32, flutes: 12u32, shape_power: 1.35, crease_deg: 40.0, arclen_skip_caps: true
+    })
+    assert test_mesh_clean(cup)
+    let (bad_c, chi_c) = test_topology(cup, 1.0e-5)
+    assert bad_c == 0 && chi_c == 2i64
+    let mid_min = 10.0f32
+    let mid_max = 0.0f32
+    for i in 0..cup.positions.len() {
+        let p = cup.positions[i]
+        let r = std.f32.hypot(p.x, p.z)
+        if std.f32.abs(p.y - 1.0) < 1.0e-5 && r > 1.0e-4 {
+            assert std.f32.abs(r - 0.5) < 1.0e-5
+            assert std.f32.abs(cup.uvs[i].v - 1.0) < 1.0e-5
+        } else if std.f32.abs(p.y) < 1.0e-5 && r > 1.0e-4 {
+            assert std.f32.abs(r - 0.5) < 1.0e-5
+            assert std.f32.abs(cup.uvs[i].v) < 1.0e-5
+        } else if std.f32.abs(p.y - 0.5) < 1.0e-5 {
+            if r < mid_min { mid_min = r }
+            if r > mid_max { mid_max = r }
+        }
+    }
+    assert mid_min < 0.45 && mid_max > 0.55
+    // Convex shaping (shape_power < 1) encloses strictly more volume than concave (shape_power > 1).
+    let convex = Mesh3D.lathe_scalloped(prof, amps, ScallopOptions {
+        segments: 48u32, flutes: 12u32, shape_power: 0.65, crease_deg: 40.0
+    })
+    assert test_signed_volume(convex) > test_signed_volume(cup)
+}

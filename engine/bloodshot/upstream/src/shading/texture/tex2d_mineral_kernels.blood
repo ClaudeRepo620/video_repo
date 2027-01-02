@@ -1,0 +1,470 @@
+/// Per-mineral procedural evaluators for `tex2d_mineral.blood`
+/// (`ConcreteBroken`, `Sand`, `Basalt`).
+/// All items are `priv` with the `mineral_` prefix and perform zero allocations.
+namespace bloodshot
+
+// ── 2. ConcreteBroken (natural 0.6 m) ────────────────────────────────────────
+
+@derive(Copy)
+priv struct MineralAggHit {
+    priv mask: f32 = 0.0f32, priv rim: f32 = 0.0f32, priv socket: f32 = 0.0f32, priv h_off: f32 = 0.0f32
+    priv r: f32 = 0.3f32, priv g: f32 = 0.3f32, priv b: f32 = 0.3f32, priv rough: f32 = 0.65f32
+}
+
+priv fn mineral_agg_layer(
+    c: MineralContext, u: f32, v: f32, cell_m: f32, d_min: f32, d_max: f32,
+    prob: f32, socket_prob: f32, edge_j: f32, seed: u32,
+) -> MineralAggHit {
+    let bw = mineral_band(c, d_max, 0.9f32, 2.2f32)
+    if bw <= 0.0f32 { return MineralAggHit {} }
+    let gr = mineral_grid(c, u, v, cell_m, 3i32)
+    let aa = 0.7f32 * c.texel_m
+    let best = MineralAggHit {}
+    let best_z = -1.0f32
+    for j in -1i32..=1i32 {
+        let wy = tex2d_mod_i32(gr.iy + j, gr.p)
+        for i in -1i32..=1i32 {
+            let h0 = mineral_hash2(seed, tex2d_mod_i32(gr.ix + i, gr.p), wy)
+            let h1 = mineral_mix(h0)
+            if mineral_u01(h1) > prob { continue }
+            let dx = (gr.fx - (i.to_f32() + 0.08f32 + 0.84f32 * noise_jitter(h0))) * gr.cell
+            let dy = (gr.fy - (j.to_f32() + 0.08f32 + 0.84f32 * noise_jitter(h0 >> 16u32))) * gr.cell
+            let h2 = mineral_mix(h1)
+            let diam = lerp_f32(d_min, d_max, mineral_u01(h2))
+            let rad = std.f32.min(0.5f32 * diam, 0.45f32 * gr.cell)
+            // As far as the corner of the most lopsided chip, roughened outline and all.
+            let reach = rad * 1.72f32 + 1.58f32 * (aa + 0.0003f32)
+            if dx * dx + dy * dy > reach * reach { continue }
+            let h3 = mineral_mix(h2)
+            let (sr, cr) = std.f32.sin_cos(mineral_u01(h3) * std.f32.TAU)
+            let aspect = 0.56f32 + 0.44f32 * mineral_u01(mineral_mix(h3 ^ 0x7777u32))
+            let lx = dx * cr + dy * sr
+            let ly = (-dx * sr + dy * cr) / aspect
+            // 6-plane irregular crushed-stone chip with noise-roughened fracture outline.
+            let sd = -rad
+            let hs = h3
+            for k in 0u32..6u32 {
+                hs = mineral_mix(hs)
+                let (sa, ca) = std.f32.sin_cos(k.to_f32() * 1.0471976f32 + mineral_s11(hs) * 0.36f32)
+                let pr = rad * (0.62f32 + 0.34f32 * mineral_u01(mineral_mix(hs ^ 0x3333u32)))
+                sd = std.f32.max(sd, lx * ca + ly * sa - pr)
+            }
+            sd += edge_j * rad * 0.13f32
+            if sd > aa + 0.0003f32 { continue }
+            let h4 = mineral_mix(hs)
+            let z_prio = mineral_u01(h4)
+            let m = (1.0f32 - mineral_smooth(-aa, aa, sd)) * bw
+            // Subtle, irregular debonded hairline (not a uniform cartoon outline).
+            let rim_gate = mineral_smooth(-0.15f32, 0.45f32, edge_j + mineral_s11(mineral_mix(h4 ^ 0x19u32)) * 0.3f32)
+            let rim = (1.0f32 - mineral_smooth(0.0f32, std.f32.max(aa, 0.00028f32), std.f32.abs(sd))) * rim_gate * bw
+            if m > 0.01f32 && z_prio > best_z {
+                best_z = z_prio
+                let h5 = mineral_mix(h4)
+                if mineral_u01(h5) < socket_prob {
+                    let dep = mineral_clamp(-sd / std.f32.max(rad * 0.50f32, 1.0e-5f32), 0.0f32, 1.0f32)
+                    let s_dep = (0.0014f32 + 0.0022f32 * (diam / d_max)) * std.f32.sqrt(dep)
+                    best = MineralAggHit { rim: rim * 0.6f32, socket: m, h_off: -s_dep * m, rough: 0.91f32 }
+                } else {
+                    let h6 = mineral_mix(h5)
+                    let tx = mineral_s11(h6) * 0.42f32
+                    let ty = mineral_s11(mineral_mix(h6 ^ 0x5555u32)) * 0.42f32
+                    // Multi-plane cleavage: some chips have a sharp ridge, some sit nearly flush.
+                    let c1 = -std.f32.abs(lx * 0.18f32 - ly * 0.12f32 + rad * 0.04f32 * mineral_s11(h5))
+                    let c2 = -std.f32.abs(lx * 0.08f32 + ly * 0.16f32)
+                    let ridge = if (h6 & 3u32) == 0u32 { 0.0f32 } else if (h6 & 1u32) == 0u32 { c1 } else { std.f32.max(c1, c2) * 0.8f32 }
+                    let bev_w = rad * (0.06f32 + 0.12f32 * mineral_u01(mineral_mix(h6 ^ 0x2222u32)))
+                    let bevel = mineral_clamp(-sd / std.f32.max(bev_w, aa), 0.0f32, 1.0f32)
+                    let burial = lerp_f32(-0.0002f32, 0.0015f32, mineral_u01(mineral_mix(h6 ^ 0x9999u32)))
+                    let ku = mineral_u01(mineral_mix(h6))
+                    let tv = mineral_u01(mineral_mix(h5 ^ 0x1234u32))
+                    let (cr_c, cg_c, cb_c, rg_c) = if ku < 0.54f32 {
+                        let v0 = 0.19f32 + 0.16f32 * tv
+                        (v0 + 0.006f32, v0 + 0.002f32, v0 - 0.006f32, 0.60f32 + 0.18f32 * tv)
+                    } else if ku < 0.82f32 {
+                        let v0 = 0.16f32 + 0.14f32 * tv
+                        (v0 * 1.12f32, v0 * 0.89f32, v0 * 0.66f32, 0.46f32 + 0.18f32 * tv)
+                    } else {
+                        let v0 = 0.46f32 + 0.16f32 * tv
+                        (v0 + 0.012f32, v0, v0 - 0.025f32, 0.34f32 + 0.22f32 * tv)
+                    }
+                    best = MineralAggHit {
+                        mask: m, rim, h_off: (burial + lx * tx + ly * ty + ridge) * bevel * m,
+                        r: cr_c, g: cg_c, b: cb_c, rough: rg_c,
+                    }
+                }
+            } else if rim > best.rim && best.mask < 0.5f32 {
+                best.rim = rim
+            }
+        }
+    }
+    best
+}
+
+priv fn mineral_concrete_broken(c: MineralContext, u: f32, v: f32) -> MineralTexel {
+    let s0 = mineral_subseed(c, 201u32)
+    let wu = u + mineral_fbm(c, u, v, 3i32, 2i32, 4u32, 0.58f32, s0) * 0.045f32
+    let wv = v + mineral_fbm(c, u, v, -2i32, 3i32, 4u32, 0.58f32, s0 ^ 0x4321u32) * 0.045f32
+    let macro_r = mineral_ridged(c, wu, wv, 3i32, 1i32, 5u32, 0.62f32, mineral_subseed(c, 202u32)) - 0.5f32
+    let macro_f = mineral_fbm(c, wu, wv, 4i32, -2i32, 4u32, 0.58f32, mineral_subseed(c, 203u32))
+    let mp = mineral_period(c, 0.012f32, 6i32)
+    let med = mineral_ridged(c, wu, wv, mp, mp / 2i32, 3u32, 0.68f32, mineral_subseed(c, 204u32)) - 0.5f32
+    let grit = mineral_grit(c, u, v, 0.0045f32, mineral_subseed(c, 205u32))
+    let micro = mineral_grit(c, u, v, 0.0018f32, mineral_subseed(c, 209u32))
+
+    // Dramatic jagged fracture planes + crunchy crystalline paste.
+    let h_macro = 0.0034f32 * macro_f + 0.0028f32 * macro_r
+    let h = h_macro + 0.00090f32 * med + 0.00032f32 * grit + 0.00028f32 * micro
+    let base = 0.445f32 + 0.072f32 * macro_f + 0.058f32 * med + 0.046f32 * grit + 0.052f32 * micro
+    let r = base + 0.018f32; let g = base + 0.004f32; let b = base - 0.028f32
+    let rough = mineral_clamp(0.89f32 + 0.06f32 * micro - 0.05f32 * med, 0.78f32, 0.97f32)
+
+    // Embedded irregular sand grains (0.5..3 mm: clear, tan, dark), skewed toward finer sizes.
+    let sand_bw = mineral_band(c, 0.0022f32, 0.8f32, 2.0f32)
+    if sand_bw > 0.0f32 {
+        let sg = mineral_grid(c, u, v, 0.0024f32, 4i32)
+        let ss = mineral_subseed(c, 206u32)
+        let aa = 0.6f32 * c.texel_m
+        for j in -1i32..=1i32 {
+            let wy = tex2d_mod_i32(sg.iy + j, sg.p)
+            for i in -1i32..=1i32 {
+                let h0 = mineral_hash2(ss, tex2d_mod_i32(sg.ix + i, sg.p), wy)
+                let h1 = mineral_mix(h0)
+                if mineral_u01(h1) > 0.78f32 { continue }
+                let dx = (sg.fx - (i.to_f32() + noise_jitter(h0))) * sg.cell
+                let dy = (sg.fy - (j.to_f32() + noise_jitter(h0 >> 16u32))) * sg.cell
+                let h2 = mineral_mix(h1)
+                let us = mineral_u01(h2)
+                let rad = std.f32.min(0.5f32 * lerp_f32(0.0006f32, 0.0029f32, us * (0.45f32 + 0.55f32 * us)), 0.45f32 * sg.cell)
+                if dx * dx + dy * dy > (rad * 1.35f32 + aa) * (rad * 1.35f32 + aa) { continue }
+                let (sa, ca) = std.f32.sin_cos(mineral_u01(mineral_mix(h2 ^ 0x31u32)) * std.f32.PI)
+                let lx = dx * ca + dy * sa
+                let ly = (-dx * sa + dy * ca) * (1.15f32 + 0.55f32 * mineral_u01(mineral_mix(h1 ^ 0x7u32)))
+                let d = std.f32.sqrt(lx * lx + ly * ly) + micro * rad * 0.35f32
+                let gm = (1.0f32 - mineral_smooth(rad - aa, rad + aa, d)) * sand_bw * 0.85f32
+                if gm > 0.0f32 {
+                    let h3 = mineral_mix(h2)
+                    let ku = mineral_u01(h3)
+                    let tv = mineral_u01(mineral_mix(h3 ^ 0x55u32))
+                    let (gr_c, gg_c, gb_c, grg) = if ku < 0.44f32 {
+                        let v0 = 0.54f32 + 0.14f32 * tv; (v0, v0 * 0.96f32, v0 * 0.88f32, 0.38f32)
+                    } else if ku < 0.82f32 {
+                        let v0 = 0.32f32 + 0.14f32 * tv; (v0 * 1.12f32, v0 * 0.90f32, v0 * 0.65f32, 0.65f32)
+                    } else {
+                        let v0 = 0.09f32 + 0.08f32 * tv; (v0, v0, v0 * 1.04f32, 0.52f32)
+                    }
+                    let q = mineral_clamp(d / std.f32.max(rad, 1.0e-6f32), 0.0f32, 1.0f32)
+                    r = lerp_f32(r, gr_c, gm); g = lerp_f32(g, gg_c, gm); b = lerp_f32(b, gb_c, gm)
+                    rough = lerp_f32(rough, grg, gm)
+                    h += (1.0f32 - q) * rad * 0.50f32 * gm * (if (h3 & 7u32) == 0u32 { -0.8f32 } else { 1.0f32 })
+                }
+            }
+        }
+    }
+
+    // Subtle warp on aggregate coordinates so edges are crushed rock, never CAD polygons.
+    let aw = 0.00085f32 / c.size_m
+    let au = u + grit * aw; let av = v + med * aw
+    let ej = 0.65f32 * grit + 0.35f32 * micro
+    let a1 = mineral_agg_layer(c, au, av, 0.0128f32, 0.006f32, 0.012f32, 0.66f32, 0.18f32, ej, mineral_subseed(c, 207u32))
+    let a2 = mineral_agg_layer(c, au, av, 0.0076f32, 0.004f32, 0.0076f32, 0.60f32, 0.16f32, ej, mineral_subseed(c, 208u32))
+    let agg = if a1.mask + a1.socket >= a2.mask + a2.socket { a1 } else { a2 }
+    if agg.mask > 0.0f32 {
+        // Crisp flat-cleaved stone facet with subtle internal grain and light paste dusting.
+        let h_chip = h_macro + 0.00007f32 * med + 0.000045f32 * grit + 0.00003f32 * micro + agg.h_off
+        h = lerp_f32(h, h_chip, agg.mask)
+        let fv = 1.0f32 + 0.18f32 * grit + 0.10f32 * micro
+        let cling = mineral_smooth(0.10f32, 0.55f32, med + 0.4f32 * grit) * (0.22f32 + 0.28f32 * c.age)
+        let cr = lerp_f32(agg.r * fv, 0.46f32, cling)
+        let cg = lerp_f32(agg.g * fv, 0.44f32, cling)
+        let cb = lerp_f32(agg.b * fv, 0.40f32, cling)
+        r = lerp_f32(r, cr, agg.mask); g = lerp_f32(g, cg, agg.mask); b = lerp_f32(b, cb, agg.mask)
+        rough = lerp_f32(rough, lerp_f32(agg.rough, 0.90f32, cling), agg.mask)
+    } else if agg.socket > 0.0f32 {
+        h += agg.h_off + 0.00015f32 * micro * agg.socket
+        let sk = 1.0f32 - 0.36f32 * agg.socket
+        r *= sk; g *= sk; b *= sk
+        rough = lerp_f32(rough, 0.93f32, agg.socket)
+    }
+    let rim = std.f32.max(a1.rim, a2.rim) * (1.0f32 - 0.65f32 * agg.mask)
+    h -= 0.00028f32 * rim
+    let rk = 1.0f32 - 0.26f32 * rim
+    r *= rk; g *= rk; b *= rk
+    rough = lerp_f32(rough, 0.95f32, rim)
+
+    // Cavity darkening + pale cement dust in low spots and sockets.
+    let low = mineral_smooth(0.0003f32, -0.0028f32, h_macro + agg.h_off * 0.5f32)
+    let ck = 1.0f32 - 0.22f32 * low
+    r *= ck; g *= ck; b *= ck
+    let dust = (low * 0.52f32 + agg.socket * 0.32f32) * (0.28f32 + 0.62f32 * c.age)
+    r = lerp_f32(r, 0.49f32, dust); g = lerp_f32(g, 0.468f32, dust); b = lerp_f32(b, 0.425f32, dust)
+    mineral_finish(c, r, g, b, h, lerp_f32(rough, 0.95f32, dust))
+}
+
+// ── 3. Sand (natural 0.24 m) ─────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct MineralSandHit { priv h: f32 = -1.0f32, priv q: f32 = 1.0f32, priv id: u32 = 0u32 }
+
+@inline priv fn mineral_sand_pack(
+    c: MineralContext, u: f32, v: f32, cell_m: f32, d_min: f32, d_max: f32,
+    z_bias: f32, seed: u32, prev: MineralSandHit,
+) -> MineralSandHit {
+    let gr = mineral_grid(c, u, v, cell_m, 4i32)
+    let best = prev
+    for j in -1i32..=1i32 {
+        let wy = tex2d_mod_i32(gr.iy + j, gr.p)
+        for i in -1i32..=1i32 {
+            let h0 = mineral_hash2(seed, tex2d_mod_i32(gr.ix + i, gr.p), wy)
+            let dx = (gr.fx - (i.to_f32() + 0.06f32 + 0.88f32 * noise_jitter(h0))) * gr.cell
+            let dy = (gr.fy - (j.to_f32() + 0.06f32 + 0.88f32 * noise_jitter(h0 >> 16u32))) * gr.cell
+            let h1 = mineral_mix(h0)
+            let rad = std.f32.min(0.5f32 * lerp_f32(d_min, d_max, mineral_u01(h1)), 0.98f32 * gr.cell)
+            if dx * dx + dy * dy >= rad * rad * 1.18f32 { continue }
+            let h2 = mineral_mix(h1)
+            // Sub-rounded ellipsoidal grain with random orientation (not a perfect sphere).
+            let (sa, ca) = std.f32.sin_cos(mineral_u01(h2) * std.f32.PI)
+            let aspect = 1.0f32 + 0.42f32 * mineral_u01(mineral_mix(h2 ^ 0x1357u32))
+            let lx = (dx * ca + dy * sa) / (rad * 1.06f32)
+            let ly = (-dx * sa + dy * ca) * aspect / (rad * 1.06f32)
+            let q2 = lx * lx + ly * ly
+            if q2 >= 1.0f32 { continue }
+            let h3 = mineral_mix(h2)
+            let dome = rad * 0.70f32 * std.f32.sqrt(1.0f32 - q2)
+            let tilt = (dx * mineral_s11(h3) + dy * mineral_s11(mineral_mix(h3 ^ 0x5a5au32))) * 0.30f32 * (1.0f32 - q2)
+            let gh = z_bias + mineral_u01(mineral_mix(h1 ^ 0x3c3cu32)) * 0.000085f32 + dome + tilt
+            if gh > best.h { best = MineralSandHit { h: gh, q: std.f32.sqrt(q2), id: h3 } }
+        }
+    }
+    best
+}
+
+priv fn mineral_sand(c: MineralContext, u: f32, v: f32) -> MineralTexel {
+    let s_mac = mineral_subseed(c, 301u32)
+    let wx = mineral_fbm(c, u, v, 3i32, 1i32, 3u32, 0.52f32, s_mac) * 0.05f32
+    let wy = mineral_fbm(c, u, v, -1i32, 3i32, 3u32, 0.52f32, s_mac ^ 0x99u32) * 0.05f32
+    let cp = mineral_period(c, 0.030f32, 3i32)
+    let clump = mineral_fbm(c, u + wx, v + wy, cp, cp / 3i32, 3u32, 0.55f32, mineral_subseed(c, 302u32))
+    let streak_w = mineral_band(c, 0.018f32, 1.0f32, 2.5f32)
+    let streak = if streak_w > 0.0f32 {
+        let s1 = mineral_grad_xy(u + wx * 1.6f32, v + wy * 2.0f32, mineral_period(c, 0.042f32, 4i32),
+            mineral_period(c, 0.016f32, 6i32), mineral_subseed(c, 303u32))
+        let s2 = mineral_grad_xy(u - wy * 1.2f32, v + wx * 1.4f32, mineral_period(c, 0.029f32, 5i32),
+            mineral_period(c, 0.011f32, 8i32), mineral_subseed(c, 306u32))
+        mineral_smooth(0.08f32, 0.68f32, 0.6f32 * s1 + 0.4f32 * s2) * streak_w
+    } else { 0.0f32 }
+
+    let mean_r = 0.566f32 * (1.0f32 + 0.042f32 * clump - 0.055f32 * streak)
+    let mean_g = 0.384f32 * (1.0f32 + 0.038f32 * clump - 0.058f32 * streak)
+    let mean_b = 0.212f32 * (1.0f32 + 0.032f32 * clump - 0.052f32 * streak)
+    let h_mac = 0.00028f32 * clump
+    let gw = mineral_band(c, 0.00022f32, 0.70f32, 1.55f32)
+    if gw <= 0.0f32 {
+        return mineral_finish(c, mean_r, mean_g, mean_b, h_mac,
+            mineral_clamp(0.78f32 - 0.03f32 * clump + 0.04f32 * c.age, 0.65f32, 0.90f32))
+    }
+
+    let hit = mineral_sand_pack(c, u, v, 0.00022f32, 0.00016f32, 0.00032f32, 0.0f32, mineral_subseed(c, 304u32), MineralSandHit {})
+    hit = mineral_sand_pack(c, u, v, 0.00017f32, 0.00012f32, 0.00025f32, -0.00004f32, mineral_subseed(c, 305u32), hit)
+    let (gr, gg, gb, grg, gh) = if hit.h > -0.5f32 {
+        let hm = mineral_mix(hit.id)
+        let hv = mineral_u01(mineral_mix(hm))
+        let roll = mineral_u01(hm)
+        // ~4% dark heavy minerals, locally enriched in faint 1..4 cm streaks.
+        let dark_p = mineral_clamp(0.032f32 + 0.048f32 * streak, 0.02f32, 0.085f32)
+        let (cr, cg, cb, rg0) = if roll < dark_p {
+            let v0 = 0.055f32 + 0.045f32 * hv
+            (v0 * 1.12f32, v0, v0 * 0.92f32, 0.34f32 + 0.18f32 * hv)
+        } else if roll < dark_p + 0.06f32 {
+            (0.66f32 + 0.10f32 * hv, 0.30f32 + 0.07f32 * hv, 0.125f32 + 0.045f32 * hv, 0.50f32 + 0.16f32 * hv)
+        } else if roll < dark_p + 0.18f32 {
+            // 12% clear pale quartz (warm-tinted by surrounding golden sand, crisp glint).
+            let v0 = 0.69f32 + 0.11f32 * hv
+            (v0, v0 * 0.86f32, v0 * 0.66f32, 0.24f32 + 0.16f32 * hv)
+        } else {
+            // ~78% honey and amber iron-stained quartz.
+            (lerp_f32(0.55f32, 0.74f32, hv), lerp_f32(0.35f32, 0.52f32, hv),
+             lerp_f32(0.165f32, 0.285f32, hv), 0.46f32 + 0.18f32 * (1.0f32 - hv))
+        }
+        let crev = mineral_smooth(0.52f32, 1.0f32, hit.q)
+        let ao = 1.0f32 - 0.30f32 * crev
+        (cr * ao, cg * ao * (1.0f32 - 0.04f32 * crev), cb * ao * (1.0f32 - 0.07f32 * crev),
+         lerp_f32(rg0, 0.92f32, crev), hit.h)
+    } else { (0.31f32, 0.195f32, 0.10f32, 0.94f32, -0.00008f32) }
+
+    let mod_k = 1.012f32 + 0.036f32 * clump - 0.022f32 * streak
+    mineral_finish(c,
+        lerp_f32(mean_r, gr * mod_k, gw),
+        lerp_f32(mean_g, gg * mod_k, gw),
+        lerp_f32(mean_b, gb * mod_k, gw),
+        h_mac + gh * gw, lerp_f32(0.78f32, grg + 0.06f32 * c.age, gw))
+}
+
+// ── 4. Basalt (natural 0.7 m) ────────────────────────────────────────────────
+
+@derive(Copy)
+priv struct MineralVesicleTier {
+    priv cell_m: f32, priv d_min: f32, priv d_max: f32
+    priv p_lo: f32, priv p_hi: f32, priv seed: u32, priv cl_seed: u32
+}
+
+priv fn mineral_vesicle_tier(
+    c: MineralContext, u: f32, v: f32, tier: MineralVesicleTier, flow_ang: f32, rim_n: f32,
+) -> MineralPit {
+    let (cell_m, d_min, d_max) = (tier.cell_m, tier.d_min, tier.d_max)
+    let (p_lo, p_hi, seed, cl_seed) = (tier.p_lo, tier.p_hi, tier.seed, tier.cl_seed)
+    if mineral_band(c, d_max, 0.9f32, 2.2f32) <= 0.0f32 { return MineralPit {} }
+    let gr = mineral_grid(c, u, v, cell_m, 3i32)
+    let inv_p = 1.0f32 / gr.p.to_f32()
+    let aa = 0.65f32 * c.texel_m
+    let out = MineralPit {}
+    for j in -1i32..=1i32 {
+        let wy = tex2d_mod_i32(gr.iy + j, gr.p)
+        for i in -1i32..=1i32 {
+            let wx = tex2d_mod_i32(gr.ix + i, gr.p)
+            let h0 = mineral_hash2(seed, wx, wy)
+            let h1 = mineral_mix(h0)
+            let roll = mineral_u01(h1)
+            if roll > p_hi { continue }
+            let ox = noise_jitter(h0); let oy = noise_jitter(h0 >> 16u32)
+            let dx = (gr.fx - (i.to_f32() + ox)) * gr.cell
+            let dy = (gr.fy - (j.to_f32() + oy)) * gr.cell
+            let h2 = mineral_mix(h1)
+            let us = mineral_u01(h2)
+            let diam = lerp_f32(d_min, d_max, us * us)
+            let rx = std.f32.min(0.5f32 * diam, 0.46f32 * gr.cell)
+            if dx * dx + dy * dy > (rx * 1.34f32 + 1.08f32 * aa) * (rx * 1.34f32 + 1.08f32 * aa) { continue }
+            let cl = 0.5f32 + 0.5f32 * mineral_grad_rot((wx.to_f32() + ox) * inv_p, (wy.to_f32() + oy) * inv_p, 3i32, -2i32, cl_seed)
+            if roll > lerp_f32(p_lo, p_hi, mineral_smooth(0.25f32, 0.78f32, cl)) { continue }
+            let h3 = mineral_mix(h2)
+            let ry = rx / (1.20f32 + 0.95f32 * mineral_u01(h3))
+            let vis = mineral_band(c, 2.0f32 * ry, 0.65f32, 1.8f32)
+            if vis <= 0.0f32 { continue }
+            let (sa, ca) = std.f32.sin_cos(flow_ang + mineral_s11(mineral_mix(h3 ^ 0x4444u32)) * 0.36f32)
+            let lx = (dx * ca + dy * sa) / std.f32.max(rx, 1.0e-6f32)
+            let ly = (-dx * sa + dy * ca) / std.f32.max(ry, 1.0e-6f32)
+            let q = std.f32.sqrt(lx * lx + ly * ly) + 0.34f32 * rim_n
+            let q_aa = aa / std.f32.max(ry, 1.0e-6f32)
+            if q < 1.0f32 + q_aa {
+                let inside = 1.0f32 - mineral_smooth(std.f32.max(0.0f32, 1.0f32 - std.f32.max(0.20f32, q_aa)), 1.0f32 + 0.5f32 * q_aa, q)
+                let qc = mineral_clamp(q, 0.0f32, 1.0f32)
+                let bowl = std.f32.sqrt(std.f32.max(0.0f32, 1.0f32 - qc * qc))
+                let dep = mineral_clamp(diam * 0.55f32, 0.00045f32, 0.0038f32) * bowl * (1.0f32 + 0.22f32 * rim_n) * inside * vis
+                out.depth = std.f32.max(out.depth, dep)
+                out.cavity = std.f32.max(out.cavity, (0.42f32 + 0.58f32 * bowl) * inside * vis)
+            }
+        }
+    }
+    out
+}
+
+priv fn mineral_basalt(c: MineralContext, u: f32, v: f32) -> MineralTexel {
+    let s0 = mineral_subseed(c, 401u32)
+    let wu = u + mineral_fbm(c, u, v, 3i32, 2i32, 4u32, 0.56f32, s0) * 0.045f32
+    let wv = v + mineral_fbm(c, u, v, -2i32, 3i32, 4u32, 0.56f32, s0 ^ 0x88u32) * 0.045f32
+    let mac = mineral_fbm(c, wu, wv, 3i32, 2i32, 5u32, 0.60f32, mineral_subseed(c, 402u32))
+    let rdg = mineral_ridged(c, wu, wv, 4i32, -3i32, 5u32, 0.64f32, mineral_subseed(c, 403u32)) - 0.5f32
+    let mp = mineral_period(c, 0.018f32, 5i32)
+    let med = mineral_ridged(c, wu, wv, mp, mp / 2i32, 3u32, 0.66f32, mineral_subseed(c, 413u32)) - 0.5f32
+    let grit = mineral_grit(c, u, v, 0.0055f32, mineral_subseed(c, 404u32))
+    let micro = mineral_grit(c, u, v, 0.0022f32, mineral_subseed(c, 414u32))
+
+    // Charcoal to blue-grey fine aphanitic groundmass (linear 0.03..0.09).
+    let base = 0.052f32 + 0.016f32 * mac + 0.012f32 * rdg + 0.009f32 * med + 0.010f32 * grit + 0.007f32 * micro
+    let r = base * 0.94f32; let g = base; let b = base * 1.11f32
+    let h = 0.0017f32 * mac + 0.0011f32 * rdg + 0.00042f32 * med + 0.00014f32 * grit + 0.00017f32 * micro
+    let rough = mineral_clamp(0.76f32 - 0.08f32 * mac + 0.07f32 * grit + 0.05f32 * micro, 0.60f32, 0.90f32)
+
+    // Subtle lighter ~1 mm plagioclase laths embedded in the groundmass.
+    let lw = mineral_band(c, 0.0011f32, 0.8f32, 2.0f32)
+    if lw > 0.0f32 {
+        let lg = mineral_grid(c, u, v, 0.0026f32, 4i32)
+        let ls = mineral_subseed(c, 405u32)
+        let aa = 0.55f32 * c.texel_m
+        let (most_l, most_w) = (std.f32.min(0.00066f32, 0.45f32 * lg.cell), std.f32.min(0.00013f32, 0.45f32 * lg.cell))
+        let reach2 = (most_l + aa) * (most_l + aa) + (most_w + aa) * (most_w + aa)
+        for j in -1i32..=1i32 {
+            let wy = tex2d_mod_i32(lg.iy + j, lg.p)
+            for i in -1i32..=1i32 {
+                let h0 = mineral_hash2(ls, tex2d_mod_i32(lg.ix + i, lg.p), wy)
+                let h1 = mineral_mix(h0)
+                if mineral_u01(h1) > 0.30f32 { continue }
+                let dx = (lg.fx - (i.to_f32() + noise_jitter(h0))) * lg.cell
+                let dy = (lg.fy - (j.to_f32() + noise_jitter(h0 >> 16u32))) * lg.cell
+                if dx * dx + dy * dy > reach2 { continue }
+                let h2 = mineral_mix(h1)
+                let (sa, ca) = std.f32.sin_cos(mineral_u01(h2) * std.f32.PI)
+                let hl = std.f32.min(0.00032f32 + 0.00034f32 * mineral_u01(mineral_mix(h2 ^ 0x11u32)), most_l)
+                let hw = std.f32.min(0.00008f32 + 0.00005f32 * mineral_u01(mineral_mix(h2 ^ 0x22u32)), most_w)
+                let sd = std.f32.max(std.f32.abs(dx * ca + dy * sa) - hl, std.f32.abs(-dx * sa + dy * ca) - hw)
+                let m = (1.0f32 - mineral_smooth(-aa * 0.3f32, aa, sd)) * lw * 0.68f32
+                if m > 0.0f32 {
+                    let lv = 0.100f32 + 0.055f32 * mineral_u01(mineral_mix(h1 ^ 0x55u32))
+                    r = lerp_f32(r, lv * 0.96f32, m); g = lerp_f32(g, lv, m); b = lerp_f32(b, lv * 1.05f32, m)
+                    rough = lerp_f32(rough, 0.42f32, m); h += 0.00003f32 * m
+                }
+            }
+        }
+    }
+
+    // Sparse muted olive-brown / dark bottle-green angular olivine specks.
+    let ow = mineral_band(c, 0.0014f32, 0.8f32, 2.0f32)
+    if ow > 0.0f32 {
+        let og = mineral_grid(c, u, v, 0.0085f32, 3i32)
+        let os = mineral_subseed(c, 406u32)
+        let aa = 0.55f32 * c.texel_m
+        for j in -1i32..=1i32 {
+            let wy = tex2d_mod_i32(og.iy + j, og.p)
+            for i in -1i32..=1i32 {
+                let h0 = mineral_hash2(os, tex2d_mod_i32(og.ix + i, og.p), wy)
+                let h1 = mineral_mix(h0)
+                if mineral_u01(h1) > 0.22f32 { continue }
+                let dx = (og.fx - (i.to_f32() + noise_jitter(h0))) * og.cell
+                let dy = (og.fy - (j.to_f32() + noise_jitter(h0 >> 16u32))) * og.cell
+                let rad = std.f32.min(0.0003f32 + 0.00055f32 * mineral_u01(mineral_mix(h1)), 0.45f32 * og.cell)
+                if dx * dx + dy * dy > (rad * 1.45f32 + aa) * (rad * 1.45f32 + aa) { continue }
+                let d = std.f32.sqrt(dx * dx + dy * dy) + micro * rad * 0.45f32
+                let m = (1.0f32 - mineral_smooth(rad - aa, rad + aa, d)) * ow * 0.72f32
+                if m > 0.0f32 {
+                    let tv = mineral_u01(mineral_mix(h1 ^ 0x73u32))
+                    r = lerp_f32(r, 0.082f32 + 0.032f32 * tv, m)
+                    g = lerp_f32(g, 0.078f32 + 0.024f32 * (1.0f32 - tv), m)
+                    b = lerp_f32(b, 0.038f32 + 0.010f32 * tv, m)
+                    rough = lerp_f32(rough, 0.36f32, m); h += 0.00004f32 * m
+                }
+            }
+        }
+    }
+
+    // Clustered, irregular, slightly flow-aligned elliptical vesicles (0.5..8 mm).
+    let flow_ang = 0.32f32 + 0.22f32 * mac
+    let cl_s = mineral_subseed(c, 415u32)
+    let rn = 0.65f32 * grit + 0.35f32 * micro
+    let v1 = mineral_vesicle_tier(c, u, v, MineralVesicleTier { cell_m: 0.012f32, d_min: 0.0020f32, d_max: 0.0080f32, p_lo: 0.18f32, p_hi: 0.64f32, seed: mineral_subseed(c, 407u32), cl_seed: cl_s }, flow_ang, rn)
+    let v2 = mineral_vesicle_tier(c, u, v, MineralVesicleTier { cell_m: 0.0044f32, d_min: 0.0005f32, d_max: 0.0028f32, p_lo: 0.28f32, p_hi: 0.78f32, seed: mineral_subseed(c, 408u32), cl_seed: cl_s }, flow_ang, rn)
+    let ves_d = std.f32.max(v1.depth, v2.depth)
+    let ves_c = std.f32.max(v1.cavity, v2.cavity)
+
+    // Jagged, intermittent cooling micro-cracks with subtle block-step relief.
+    let crack = 0.0f32; let crack_halo = 0.0f32
+    if mineral_period(c, 0.13f32, 4i32).to_f32() < c.nyq * 0.6f32 {
+        let (dm, cid) = mineral_jagged_edge(c, u, v, 0.13f32, 0.013f32, mineral_subseed(c, 411u32))
+        let cmod = mineral_smooth(-0.08f32, 0.36f32, mac * 0.75f32 + rdg * 0.65f32 + 0.08f32)
+        crack = mineral_crack_cov(c, dm, 0.00014f32 + 0.00048f32 * cmod) * cmod
+        crack_halo = (1.0f32 - mineral_smooth(0.0f32, 0.018f32, dm)) * cmod
+        h += mineral_s11(cid) * 0.00022f32 * cmod * mineral_smooth(0.0f32, 0.003f32, dm)
+    }
+
+    // Brown oxidized weathering rind along cracks & exposed patches + pale dust with age.
+    let rind_n = mineral_fbm(c, wu, wv, 4i32, 3i32, 4u32, 0.58f32, mineral_subseed(c, 412u32))
+    let rind = mineral_clamp((mineral_smooth(0.08f32, 0.58f32, rind_n + 0.25f32 * med) * 0.50f32 + crack_halo * 0.45f32) * c.age * 0.65f32, 0.0f32, 0.72f32)
+    r = lerp_f32(r, 0.125f32, rind); g = lerp_f32(g, 0.078f32, rind); b = lerp_f32(b, 0.046f32, rind)
+    rough = lerp_f32(rough, 0.88f32, rind)
+
+    h = h - ves_d - 0.0014f32 * crack
+    let cav = std.f32.max(ves_c, crack)
+    let dk = 1.0f32 - 0.68f32 * cav
+    r *= dk; g *= dk; b *= dk
+    let dust = (ves_c * ves_c * 0.48f32 + crack * 0.38f32) * c.age * (0.25f32 + 0.75f32 * c.age)
+    r = lerp_f32(r, 0.22f32, dust); g = lerp_f32(g, 0.198f32, dust); b = lerp_f32(b, 0.168f32, dust)
+    mineral_finish(c, r, g, b, h, lerp_f32(rough, 0.95f32, cav))
+}

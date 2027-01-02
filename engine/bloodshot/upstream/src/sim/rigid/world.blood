@@ -1,0 +1,673 @@
+/// `RigidWorld` fixed-substep 3D physics world and `RigidTrack` deterministic
+/// replay container (exact quaternion SLERP, shutter sampling, wheel telemetry,
+/// compacted contact events, and joint-break events).
+namespace bloodshot
+
+/// Pre-baked deterministic simulation recording. All `sample*` calls are pure
+/// functions of `t` and safe to call inside `draw`.
+pub struct RigidTrack {
+    pub body_count: u32 = 0
+    pub frame_count: u32 = 0
+    pub wheel_count: u32 = 0
+    pub start_t: f32 = 0.0
+    pub sample_dt: f32 = 0.016666668
+    /// Row-major `frame * body_count + body`.
+    pub poses: Vec<BodyPose> = []
+    /// Row-major `frame * wheel_count + flat_wheel_index`.
+    pub wheels: Vec<WheelSample> = []
+    pub contacts: Vec<ContactEvent> = []
+    pub breaks: Vec<JointBreakEvent> = []
+    pub glue_breaks: Vec<GlueBreakEvent> = []
+}
+
+/// Sample body `body` at time `t` (s) using exact quaternion SLERP and linear
+/// interpolation of position and velocities. Clamps cleanly outside the track.
+pub fn RigidTrack.sample(track: RigidTrack, body: u32, t: f32) -> BodyPose {
+    let bc = track.body_count.to_u64()
+    let fc = track.frame_count.to_u64()
+    let bi = body.to_u64()
+    if bc == 0 || fc == 0 || bi >= bc || track.poses.len() < bc * fc {
+        return BodyPose {}
+    }
+    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || !(t > track.start_t) {
+        return track.poses[bi]
+    }
+    let rel = (t - track.start_t) / track.sample_dt
+    if !(rel > 0.0f32) { return track.poses[bi] }
+    let last = fc - 1
+    if rel >= last.to_f32() {
+        return track.poses[last * bc + bi]
+    }
+    let f0 = std.num.min<u64>(std.f32.floor(rel).to_u64(), last)
+    let f1 = std.num.min<u64>(f0 + 1, last)
+    let u = rel - f0.to_f32()
+    let p0 = track.poses[f0 * bc + bi]
+    let p1 = track.poses[f1 * bc + bi]
+    BodyPose {
+        position: V3.lerp(p0.position, p1.position, u)
+        rotation: RigidQuat.slerp(p0.rotation, p1.rotation, u)
+        velocity: V3.lerp(p0.velocity, p1.velocity, u)
+        angular_velocity: V3.lerp(p0.angular_velocity, p1.angular_velocity, u)
+    }
+}
+
+/// Sample shutter-open (`t0`) and shutter-close (`t1`) poses for motion blur.
+pub fn RigidTrack.sample_shutter(track: RigidTrack, body: u32, t0: f32, t1: f32) -> ShutterPose {
+    ShutterPose { open: track.sample(body, t0), close: track.sample(body, t1) }
+}
+
+/// Sample wheel telemetry for flat wheel index `wheel` at time `t` (s).
+pub fn RigidTrack.sample_wheel(track: RigidTrack, wheel: u32, t: f32) -> Option<WheelSample> {
+    let wc = track.wheel_count.to_u64()
+    let fc = track.frame_count.to_u64()
+    let wi = wheel.to_u64()
+    if wc == 0 || fc == 0 || wi >= wc || track.wheels.len() < wc * fc { return .None }
+    if fc == 1 || !(track.sample_dt > 1.0e-9f32) || !(t > track.start_t) {
+        return .Some(track.wheels[wi].clone())
+    }
+    let rel = (t - track.start_t) / track.sample_dt
+    if !(rel > 0.0f32) { return .Some(track.wheels[wi].clone()) }
+    let last = fc - 1
+    if rel >= last.to_f32() {
+        return .Some(track.wheels[last * wc + wi].clone())
+    }
+    let f0 = std.num.min<u64>(std.f32.floor(rel).to_u64(), last)
+    let f1 = std.num.min<u64>(f0 + 1, last)
+    let u = rel - f0.to_f32()
+    let w0 = track.wheels[f0 * wc + wi].clone()
+    let w1 = track.wheels[f1 * wc + wi].clone()
+    .Some(WheelSample {
+        t
+        compression: w0.compression + (w1.compression - w0.compression) * u
+        contact_point: V3.lerp(w0.contact_point, w1.contact_point, u)
+        normal_load: w0.normal_load + (w1.normal_load - w0.normal_load) * u
+        long_slip: w0.long_slip + (w1.long_slip - w0.long_slip) * u
+        lat_slip: w0.lat_slip + (w1.lat_slip - w0.lat_slip) * u
+        slip_speed: w0.slip_speed + (w1.slip_speed - w0.slip_speed) * u
+        spin_angle: w0.spin_angle + (w1.spin_angle - w0.spin_angle) * u
+        omega: w0.omega + (w1.omega - w0.omega) * u
+        steer_rad: w0.steer_rad + (w1.steer_rad - w0.steer_rad) * u
+        forward: vector_unit_or(V3.lerp(w0.forward, w1.forward, u), w0.forward)
+        ..w0
+    })
+}
+
+/// Deterministic 3D rigid-body, breakable-joint, glue-graph, and vehicle simulation world.
+pub struct RigidWorld {
+    pub config: RigidConfig
+    pub time: f32 = 0.0
+    pub contacts: Vec<ContactEvent> = []
+    pub breaks: Vec<JointBreakEvent> = []
+    pub glue_breaks: Vec<GlueBreakEvent> = []
+    priv bodies: Vec<RigidBodyState> = []
+    priv hulls: Vec<ConvexHull> = []
+    priv planes: Vec<StaticPlane> = []
+    priv trimeshes: Vec<StaticTriMesh> = []
+    priv heightfield: Option<Heightfield> = .None
+    priv joints: Vec<JointState> = []
+    priv glue_bonds: Vec<GlueBondState> = []
+    priv ignored_pairs: Set<u64> = Set.new()
+    priv joint_pair_counts: Map<u64, u32> = Map.new()
+    priv vehicles: Vec<VehicleState> = []
+    priv warm_cache: Map<u64, WarmEntry> = Map.new()
+    priv scratch: RigidScratch = RigidScratch {}
+}
+
+/// Create an empty `RigidWorld` with `config`.
+pub fn RigidWorld.new(config: RigidConfig) -> RigidWorld {
+    RigidWorld { config }
+}
+
+/// Register an immutable `ConvexHull` and return its dense index for `ColliderShape.Convex`.
+pub fn RigidWorld.push_hull(mut w: RigidWorld, move hull: ConvexHull) -> u32 {
+    let id = w.hulls.len().to_u32()
+    w.hulls.push(move hull)
+    id
+}
+
+/// Insert a rigid body and return its dense index.
+pub fn RigidWorld.push_body(mut w: RigidWorld, move spec: BodySpec) -> u32 {
+    let id = w.bodies.len().to_u32()
+    let st = rigid_body_from_spec(move spec, w.hulls)
+    w.bodies.push(move st)
+    id
+}
+
+/// Return true when dynamic body `body` is currently sleeping.
+pub fn RigidWorld.is_sleeping(w: RigidWorld, body: u32) -> bool {
+    let bi = body.to_u64()
+    bi < w.bodies.len() && w.bodies[bi].sleeping
+}
+
+/// Insert an infinite static plane collider.
+pub fn RigidWorld.push_plane(mut w: RigidWorld, plane: StaticPlane) {
+    w.planes.push(plane)
+}
+
+/// Insert a BVH-accelerated static triangle mesh collider.
+pub fn RigidWorld.push_trimesh(mut w: RigidWorld, move mesh: StaticTriMesh) {
+    w.trimeshes.push(move mesh)
+}
+
+/// Set the world's static XZ heightfield collider.
+pub fn RigidWorld.set_heightfield(mut w: RigidWorld, move hf: Heightfield) {
+    w.heightfield = .Some(move hf)
+}
+
+/// Insert a breakable/yielding joint and return its dense index.
+pub fn RigidWorld.push_joint(mut w: RigidWorld, move joint: RigidJoint) -> u32 {
+    let id = w.joints.len().to_u32()
+    if !joint.collide_connected {
+        if joint.body_b is .Some(jb) {
+            pair_count_inc(mut w.joint_pair_counts, joint.body_a, jb)
+        }
+    }
+    let st = joint_state_new(move joint, w.bodies)
+    w.joints.push(move st)
+    id
+}
+
+/// Permanently skip body-vs-body collisions between `a` and `b` (order-independent).
+/// For whole assemblies of sibling panels, prefer `BodySpec.no_collide_group`.
+pub fn RigidWorld.ignore_pair(mut w: RigidWorld, a: u32, b: u32) {
+    if a == b { return }
+    let _ = w.ignored_pairs.insert(rigid_pair_key(a, b))
+}
+
+@inline
+priv fn rigid_pair_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a.to_u64() } else { b.to_u64() }
+    let hi = if a < b { b.to_u64() } else { a.to_u64() }
+    (lo << 32u64) | hi
+}
+
+@inline
+priv fn pair_count_inc(mut counts: Map<u64, u32>, a: u32, b: u32) {
+    let k = rigid_pair_key(a, b)
+    let cur = counts.lookup(k) ?? 0u32
+    counts.insert(k, cur + 1u32)
+}
+
+@inline
+priv fn pair_count_dec(mut counts: Map<u64, u32>, a: u32, b: u32) {
+    let k = rigid_pair_key(a, b)
+    if counts.lookup(k) is .Some(cur) {
+        if cur <= 1u32 { let _ = counts.remove(k) } else { counts.insert(k, cur - 1u32) }
+    }
+}
+
+/// Insert an N-wheel `VehicleRig` and return its dense index.
+pub fn RigidWorld.push_vehicle(mut w: RigidWorld, move rig: VehicleRig) -> u32 {
+    let id = w.vehicles.len().to_u32()
+    w.vehicles.push(vehicle_state_new(move rig, id))
+    id
+}
+
+/// Update live driver controls on vehicle `vehicle`.
+pub fn RigidWorld.set_vehicle_input(mut w: RigidWorld, vehicle: u32, input: VehicleInput) {
+    let vi = vehicle.to_u64()
+    if vi < w.vehicles.len() {
+        w.vehicles[vi].rig.input = input
+    }
+}
+
+/// Apply an instantaneous world-space impulse (N*s) to `body` at `world_point`.
+pub fn RigidWorld.apply_impulse(mut w: RigidWorld, body: u32, impulse: V3, world_point: V3) {
+    let bi = body.to_u64()
+    if bi >= w.bodies.len() || w.bodies[bi].is_static || !vector_finite(impulse) { return }
+    enqueue_island_seed(mut w.bodies, mut w.scratch.wake_queue, body)
+    let r = world_point.sub(w.bodies[bi].pos)
+    w.bodies[bi].vel = w.bodies[bi].vel.add(impulse.mul(w.bodies[bi].inv_mass))
+    w.bodies[bi].omega = w.bodies[bi].omega.add(matrix_mul_vec(w.bodies[bi].inv_inertia_world, r.cross(impulse)))
+}
+
+/// Read the current pose of `body`.
+pub fn RigidWorld.pose(w: RigidWorld, body: u32) -> BodyPose {
+    let bi = body.to_u64()
+    if bi >= w.bodies.len() { BodyPose {} } else { rigid_body_pose(w.bodies[bi]) }
+}
+
+/// Return whether joint `joint` has snapped, plus its accumulated plastic bend (rad).
+pub fn RigidWorld.joint_status(w: RigidWorld, joint: u32) -> (bool, f32) {
+    let ji = joint.to_u64()
+    if ji >= w.joints.len() { (false, 0.0f32) } else { (w.joints[ji].broken, w.joints[ji].plastic_angle) }
+}
+
+priv fn world_pair_ignored(w: RigidWorld, a: u32, b: u32) -> bool {
+    if w.bodies[a.to_u64()].no_collide_group is .Some(ga) &&
+        w.bodies[b.to_u64()].no_collide_group is .Some(gb) && ga == gb {
+        return true
+    }
+    let key = rigid_pair_key(a, b)
+    if !w.ignored_pairs.is_empty() && w.ignored_pairs.contains(key) {
+        return true
+    }
+    !w.joint_pair_counts.is_empty() && w.joint_pair_counts.contains(key)
+}
+
+@inline
+priv fn flip_contacts_from(mut out: Vec<RawContact>, start: u64) {
+    for i in start..out.len() { out[i].normal = out[i].normal.mul(-1.0f32) }
+}
+
+priv fn collide_collider_pair(
+    hulls: Vec<ConvexHull>,
+    pa: V3, qa: RigidQuat, ca: RigidCollider,
+    pb: V3, qb: RigidQuat, cb: RigidCollider,
+    mut sc: RigidScratch,
+    mut out: Vec<RawContact>,
+) {
+    let sb = cb.surface
+    let start = out.len()
+    match ca.shape {
+        .Obb { half: ha } => {
+            let oa = world_obb_from_pose(pa, qa, ca, ha)
+            match cb.shape {
+                .Obb { half: hb } => collide_obb_obb(oa, world_obb_from_pose(pb, qb, cb, hb), sb, mut sc, mut out)
+                .Sphere { radius: rb } => {
+                    collide_sphere_obb(pb.add(qb.rotate(cb.offset)), rb, oa, sb, 0u32, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+                .Capsule { radius: rb, half_height: hhb } => {
+                    collide_capsule_obb(world_capsule_from_pose(pb, qb, cb, rb, hhb), oa, sb, mut sc, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+                .Convex { hull: hb } => {
+                    collide_convex_obb(hulls, hb, pb.add(qb.rotate(cb.offset)), qb.mul(cb.rotation).normalized(), oa, sb, mut sc, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+            }
+        }
+        .Sphere { radius: ra } => {
+            let wa = pa.add(qa.rotate(ca.offset))
+            match cb.shape {
+                .Obb { half: hb } => collide_sphere_obb(wa, ra, world_obb_from_pose(pb, qb, cb, hb), sb, 0u32, mut out)
+                .Sphere { radius: rb } => collide_sphere_sphere(wa, ra, pb.add(qb.rotate(cb.offset)), rb, sb, mut out)
+                .Capsule { radius: rb, half_height: hhb } => {
+                    collide_capsule_sphere(world_capsule_from_pose(pb, qb, cb, rb, hhb), wa, ra, sb, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+                .Convex { hull: hb } => {
+                    collide_convex_sphere(hulls, hb, pb.add(qb.rotate(cb.offset)), qb.mul(cb.rotation).normalized(), wa, ra, sb, mut sc, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+            }
+        }
+        .Capsule { radius: ra, half_height: hha } => {
+            let cap_a = world_capsule_from_pose(pa, qa, ca, ra, hha)
+            match cb.shape {
+                .Obb { half: hb } => collide_capsule_obb(cap_a, world_obb_from_pose(pb, qb, cb, hb), sb, mut sc, mut out)
+                .Sphere { radius: rb } => collide_capsule_sphere(cap_a, pb.add(qb.rotate(cb.offset)), rb, sb, mut out)
+                .Capsule { radius: rb, half_height: hhb } => collide_capsule_capsule(cap_a, world_capsule_from_pose(pb, qb, cb, rb, hhb), sb, mut out)
+                .Convex { hull: hb } => {
+                    collide_convex_capsule(hulls, hb, pb.add(qb.rotate(cb.offset)), qb.mul(cb.rotation).normalized(), cap_a, sb, mut sc, mut out)
+                    flip_contacts_from(mut out, start)
+                }
+            }
+        }
+        .Convex { hull: ha } => {
+            let hpa = pa.add(qa.rotate(ca.offset))
+            let hqa = qa.mul(ca.rotation).normalized()
+            match cb.shape {
+                .Obb { half: hb } => collide_convex_obb(hulls, ha, hpa, hqa, world_obb_from_pose(pb, qb, cb, hb), sb, mut sc, mut out)
+                .Sphere { radius: rb } => collide_convex_sphere(hulls, ha, hpa, hqa, pb.add(qb.rotate(cb.offset)), rb, sb, mut sc, mut out)
+                .Capsule { radius: rb, half_height: hhb } => collide_convex_capsule(hulls, ha, hpa, hqa, world_capsule_from_pose(pb, qb, cb, rb, hhb), sb, mut sc, mut out)
+                .Convex { hull: hb } => collide_convex_convex(hulls, ha, hpa, hqa, hb, pb.add(qb.rotate(cb.offset)), qb.mul(cb.rotation).normalized(), sb, mut sc, mut out)
+            }
+        }
+    }
+}
+
+@inline
+priv fn body_can_wake_partner(b: RigidBodyState) -> bool {
+    !b.is_static && !b.sleeping && (b.vel.dot(b.vel) > 0.0064f32 || b.omega.dot(b.omega) > 0.0144f32)
+}
+
+priv fn RigidWorld.gather_contacts(mut w: RigidWorld, dt: f32, mut sc: RigidScratch) {
+    let out = std.mem.replace(mut sc.constraints, [])
+    let raw = std.mem.replace(mut sc.raw, [])
+    out.clear()
+    raw.clear()
+    let nb = w.bodies.len()
+    let cfg = w.config
+    let static_plane_tag = 0x7000_0000u32
+    let static_mesh_tag = 0x7400_0000u32
+    let static_hf_tag = 0x7800_0000u32
+
+    // Dynamic bodies vs. static world.
+    for ai in 0..nb {
+        if w.bodies[ai].is_static || w.bodies[ai].sleeping { continue }
+        let pa = w.bodies[ai].pos
+        let qa = w.bodies[ai].rot
+        let static_pair = RigidContactPair { body_a: ai.to_u32(), body_b: .None, fric_b_scale: 1.0f32, rest_b_scale: 1.0f32 }
+        let nc = w.bodies[ai].colliders.len()
+        for sa in 0..nc {
+            let ca = w.bodies[ai].colliders[sa]
+            for pi in 0..w.planes.len() {
+                raw.clear()
+                let pl = w.planes[pi]
+                match ca.shape {
+                    .Obb { half } => collide_obb_plane(world_obb_from_pose(pa, qa, ca, half), pl, mut sc, mut raw)
+                    .Sphere { radius } => collide_sphere_plane(pa.add(qa.rotate(ca.offset)), radius, pl, 0u32, mut raw)
+                    .Capsule { radius, half_height } => collide_capsule_plane(world_capsule_from_pose(pa, qa, ca, radius, half_height), pl, mut raw)
+                    .Convex { hull } => {
+                        if hull.to_u64() < w.hulls.len() {
+                            collide_convex_plane(w.hulls[hull.to_u64()], pa.add(qa.rotate(ca.offset)), qa.mul(ca.rotation).normalized(), pl, mut sc, mut raw)
+                        }
+                    }
+                }
+                for rc in raw {
+                    let key = hash_contact_key(ai.to_u32(), static_plane_tag + pi.to_u32(), sa.to_u32(), 0u32, rc.feature)
+                    push_contact_constraint(mut out, w.bodies, w.warm_cache, cfg, dt, static_pair, ca, key, rc)
+                }
+            }
+            for mi in 0..w.trimeshes.len() {
+                raw.clear()
+                match ca.shape {
+                    .Obb { half } => collide_obb_trimesh(world_obb_from_pose(pa, qa, ca, half), w.trimeshes[mi], mut sc, mut raw)
+                    .Sphere { radius } => collide_sphere_trimesh(pa.add(qa.rotate(ca.offset)), radius, w.trimeshes[mi], mut sc, mut raw)
+                    .Capsule { radius, half_height } => collide_capsule_trimesh(world_capsule_from_pose(pa, qa, ca, radius, half_height), w.trimeshes[mi], mut sc, mut raw)
+                    .Convex { hull } => {
+                        if hull.to_u64() < w.hulls.len() {
+                            let hb = world_convex_aabb(w.hulls[hull.to_u64()], pa, qa, ca)
+                            collide_convex_trimesh(w.hulls, hull, pa.add(qa.rotate(ca.offset)), qa.mul(ca.rotation).normalized(), hb, w.trimeshes[mi], mut sc, mut raw)
+                        }
+                    }
+                }
+                for rc in raw {
+                    let key = hash_contact_key(ai.to_u32(), static_mesh_tag + mi.to_u32(), sa.to_u32(), 0u32, rc.feature)
+                    push_contact_constraint(mut out, w.bodies, w.warm_cache, cfg, dt, static_pair, ca, key, rc)
+                }
+            }
+            if w.heightfield is .Some(hf) {
+                raw.clear()
+                match ca.shape {
+                    .Obb { half } => collide_obb_heightfield(world_obb_from_pose(pa, qa, ca, half), hf, mut sc, mut raw)
+                    .Sphere { radius } => collide_sphere_heightfield(pa.add(qa.rotate(ca.offset)), radius, hf, 0u32, mut raw)
+                    .Capsule { radius, half_height } => collide_capsule_heightfield(world_capsule_from_pose(pa, qa, ca, radius, half_height), hf, mut raw)
+                    .Convex { hull } => {
+                        if hull.to_u64() < w.hulls.len() {
+                            collide_convex_heightfield(w.hulls[hull.to_u64()], pa.add(qa.rotate(ca.offset)), qa.mul(ca.rotation).normalized(), hf, mut sc, mut raw)
+                        }
+                    }
+                }
+                for rc in raw {
+                    let key = hash_contact_key(ai.to_u32(), static_hf_tag, sa.to_u32(), 0u32, rc.feature)
+                    push_contact_constraint(mut out, w.bodies, w.warm_cache, cfg, dt, static_pair, ca, key, rc)
+                }
+            }
+        }
+    }
+
+    // Body-vs-body pairs via deterministic Sweep-and-Prune (canonical ascending order).
+    let pairs = std.mem.replace(mut sc.pairs, [])
+    broadphase_sap_pairs(w.bodies, mut sc.sap_entries, mut sc.sap_keys, mut pairs)
+    for pi in 0..pairs.len() {
+        let (a_u32, b_u32) = pairs[pi]
+        if world_pair_ignored(w, a_u32, b_u32) { continue }
+        let ai = a_u32.to_u64()
+        let bi = b_u32.to_u64()
+        let pa = w.bodies[ai].pos
+        let qa = w.bodies[ai].rot
+        let pb = w.bodies[bi].pos
+        let qb = w.bodies[bi].rot
+        let nca = w.bodies[ai].colliders.len()
+        let ncb = w.bodies[bi].colliders.len()
+        for sa in 0..nca {
+            let ca = w.bodies[ai].colliders[sa]
+            for sb in 0..ncb {
+                let cb = w.bodies[bi].colliders[sb]
+                raw.clear()
+                collide_collider_pair(w.hulls, pa, qa, ca, pb, qb, cb, mut sc, mut raw)
+                if raw.is_empty() { continue }
+                // Wake a sleeping partner only when the awake partner exceeds the wake
+                // hysteresis band so resting stacks settle instead of ping-ponging awake.
+                if body_can_wake_partner(w.bodies[bi]) {
+                    enqueue_body_wake(mut w.bodies, mut sc.wake_queue, a_u32)
+                }
+                if body_can_wake_partner(w.bodies[ai]) {
+                    enqueue_body_wake(mut w.bodies, mut sc.wake_queue, b_u32)
+                }
+                let pair = RigidContactPair { body_a: a_u32, body_b: .Some(b_u32), fric_b_scale: cb.friction_scale, rest_b_scale: cb.restitution_scale }
+                for rc in raw {
+                    let key = hash_contact_key(a_u32, b_u32, sa.to_u32(), sb.to_u32(), rc.feature)
+                    push_contact_constraint(mut out, w.bodies, w.warm_cache, cfg, dt, pair, ca, key, rc)
+                }
+            }
+        }
+    }
+    sc.pairs = move pairs
+    sc.raw = move raw
+    sc.constraints = move out
+}
+
+priv fn RigidWorld.substep(mut w: RigidWorld, dt: f32) {
+    let cfg = w.config
+    let nb = w.bodies.len()
+
+    let sc = std.mem.replace(mut w.scratch, RigidScratch {})
+    // Wake dynamic islands linked to awake joint/glue partners or queued impulses.
+    seed_constraint_partner_wakes(mut w, mut sc)
+
+    // 1. Integrate external forces, gravity, external torques, and damping.
+    //    Torque-free gyroscopic coupling is integrated jointly with orientation in step 7.
+    for i in 0..nb {
+        w.bodies[i].pseudo_vel = v3(0.0, 0.0, 0.0)
+        w.bodies[i].pseudo_omega = v3(0.0, 0.0, 0.0)
+        w.bodies[i].delta_pos = v3(0.0, 0.0, 0.0)
+        w.bodies[i].delta_rot = v3(0.0, 0.0, 0.0)
+        if w.bodies[i].is_static || w.bodies[i].sleeping {
+            w.bodies[i].force = v3(0.0, 0.0, 0.0)
+            w.bodies[i].torque = v3(0.0, 0.0, 0.0)
+            continue
+        }
+        let im = w.bodies[i].inv_mass
+        let g = cfg.gravity.mul(w.bodies[i].gravity_scale)
+        let v = w.bodies[i].vel.add(g.add(w.bodies[i].force.mul(im)).mul(dt))
+        let ld = 1.0f32 / (1.0f32 + w.bodies[i].linear_damping * dt)
+        w.bodies[i].vel = vector_clamp_len(v.mul(ld), cfg.max_linear_speed)
+
+        let om = w.bodies[i].omega.add(matrix_mul_vec(w.bodies[i].inv_inertia_world, w.bodies[i].torque).mul(dt))
+        let ad = 1.0f32 / (1.0f32 + w.bodies[i].angular_damping * dt)
+        w.bodies[i].omega = vector_clamp_len(om.mul(ad), cfg.max_angular_speed)
+        w.bodies[i].force = v3(0.0, 0.0, 0.0)
+        w.bodies[i].torque = v3(0.0, 0.0, 0.0)
+    }
+
+    // 2. Vehicle suspension & tire forces.
+    step_vehicles(mut w, dt, mut sc)
+    propagate_sleeping_island_wake(mut w, mut sc)
+
+    // 3. SAP broadphase + narrowphase contact generation & joint/glue setup.
+    w.gather_contacts(dt, mut sc)
+    propagate_sleeping_island_wake(mut w, mut sc)
+    prepare_joints(mut w.joints, w.bodies)
+    prepare_glue_bonds(mut w.glue_bonds, w.bodies)
+    warm_start_contacts(sc.constraints, mut w.bodies)
+
+    // 4. Sequential-impulse velocity iterations (adaptive stack budget + convergence early-out).
+    let has_constraints = !sc.constraints.is_empty() || !w.joints.is_empty() || !w.glue_bonds.is_empty()
+    let v_budget = if has_constraints {
+        velocity_iter_budget(w.bodies, w.hulls, sc.constraints, cfg, dt, mut sc.stack_depth, mut sc.support_edges)
+    } else {
+        0u32
+    }
+    if cfg.squeeze_relief {
+        v_budget = apply_world_squeeze(w.bodies, w.joints, cfg, dt, v_budget, mut sc)
+    } else {
+        sc.last_squeezed = 0u32
+    }
+    let v_iters = v_budget.to_u64()
+    let tol_sq_opt: Option<f32> = if v_iters > 2u64 { convergence_tol_sq(cfg.gravity, dt) } else { .None }
+    let tol_sq = tol_sq_opt ?? 0.0f32
+    let can_early_out = tol_sq_opt.is_some()
+    if can_early_out {
+        prepare_convergence_buffers(w.bodies, mut sc.body_radius_sq, mut sc.prev_vel, mut sc.prev_omega)
+    }
+    let used_iters: u32 = 0u32
+    for vi in 0..v_iters {
+        // Always complete at least one symmetric forward+backward pair before checking.
+        let check_conv = can_early_out && vi >= 1u64 && vi + 1u64 < v_iters && (!cfg.tgs_enabled || (vi & 1u64) == 1u64)
+        if check_conv {
+            capture_body_velocities(w.bodies, mut sc.prev_vel, mut sc.prev_omega)
+        }
+        let rev = cfg.tgs_enabled && (vi & 1u64) == 1u64
+        solve_joints_velocity(mut w.joints, mut w.bodies, dt)
+        solve_glue_velocity(mut w.glue_bonds, mut w.bodies)
+        solve_contacts_velocity(mut sc.constraints, mut w.bodies, rev)
+        if sc.last_squeezed > 0u32 {
+            transmit_squeeze_pairs(mut sc.constraints, sc.squeeze.pairs, mut w.bodies)
+        }
+        used_iters += 1u32
+        if check_conv && velocities_converged(w.bodies, sc.body_radius_sq, sc.prev_vel, sc.prev_omega, tol_sq) {
+            break
+        }
+    }
+    sc.last_vel_budget = v_budget
+    sc.last_vel_iters = used_iters
+
+    // 5. Positional stabilization (TGS incremental-pose or split-impulse; zero fake bounce energy).
+    let p_iters = cfg.position_iters.to_u64()
+    for pi in 0..p_iters {
+        solve_joints_position(mut w.joints, mut w.bodies, dt, cfg.baumgarte)
+        solve_glue_position(w.glue_bonds, mut w.bodies, dt, cfg.baumgarte)
+        if cfg.tgs_enabled {
+            solve_contacts_position_tgs(sc.constraints, mut w.bodies, cfg.baumgarte, (pi & 1u64) == 1u64)
+        } else {
+            solve_contacts_position(mut sc.constraints, mut w.bodies)
+        }
+    }
+
+    // 6. Finalize warm-start cache, soft-ground drag, contact events, and joint/glue breaks.
+    let next_t = w.time + dt
+    finalize_contacts(sc.constraints, mut w.bodies, mut w.warm_cache, mut w.contacts, cfg, next_t, dt)
+    let breaks_before = w.breaks.len()
+    let glue_breaks_before = w.glue_breaks.len()
+    finalize_joints(mut w.joints, w.bodies, mut w.joint_pair_counts, next_t, mut w.breaks)
+    finalize_glue_bonds(mut w.glue_bonds, w.bodies, mut w.joint_pair_counts, cfg.gravity, dt, next_t, mut sc, mut w.glue_breaks)
+    propagate_post_solve_wakes(mut w, mut sc, dt, breaks_before, glue_breaks_before)
+
+    // 7. Integrate poses (with swept TOI CCD for fast bodies) and update sleeping + AABBs.
+    for i in 0..nb {
+        if w.bodies[i].is_static || w.bodies[i].sleeping { continue }
+        let v = vector_clamp_len(w.bodies[i].vel, cfg.max_linear_speed)
+        let om = vector_clamp_len(w.bodies[i].omega, cfg.max_angular_speed)
+        let pv = vector_clamp_len(w.bodies[i].pseudo_vel, 12.0f32)
+        let pom = vector_clamp_len(w.bodies[i].pseudo_omega, 16.0f32)
+        let dp = vector_clamp_len(w.bodies[i].delta_pos, 0.2f32)
+        let dr = vector_clamp_len(w.bodies[i].delta_rot, 0.5f32)
+        w.bodies[i].vel = v
+        w.bodies[i].omega = om
+        let use_ccd = cfg.ccd_enabled && v.length() * dt > 0.4f32 * body_min_ccd_radius(w.bodies[i], w.hulls)
+        if use_ccd {
+            w.bodies[i].pos = w.bodies[i].pos.add(dp)
+            ccd_integrate_body(mut w, i, dt, next_t, mut sc)
+            propagate_sleeping_island_wake(mut w, mut sc)
+        } else {
+            w.bodies[i].pos = w.bodies[i].pos.add(v.add(pv).mul(dt)).add(dp)
+            let (q0, om1) = integrate_free_rotation(
+                w.bodies[i].rot, om, w.bodies[i].inertia_local, w.bodies[i].inv_inertia_local, dt,
+            )
+            w.bodies[i].omega = vector_clamp_len(om1, cfg.max_angular_speed)
+            let q1 = quaternion_integrate(q0, pom, dt)
+            w.bodies[i].rot = quaternion_integrate(q1, dr, 1.0f32)
+        }
+        rigid_body_refresh(mut w.bodies[i], w.hulls)
+
+        if cfg.sleep_enabled && w.bodies[i].can_sleep {
+            let vf = w.bodies[i].vel
+            let omf = w.bodies[i].omega
+            if vf.dot(vf) < 0.0025f32 && omf.dot(omf) < 0.0064f32 {
+                w.bodies[i].sleep_timer += dt
+                if w.bodies[i].sleep_timer >= 0.35f32 {
+                    w.bodies[i].sleeping = true
+                    w.bodies[i].vel = v3(0.0, 0.0, 0.0)
+                    w.bodies[i].omega = v3(0.0, 0.0, 0.0)
+                }
+            } else {
+                w.bodies[i].sleep_timer = 0.0f32
+            }
+        }
+    }
+    w.scratch = move sc
+    w.time = next_t
+}
+
+/// Advance the world by `dt` seconds using fixed substeps (plus deterministic
+/// CCD-safety subdivision when any body travels fast).
+pub fn RigidWorld.step(mut w: RigidWorld, dt: f32) {
+    if !(dt > 0.0f32) || !std.f32.is_finite(dt) { return }
+    let hz = std.num.clamp<u32>(w.config.substep_hz, 60u32, 2400u32).to_f32()
+    let raw_steps = dt.to_f64() * hz.to_f64()
+    if !(raw_steps > 0.0) { return }
+    let base_steps = if !std.f64.is_finite(raw_steps) || raw_steps >= 4096.0 {
+        4096u64
+    } else {
+        std.num.clamp<u64>(std.f32.ceil(dt * hz).to_u64(), 1u64, 4096u64)
+    }
+    let h = dt / base_steps.to_f32()
+    for _ in 0..base_steps {
+        let max_v2 = 0.0f32
+        for i in 0..w.bodies.len() {
+            if w.bodies[i].is_static || w.bodies[i].sleeping { continue }
+            let v2 = w.bodies[i].vel.dot(w.bodies[i].vel)
+            if v2 > max_v2 { max_v2 = v2 }
+        }
+        let travel = std.f32.sqrt(max_v2) * h
+        let extra = if !std.f32.is_finite(travel) || travel >= 1.0f32 {
+            4u64
+        } else if travel > 0.25f32 {
+            std.num.clamp<u64>(std.f32.ceil(travel / 0.25f32).to_u64(), 1u64, 4u64)
+        } else {
+            1u64
+        }
+        let sub_h = h / extra.to_f32()
+        for _ in 0..extra {
+            w.substep(sub_h)
+        }
+    }
+}
+
+priv fn RigidWorld.record_frame(w: RigidWorld, mut poses: Vec<BodyPose>, mut wheels: Vec<WheelSample>) {
+    for i in 0..w.bodies.len() {
+        poses.push(rigid_body_pose(w.bodies[i]))
+    }
+    for vi in 0..w.vehicles.len() {
+        for wi in 0..w.vehicles[vi].runtime.len() {
+            wheels.push(w.vehicles[vi].runtime[wi].last.clone())
+        }
+    }
+}
+
+/// Simulate `duration` seconds and return an immutable, deterministic `RigidTrack`
+/// sampled at `sample_hz` (including frame 0 at the starting time).
+pub fn RigidWorld.bake(mut w: RigidWorld, duration: f32, sample_hz: u32) -> RigidTrack {
+    let shz = std.num.clamp<u32>(sample_hz, 1u32, 480u32)
+    let sample_dt = 1.0f32 / shz.to_f32()
+    let dur = if duration > 0.0f32 && std.f32.is_finite(duration) { duration } else { 0.0f32 }
+    let intervals = std.f32.ceil(dur * shz.to_f32()).to_u64()
+    let frames = intervals + 1
+    let bc = w.bodies.len()
+    let wc: u64 = 0
+    for vi in 0..w.vehicles.len() { wc += w.vehicles[vi].runtime.len() }
+    let poses = Vec.with_capacity<BodyPose>(frames * bc)
+    let wheels = Vec.with_capacity<WheelSample>(frames * wc)
+    let start_t = w.time
+    w.record_frame(mut poses, mut wheels)
+    for _ in 0..intervals {
+        w.step(sample_dt)
+        w.record_frame(mut poses, mut wheels)
+    }
+    RigidTrack {
+        body_count: bc.to_u32()
+        frame_count: frames.to_u32()
+        wheel_count: wc.to_u32()
+        start_t
+        sample_dt
+        poses
+        wheels
+        contacts: w.contacts.clone()
+        breaks: w.breaks.clone()
+        glue_breaks: w.glue_breaks.clone()
+    }
+}

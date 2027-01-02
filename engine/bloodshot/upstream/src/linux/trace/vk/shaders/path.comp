@@ -1,0 +1,217 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_GOOGLE_include_directive : require
+#include "frame.glsl"
+#include "maps.glsl"
+#include "fiber.glsl"
+#include "closure.glsl"
+#include "query.glsl"
+#include "air.glsl"
+#include "stellar.glsl"
+#include "detail.glsl"
+#include "surface.glsl"
+#include "subsurface.glsl"
+#include "light.glsl"
+#include "fog.glsl"
+#include "integrate.glsl"
+
+vec4 moment(vec3 v) {
+    vec3 c=clamp(v,vec3(-1.e16),vec3(1.e16));
+    return vec4(v,dot(c,c)/3.);
+}
+vec4 correction(vec3 v,float knee) {
+    if (peak(v)<=knee) return vec4(0);
+    float f=knee/peak(v);
+    return moment(v*(f*(2.-f)))-moment(v);
+}
+// Vulkan OpFDiv allows 2.5 ULP (e.g. x * rcp(count) -> 0.99999994 for 24/24).
+vec4 exactMean(vec4 total,float count) {
+    return mix(total/count,vec4(1),equal(total,vec4(count)));
+}
+vec3 finiteVec(vec3 v) { return any(isnan(v)) || any(isinf(v)) ? vec3(0) : v; }
+// Pack 8 RGB light groups (24 floats = 96 B) sequentially into one Pixel plane.
+Pixel packGroups(vec3 g[8]) {
+    return Pixel(
+        vec4(g[0],g[1].x),
+        vec4(g[1].yz,g[2].xy),
+        vec4(g[2].z,g[3]),
+        floatBitsToUint(g[4].x),floatBitsToUint(g[4].y),g[4].z,g[5].x,
+        vec4(g[5].yz,g[6].xy),
+        vec4(g[6].z,g[7]));
+}
+void unpackGroups(Pixel q,out vec3 g[8]) {
+    g[0]=q.total.xyz;
+    g[1]=vec3(q.total.w,q.normalZ.xy);
+    g[2]=vec3(q.normalZ.zw,q.tintRough.x);
+    g[3]=q.tintRough.yzw;
+    g[4]=vec3(uintBitsToFloat(q.id),uintBitsToFloat(q.samples),q.second);
+    g[5]=vec3(q.third,q.worst.xy);
+    g[6]=vec3(q.worst.zw,q.next.x);
+    g[7]=q.next.yzw;
+}
+uint budget(Lens lens0,vec2 p) {
+    uint spp=hasStellar ? uint(cam.quality.x) : cam.count;
+    uint cap=uint(cam.limits.z);
+    if (cap==0u || cap>=spp) return spp;
+    if (hasGlass) {
+        for (uint k=0u;k<cam.pilots;k++) {
+            float t=cam.pilots==1u ? .5 : .125+float(k)*.75;
+            Lens l=hasCamMotion ? lensAt(t) : lens0;
+            Ray r=Ray(l.eye,unit(pinhole(l,p+.5)));
+            Hit h=traceRay(r,1u,0.,far,0u,false);
+            if (h.id!=none && objects[h.id].medium.w>1.) return spp;
+        }
+    }
+    return cap;
+}
+
+// One lane owns all samples for a pixel, in order across submissions.
+// Preserve both second moments and the two firefly candidates until resolve.
+// When denoising, the glossy lobe plane sits at pixels[i + width * height].
+layout(local_size_x=8,local_size_y=8) in;
+void main() {
+    uvec2 p=gl_GlobalInvocationID.xy;
+    if (p.x>=cam.size.x || p.y>=tile.rows) return;
+    p.y+=tile.origin;
+    uint i=p.y*cam.size.x+p.x;
+    uint plane=cam.size.x*cam.size.y;
+    bool split=cam.quality.z>0.,wantGuide=(cam.mode&0x80000000u)!=0u,starMeter=hasStellar && !split;
+    uint moff=split ? 2u*plane : plane;
+    uint goff=moff+((hasMedia || hasMatte) ? plane : 0u);
+    bool canSkip=hasPane || hasGlass;
+    uint seed=hash32(i+uint(cam.history.x)*0x9e3779b9u);
+    Lens lens0=lensAt(0.);
+    Pixel px;
+    Pixel gpx=Pixel(vec4(0),vec4(0),vec4(0),none,0u,0.,0.,vec4(0),vec4(0));
+    Pixel mpx=Pixel(vec4(0),vec4(0),vec4(0),none,0u,0.,0.,vec4(0),vec4(0));
+    coverageSeed=seed^0xa511e9b3u; // separate pilot ray for budget()
+    vec3 gsum[8];
+    if (tile.first==0u) {
+        uint initCount=budget(lens0,vec2(p));
+        if (hasStellar) initCount=stellarLimb(vec2(p),initCount);
+        px=Pixel(vec4(0),vec4(0),vec4(0),none,initCount,0.,0.,vec4(0),vec4(0));
+        if (hasGroups) for (uint k=0u;k<8u;k++) gsum[k]=vec3(0);
+    } else {
+        px=pixels[i];
+        if (split) gpx=pixels[i+plane];
+        if (hasMedia || hasMatte) mpx=pixels[i+moff];
+        if (hasGroups) unpackGroups(pixels[i+goff],gsum);
+    }
+    // BS_CAM_SPP <= 1024 (11 bits). Between submissions tile.end < cam.count,
+    // so secondCount and guideCount are each <= 1023 (10 bits each).
+    uint secondCount=(px.samples>>11)&1023u;
+    uint guideCount=(px.samples>>21)&1023u;
+    px.samples&=2047u;
+    for (uint j=tile.first;j<min(tile.end,px.samples);j++) {
+        if (hasAlpha) coverageSeed=seed+0x9e3779b9u*j;
+        Net n=Net(seed,j);
+        Lens l=lens0;
+        float time=0.;
+        if (hasCamMotion && cam.closeEye.w!=0.) {
+            time=draw(n,(cam.sky.w!=0. || cam.shutter.x!=0.) ? 4u : 2u);
+            l=lensAt(time);
+        }
+        if (hasGroups) for (uint k=0u;k<8u;k++) sampleGroups[k]=vec3(0);
+        Result s=integrate(l,time,vec2(p),i,n,px.samples);
+        if (hasGroups) for (uint k=0u;k<8u;k++) gsum[k]+=finiteVec(sampleGroups[k]);
+        bool skipGuide=canSkip && s.id==paneImage;
+        if (j==0u || (canSkip && px.id==paneImage)) {
+            px.normalZ=s.normalZ;
+            px.tintRough=s.tintRough;
+            px.id=s.id;
+            px.second=s.second;
+            guideCount=uint(!skipGuide);
+            secondCount=uint(!skipGuide && s.second>0.);
+        } else if (!skipGuide) {
+            if (s.id!=px.id) px.id=none-1u;
+            if (wantGuide) {
+                float inv=1./float(++guideCount);
+                px.normalZ+=(s.normalZ-px.normalZ)*inv;
+                px.tintRough+=(s.tintRough-px.tintRough)*inv;
+                if (s.second>0.) px.second+=(s.second-px.second)/float(++secondCount);
+            }
+        }
+        if (cam.limits.x>0. && peak(s.light)>px.third) {
+            vec3 v=s.light,vd=s.diff;
+            if (peak(v)>peak(px.worst.xyz)) {
+                vec3 t=px.worst.xyz; px.worst.xyz=v; v=t;
+                if (split) { vec3 td=gpx.worst.xyz; gpx.worst.xyz=vd; vd=td; }
+            }
+            if (peak(v)>peak(px.next.xyz)) {
+                vec3 t=px.next.xyz; px.next.xyz=v; v=t;
+                if (split) { vec3 td=gpx.next.xyz; gpx.next.xyz=vd; vd=td; }
+            }
+            px.third=peak(v);
+        }
+        if (hasMedia) {
+            mpx.total.xyz+=finiteVec(s.vol);
+            mpx.normalZ.xyz+=finiteVec(s.sky);
+            mpx.tintRough.xyz+=finiteVec(s.trans);
+        }
+        if (hasMatte && cam.extBase!=0u && s.id<cam.draws) {
+            uint mg=(cam.tree[cam.extBase+4u*s.id+2u]>>8u)&3u;
+            if (mg!=0u) mpx.worst.xyz+=vec3(mg==1u ? 1. : 0.,mg==2u ? 1. : 0.,mg==3u ? 1. : 0.);
+        }
+        if (split) {
+            px.total+=moment(s.diff);
+            gpx.total+=moment(s.light-s.diff);
+        } else if (starMeter) {
+            px.total+=vec4(s.light,s.meter);
+        } else px.total+=moment(s.light);
+        if (cam.tuning.z>0. && px.tintRough.w>=0.) {
+            float count=float(j+1u),d=luma(s.light)-px.worst.w;
+            px.worst.w+=d/count;
+            px.next.w+=d*(luma(s.light)-px.worst.w);
+            float tol=cam.tuning.z*max(.004,px.worst.w);
+            if (count>=cam.limits.w && j%4u==3u && px.next.w<=float(j)*count*tol*tol) px.samples=j+1u;
+        }
+    }
+    if (tile.end==cam.count) {
+        if (cam.limits.x>0. && px.samples>=4u) {
+            float knee=max(cam.limits.x,4.*px.third);
+            if (split) {
+                for (uint k=0u;k<2u;k++) {
+                    vec3 v=k==0u ? px.worst.xyz : px.next.xyz;
+                    if (peak(v)>knee) {
+                        float f=knee/peak(v),sc=f*(2.-f);
+                        vec3 vd=k==0u ? gpx.worst.xyz : gpx.next.xyz;
+                        vec3 vg=v-vd;
+                        px.total+=moment(vd*sc)-moment(vd);
+                        gpx.total+=moment(vg*sc)-moment(vg);
+                    }
+                }
+            } else {
+                vec4 corr=correction(px.worst.xyz,knee)+correction(px.next.xyz,knee);
+                if (starMeter) px.total.xyz+=corr.xyz; else px.total+=corr;
+            }
+        }
+        if (px.id==none-1u) px.tintRough.xyz=vec3(1);
+        float count=float(px.samples),denom=max(1.,count-1.);
+        vec4 v=exactMean(px.total,count);
+        if (starMeter) px.total=cam.quality.w*v;
+        else {
+            float variance=max(0.,v.w-dot(v.xyz,v.xyz)/3.)/denom;
+            px.total=cam.quality.w*vec4(v.xyz,cam.quality.w*variance);
+        }
+        if (split) {
+            vec4 gv=exactMean(gpx.total,count);
+            float gvar=max(0.,gv.w-dot(gv.xyz,gv.xyz)/3.)/denom;
+            gpx.total=cam.quality.w*vec4(gv.xyz,cam.quality.w*gvar);
+        }
+        if (hasMedia) {
+            float scale=cam.quality.w/count;
+            mpx.total=vec4(mpx.total.xyz*scale,0.);
+            mpx.normalZ=vec4(mpx.normalZ.xyz*scale,0.);
+            mpx.tintRough=vec4(saturate(exactMean(mpx.tintRough,count).xyz),0.);
+        }
+        if (hasMatte) mpx.worst=vec4(saturate(exactMean(mpx.worst,count).xyz),0.);
+        if (hasGroups) {
+            float scale=cam.quality.w/count;
+            for (uint k=0u;k<8u;k++) gsum[k]*=scale;
+        }
+    } else px.samples|=(secondCount<<11)|(guideCount<<21);
+    pixels[i]=px;
+    if (split) pixels[i+plane]=gpx;
+    if (hasMedia || hasMatte) pixels[i+moff]=mpx;
+    if (hasGroups) pixels[i+goff]=packGroups(gsum);
+}

@@ -1,0 +1,323 @@
+/// Unit and integration tests for `track_decode.blood` and `track_cli.blood`.
+namespace bloodshot
+
+priv fn encode_track_fixture_clip(args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = args.clone()
+    cmd.timeout_ns = 60_000_000_000u64
+    let ran = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    ran.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn decode_raw_window(path: str, first: u64, end: u64, seek: Option<TrackSeekPlan>)
+    -> Vec<u8> needs { Host, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let (decoder, reader) = open_track_decoder(path, first, end, seek)?
+    let result = try read_raw_window(mut reader, end - first)
+    let clean = close_track_decoder(move decoder, reader.eof)
+    match result {
+        Result.Err(e) => fail e
+        Result.Ok(bytes) => {
+            if !clean { fail err(ErrorKind.Io, "decode_failed") }
+            bytes
+        }
+    }
+}
+
+priv fn read_raw_window(mut reader: TrackReader, count: u64)
+    -> Vec<u8> needs { std.os.Libc, Host } fails { Error } {
+    let out: Vec<u8> = []
+    for _ in 0..count {
+        let (w, h) = track_header(mut reader)?
+        let frame = Vec.filled(w * h, 0u8)
+        track_pixels(mut reader, mut frame)?
+        for i in 0..frame.len() { out.push(frame[i]) }
+    }
+    track_expect_eof(mut reader)?
+    out
+}
+
+priv fn track_bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "track_decode: packet index sorts B-frames and rejects ambiguous streams" {
+    // Demux order with B-frames (0, 3, 1, 2, 4=K, 6, 5)
+    let csv = "0,0.000000,K__\n300,0.120000,___\n100,0.040000,___\n200,0.080000,___\n400,0.160000,K__\n600,0.240000,___\n500,0.200000,___\n"
+    let .Some((packets, key_times)) = parse_packet_index(csv) else { assert false; return }
+    assert packets.len() == 7 && key_times.len() == 2
+    assert packets[0].pts == 0 && packets[1].pts == 100 && packets[4].pts == 400 && packets[6].pts == 600
+
+    let idx = TrackPacketIndex { probed: true, valid: true, packets: move packets, key_times: move key_times }
+    // Keyframe at index 0 saves nothing, so skip seeking for first = 3 (kf - 1).
+    assert plan_seek_from_index(idx, 3, 5).is_none()
+    // Right on keyframe (first = 4) and after keyframe (first = 5) both seek to 0.160000.
+    let .Some(on_kf) = plan_seek_from_index(idx, 4, 6) else { assert false; return }
+    assert on_kf.seek_time == "0.160000" && on_kf.start_pts == 400 && on_kf.end_pts == 501
+    let .Some(after_kf) = plan_seek_from_index(idx, 5, 7) else { assert false; return }
+    assert after_kf.seek_time == "0.160000" && after_kf.start_pts == 500 && after_kf.end_pts == 601
+    // Past end of packet list falls back to frame-0 decode.
+    assert plan_seek_from_index(idx, 5, 8).is_none()
+
+    // Reject missing, negative, duplicate, discarded, corrupt, and empty inputs.
+    assert parse_packet_index("").is_none()
+    assert parse_packet_index("N/A,0.000000,K__\n").is_none()
+    assert parse_packet_index("0,N/A,K__\n").is_none()
+    assert parse_packet_index("-100,-0.040000,K__\n").is_none()
+    assert parse_packet_index("0,0.000000,K__\n0,0.000000,___\n").is_none()
+    assert parse_packet_index("0,0.000000,KD_\n100,0.040000,___\n").is_none()
+    assert parse_packet_index("0,0.000000,K__\n100,0.040000,__C\n").is_none()
+
+    // Verify argv preserves -protocol_whitelist file, -noautorotate, and seek flags.
+    let cmd = track_decode_command("/tmp/clip.mp4", 4, 6, 7, .Some(on_kf))
+    assert cmd.args.len() > 20
+    let joined = ""
+    for i in 0..cmd.args.len() {
+        if i > 0 { joined.push(" ") }
+        joined.push(cmd.args[i])
+    }
+    assert joined.contains("-protocol_whitelist file")
+    assert joined.contains("-noautorotate")
+    assert joined.contains("-seek_timestamp 1 -noaccurate_seek -ss 0.160000 -copyts")
+    assert joined.contains("trim=start_pts=400:end_pts=501,format=gray")
+}
+
+test "track_decode: seeked decode is byte-identical to frame-0 decode on B-frames and offset PTS" {
+    if std.os.target_os() == 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("track-seek")
+        let dir = "target/track-seek-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let bf = "$dir/bf.mp4"
+        let off = "$dir/off.mp4"
+        let ok_bf = encode_track_fixture_clip([
+            "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+            "-i", "testsrc2=s=96x64:r=25:d=4.4",
+            "-c:v", "libx264", "-preset", "fast", "-bf", "3", "-g", "40",
+            "-sc_threshold", "0", "-pix_fmt", "yuv420p", bf.clone(),
+        ])
+        assert ok_bf
+        let ok_off = encode_track_fixture_clip([
+            "-nostdin", "-v", "error", "-y", "-itsoffset", "0.5",
+            "-i", bf.clone(), "-c", "copy", off.clone(),
+        ])
+        assert ok_off
+
+        for clip in [bf.clone(), off.clone()] {
+            let abs = std.sys.Fs.resolve(clip)?
+            let index = TrackPacketIndex {}
+            // Below TRACK_SEEK_MIN_FRAMES must not even probe ffprobe.
+            assert plan_track_seek(abs, 10, 14, mut index).is_none()
+            assert !index.probed
+            // Test kf - 1 (39 -> kf 0 fallback), kf (40), kf + 1 (41), and second GOP (79, 80, 81).
+            for first in [39u64, 40u64, 41u64, 79u64, 80u64, 81u64] {
+                let end = first + 5
+                let plan = plan_track_seek(abs, first, end, mut index)
+                if first >= 40 { assert plan.is_some() }
+                let expected = decode_raw_window(abs, first, end, .None)?
+                let actual = decode_raw_window(abs, first, end, plan)?
+                assert track_bytes_equal(expected, actual)
+            }
+            assert index.probed && index.valid
+        }
+    }
+}
+
+priv fn sample_track_cli(clip: str, model: str) -> TrackCli {
+    TrackCli {
+        input: clip.clone(), start: 0, end: 12, reference: .Some(8),
+        roi: "48,48,144,144", model: model.clone(), grid: .None,
+        wall: .None, mask: .None, recover: false, adaptive: false,
+    }
+}
+
+priv fn assert_chunked_matches_single(opts: TrackCli, tiny_budget: u64)
+    needs { Host, std.sys.Fs, std.sys.Process, std.os.Libc, std.sys.ProcSys } fails { Error } {
+    let f_single: Option<TrackCliError> = .None
+    let f_chunked: Option<TrackCliError> = .None
+    let single = track_clip_with_budget(opts, TRACK_REVERSE_BUDGET_BYTES, mut f_single)?
+    let chunked = track_clip_with_budget(opts, tiny_budget, mut f_chunked)?
+    assert single == chunked
+}
+
+test "track: chunked reverse matches single-pass bit-for-bit across all tracker modes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.os.Libc, std.sys.ProcSys, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("track-chunk")
+        let dir = "target/track-chunk-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+
+        // 256x256 textured clip (12 frames, gentle 1 px/frame pan) with B-frames.
+        // frame_bytes = 65536; budget = 3 * 65536 forces 3 backward chunks for reference = 8 (3 + 3 + 2).
+        let w: u64 = 256
+        let h: u64 = 256
+        let clip = "$dir/pan.mp4"
+        let ok = encode_track_fixture_clip([
+            "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+            "-i", "testsrc2=s=288x288:r=10:d=1.2,noise=alls=18:allf=u,crop=256:256:n:0",
+            "-c:v", "libx264", "-preset", "fast", "-bf", "2", "-g", "4",
+            "-pix_fmt", "yuv420p", clip.clone(),
+        ])
+        assert ok
+
+        let tiny_budget = 3 * w * h
+        for model in ["translation", "similarity", "affine", "homography"] {
+            assert_chunked_matches_single(sample_track_cli(clip, model), tiny_budget)?
+        }
+        let rec_opts = sample_track_cli(clip, "homography")
+        rec_opts.recover = true
+        assert_chunked_matches_single(rec_opts, tiny_budget)?
+
+        let adp_opts = sample_track_cli(clip, "homography")
+        adp_opts.adaptive = true
+        assert_chunked_matches_single(adp_opts, tiny_budget)?
+
+        let surf_opts = sample_track_cli(clip, "surface")
+        surf_opts.grid = .Some(5)
+        assert_chunked_matches_single(surf_opts, tiny_budget)?
+
+        let cyl_opts = sample_track_cli(clip, "cylinder")
+        cyl_opts.grid = .Some(5)
+        cyl_opts.roi = "88,72,80,112"
+        cyl_opts.wall = .Some("128,48,70,128,208,70")
+        assert_chunked_matches_single(cyl_opts, tiny_budget)?
+
+        // A budget smaller than a single frame still fails with reference_budget_exceeded.
+        let f_too_small: Option<TrackCliError> = .None
+        let too_small = try track_clip_with_budget(sample_track_cli(clip, "similarity"), w * h - 1, mut f_too_small)
+        assert too_small.err() is .Some(e) && e.detail == "reference_budget_exceeded"
+    }
+}
+
+priv fn track_fixture(bytes: [u8]) -> TrackReader needs { std.os.Libc, std.sys.ProcSys, Host } fails { Error } {
+    if std.os.target_os() == 2u8 {
+        let ok = Host.track_fixture(bytes)
+        if ok == 0 { fail err(ErrorKind.Io, "fixture_failed") }
+        return TrackReader { fd: -1 }
+    }
+    let pair = track_pipe()?
+    let sent = try std.os.Libc.write(pair.write, bytes)
+    std.sys.close_raw(pair.write)
+    if !sent.is_ok() {
+        std.sys.close_raw(pair.read)
+        fail err(ErrorKind.Io, "fixture_failed")
+    }
+    TrackReader { fd: pair.read }
+}
+
+priv fn track_fixture_close(fd: i32) needs { std.os.Libc, Host } {
+    if std.os.target_os() == 2u8 {
+        let _ = Host.track_close(0)
+    } else {
+        std.sys.close_raw(fd)
+    }
+}
+
+test "track: greyscale packet boundaries preserve whitespace pixels and reject truncated frames" {
+    provide { std.os.Libc, std.sys.ProcSys, Host } {
+        let reader = track_fixture(b"P5\n2 1\n255\n\n P5\n2 1\n255\nx")?
+        let gray: Vec<u8> = Vec.filled(2, 0u8)
+        let first = try track_header(mut reader)
+        let pixels = try track_pixels(mut reader, mut gray)
+        let preserved = gray[0] == '\n' && gray[1] == ' '
+        let second = try track_header(mut reader)
+        let short = try track_pixels(mut reader, mut gray)
+        let missing = try track_header(mut reader)
+        track_fixture_close(reader.fd)
+        assert first.ok() is .Some((2, 1)) && second.ok() is .Some((2, 1))
+        assert pixels.is_ok() && preserved
+        assert short.err() is .Some(e) && e.detail == "short_frame"
+        assert missing.err() is .Some(e) && e.detail == "range_out_of_bounds"
+    }
+}
+
+test "track: oversized streamed dimensions fail before allocating a raster" {
+    provide { std.os.Libc, std.sys.ProcSys, Host } {
+        let reader = track_fixture(b"P5\n8193 1\n255\n")?
+        let size = try track_header(mut reader)
+        track_fixture_close(reader.fd)
+        assert size.err() is .Some(e) && e.detail == "unsupported_dimensions"
+    }
+}
+
+test "track: --recover rejects ROIs below its minimum size with invalid_roi" {
+    provide { std.os.Libc, std.sys.ProcSys, std.sys.SystemFs, Host } {
+        let opts = TrackCli {
+            input: "clip.mp4", start: 0, end: 1, reference: .None,
+            roi: "0,0,95,95", model: "homography", grid: .None,
+            wall: .None, mask: .None, recover: true, adaptive: false,
+        }
+        let mode = TrackMode.Anchor { model: .Homography }
+        let f_small: Option<TrackCliError> = .None
+        let r_small = track_fixture(b"P5\n320 240\n255\n")?
+        let small = try track_stream(mut r_small, opts, TrackRegion { x: 0, y: 0, width: 95, height: 95 }, mode, mut f_small)
+        track_fixture_close(r_small.fd)
+        assert small.err() is .Some(e) && e.detail == "invalid_roi"
+        assert f_small is .Some(te) && te.min_width is .Some(96) && te.min_height is .Some(96)
+
+        let f_hd: Option<TrackCliError> = .None
+        let r_hd = track_fixture(b"P5\n1920 1080\n255\n")?
+        let hd = try track_stream(mut r_hd, opts, TrackRegion { x: 0, y: 0, width: 175, height: 175 }, mode, mut f_hd)
+        track_fixture_close(r_hd.fd)
+        assert hd.err() is .Some(e) && e.detail == "invalid_roi"
+        assert f_hd is .Some(te) && te.min_width is .Some(176) && te.min_height is .Some(176)
+
+        let f_uhd: Option<TrackCliError> = .None
+        let r_uhd = track_fixture(b"P5\n3840 2160\n255\n")?
+        let uhd = try track_stream(mut r_uhd, opts, TrackRegion { x: 1240, y: 1430, width: 525, height: 215 }, mode, mut f_uhd)
+        track_fixture_close(r_uhd.fd)
+        assert uhd.err() is .Some(e) && e.detail == "invalid_roi"
+        let .Some(uhd_err) = f_uhd else { assert false; return }
+        let uhd_json = format_track_error(uhd_err)
+        assert uhd_json == "{\"error\":\"invalid_roi\",\"message\":\"--recover requires ROI at least 330x330 px for 3840x2160 frame (got 525x215)\",\"min_width\":330,\"min_height\":330}\n"
+
+        // Exactly at the minimum (96x96 on 128x128) passes the ROI gate and reaches pixel reading.
+        let f_ok: Option<TrackCliError> = .None
+        let r_ok = track_fixture(b"P5\n128 128\n255\n")?
+        let ok = try track_stream(mut r_ok, opts, TrackRegion { x: 0, y: 0, width: 96, height: 96 }, mode, mut f_ok)
+        track_fixture_close(r_ok.fd)
+        assert ok.err() is .Some(e) && e.detail == "short_frame"
+    }
+}
+
+test "track: ROI validation reports clear reasons while keeping error codes stable" {
+    let base = TrackCli {
+        input: "clip.mp4", start: 0, end: 2, reference: .None,
+        roi: "0,0,10,10", model: "homography", grid: .None,
+        wall: .None, mask: .None, recover: false, adaptive: true,
+    }
+    let anchor = TrackMode.Anchor { model: .Homography }
+    let adapt = validate_track_roi(base, TrackRegion { x: 0, y: 0, width: 63, height: 80 }, anchor, 320, 240)
+    assert adapt is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(64) && te.min_height is .Some(64)
+
+    let oob = validate_track_roi(base, TrackRegion { x: 300, y: 0, width: 64, height: 64 }, anchor, 320, 240)
+    assert oob is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("320x240")
+
+    let surf_opts = TrackCli { model: "surface", adaptive: false, ..base }
+    let surf = validate_track_roi(surf_opts, TrackRegion { x: 0, y: 0, width: 100, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
+    assert surf is .Some(te) && te.code == "invalid_roi" && te.min_width is .Some(128) && te.min_height is .Some(128)
+
+    let surf_edge = validate_track_roi(surf_opts, TrackRegion { x: 192, y: 0, width: 128, height: 128 }, .Surface { axis: 9, wall: .None }, 320, 240)
+    assert surf_edge is .Some(te) && te.code == "roi_out_of_bounds" && te.message is .Some(m) && m.contains("pixel centers")
+
+    let f_zero: Option<TrackCliError> = .None
+    let zero = try track_roi("10,20,0,50", mut f_zero)
+    assert zero.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_zero is .Some(te) && te.message is .Some(m) && m.contains("greater than 0")
+
+    let f_at: Option<TrackCliError> = .None
+    let at_res = try track_roi("10,20,30,40@1s", mut f_at)
+    assert at_res.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_at is .Some(te) && te.message is .Some(m) && m.contains("@time")
+
+    let f_bad: Option<TrackCliError> = .None
+    let bad = try track_roi("10,20,30", mut f_bad)
+    assert bad.err() is .Some(e) && e.detail == "invalid_roi"
+    assert f_bad is .Some(te) && te.message is .Some(m) && m.contains("x,y,w,h")
+}

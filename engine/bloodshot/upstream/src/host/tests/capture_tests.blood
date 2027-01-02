@@ -1,0 +1,242 @@
+/// Tests for offscreen `render_crop` bounds and shuttered cut centering (`capture.blood`).
+namespace bloodshot
+
+@derive(Copy)
+priv struct CropCutWitness { move_after: bool }
+impl Painter for CropCutWitness {
+    fn draw(r: CropCutWitness, s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let after = s.t_ns >= ms(105)
+        let single = st.shutter_s > 0.0
+        // Red = after cut, Blue = before cut, Green = single-sample (in-path) shutter.
+        let ink = (if after { 0xff0000u32 } else { 0x0000ffu32 }) | (if single { 0x00ff00u32 } else { 0u32 })
+        let root_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ink, 1.0)) })
+        let root = v.open_stack("crop-cut", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        v.end(move root)
+        let moving = if r.move_after { after } else { !after }
+        let x = if moving { 4.0f32 + secs(s.t_ns) * 1800.0 } else { 8.0f32 }
+        st.under.push(ui.engine.quad(
+            ui.Rect.new(x, 2.0, 4.0, 4.0), ui.Rect.zero(), ui.engine.QUAD_RECT, 0u32,
+            0.0, 0.0, ui.Color.from_rgb(0xffffffu32, 1.0), ui.Color.clear(), 0.0, 0.0, 0.0, 1.0,
+        ))
+    }
+}
+
+priv fn crop_cut_scene(move_after: bool) -> Scene<CropCutWitness> {
+    let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(64u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    Scene<CropCutWitness> {
+        title: "CropCut", spec, duration_ns: NS_PER_S, rig: CropCutWitness { move_after }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [], cuts: [ms(105)]
+    }
+}
+
+test "bloodshot.capture: render_crop rejects empty and overflowing bounds before opening a window" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let sc = crop_cut_scene(false)
+        let blur = BlurConfig {}
+        let bad: [CropSpec; 9] = [
+            CropSpec { x: 0, y: 0, width: 0, height: 4, t_ns: 0 }
+            CropSpec { x: 0, y: 0, width: 4, height: 0, t_ns: 0 }
+            CropSpec { x: 64, y: 0, width: 1, height: 4, t_ns: 0 }
+            CropSpec { x: 0, y: 64, width: 4, height: 1, t_ns: 0 }
+            CropSpec { x: 60, y: 0, width: 5, height: 4, t_ns: 0 }
+            CropSpec { x: 0, y: 60, width: 4, height: 5, t_ns: 0 }
+            CropSpec { x: 1, y: 0, width: std.u64.MAX, height: 4, t_ns: 0 }
+            CropSpec { x: 0, y: 1, width: 4, height: std.u64.MAX, t_ns: 0 }
+            CropSpec { x: std.u64.MAX, y: std.u64.MAX, width: std.u64.MAX, height: std.u64.MAX, t_ns: 0 }
+        ]
+        for i in 0..9u64 {
+            let is_cli = try {
+                render_crop(sc, sc.spec, bad[i], 1, "target/should-not-write.png", blur)?
+                false
+            } catch {
+                Error { kind, .. } => kind == ErrorKind.Cli
+            }
+            assert is_cli
+        }
+    }
+}
+
+test "bloodshot.capture: shuttered render_crop centers fixed and auto exposures on crop.t_ns across a cut" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("bm-crop-shutter")
+        let root = "target/bm-crop-shutter-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false } }
+        let out = "$root/crop.png"
+        let sc_stop = crop_cut_scene(false)
+        let sc_go = crop_cut_scene(true)
+        let fixed8 = BlurConfig { mode: .Fixed { samples: SubSamples(8u8) }, kernel: .Box, dither: false }
+        let auto_b = BlurConfig { mode: .Auto, kernel: .Box, dither: false }
+        let roi_after = CropSpec { x: 16, y: 40, width: 8, height: 8, t_ns: ms(106) }
+        let roi_before = CropSpec { x: 16, y: 40, width: 8, height: 8, t_ns: ms(104) }
+
+        // Fixed 8-tap right after the 105ms cut stays in the red post-cut shot (not floored to 100ms).
+        render_crop(sc_stop, sc_stop.spec, roi_after, 1, out.clone(), fixed8)?
+        let p_af = decode_image_rgba(out)?
+        assert p_af.rgba[0] >= 253 && p_af.rgba[1] <= 2 && p_af.rgba[2] <= 2
+
+        // Fixed 8-tap right before the cut stays in the blue pre-cut shot.
+        render_crop(sc_stop, sc_stop.spec, roi_before, 1, out.clone(), fixed8)?
+        let p_bf = decode_image_rgba(out)?
+        assert p_bf.rgba[2] >= 253 && p_bf.rgba[1] <= 2 && p_bf.rgba[0] <= 2
+
+        // Auto after cut when only pre-cut moved: red + green (single-sample post-cut shot).
+        render_crop(sc_stop, sc_stop.spec, roi_after, 1, out.clone(), auto_b)?
+        let p_as = decode_image_rgba(out)?
+        assert p_as.rgba[0] >= 253 && p_as.rgba[1] >= 253 && p_as.rgba[2] <= 2
+
+        // Auto after cut when only post-cut moves: red + no green (multi-sample post-cut shot).
+        render_crop(sc_go, sc_go.spec, roi_after, 1, out.clone(), auto_b)?
+        let p_ag = decode_image_rgba(out)?
+        assert p_ag.rgba[0] >= 253 && p_ag.rgba[1] <= 2 && p_ag.rgba[2] <= 2
+
+        // Frame-aligned parity: render_crop at frame_to_ns(6) matches SceneReader.read_bgra(6).
+        let t6 = frame_to_ns(6, sc_stop.spec.fps)
+        let full6 = CropSpec { x: 0, y: 0, width: 64, height: 64, t_ns: t6 }
+        render_crop(sc_stop, sc_stop.spec, full6, 1, out.clone(), fixed8)?
+        let p_f6 = decode_image_rgba(out)?
+        let reader = SceneReader.open(sc_stop, sc_stop.spec)?
+        let ref_buf = std.buf.filled<u8>(sc_stop.spec.frame_bytes(), 0u8)
+        let rerr: Option<Error> = try {
+            let dst = std.buf.slice_mut<u8>(mut ref_buf, 0, sc_stop.spec.frame_bytes())
+            reader.read_bgra(sc_stop, 6, fixed8, mut dst)?
+            .None
+        } catch { e => .Some(e) }
+        reader.close()
+        if rerr is .Some(e) { fail e }
+        let ref_rgba = nearest_upscale_crop_bgra_to_rgba(std.buf.slice<u8>(ref_buf, 0, sc_stop.spec.frame_bytes()), 64, 0, 0, 64, 64, 1)
+        assert p_f6.rgba.len() == ref_rgba.len()
+        for i in 0..ref_rgba.len() { assert p_f6.rgba[i] == ref_rgba[i] }
+    }
+}
+
+@derive(Copy)
+priv struct ShutterLayerWitness {}
+impl Painter for ShutterLayerWitness {
+    fn draw(_r: ShutterLayerWitness, _s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("shutter-layer", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let black = ui.Color.from_rgb(0x000000u32, 1.0)
+        let _ = draw_panel(mut v, "bg", ui.Rect.new(0.0, 0.0, 64.0, 64.0), PanelSpec { fill: black })
+        // Shader stamp on the base pass alongside a small 2D layer that takes the native shutter batcher.
+        st.shader(ui.Rect.new(40.0, 8.0, 16.0, 16.0), bloodshot.gpu.ShaderKind.bar(0.8, 0.0, 4.0, 1.0), 0.0, 1.0)
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        let green = ui.Color.from_rgb(0x20e060u32, 1.0)
+        let _ = draw_panel(mut v, "chip", ui.Rect.new(8.0, 8.0, 20.0, 20.0), PanelSpec { fill: green })
+        st.layer_end(v)
+        v.end(move root)
+    }
+}
+
+test "bloodshot.capture: small 2D layer beside a shader stamp survives 4-sample shutter" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(64u32), scale: .OneX, ..CanvasSpec.hd1080p60() }
+        let sc = Scene<ShutterLayerWitness> {
+            title: "ShutterLayer", spec, duration_ns: NS_PER_S, rig: ShutterLayerWitness {}
+            tl: CompiledTimeline.empty(NS_PER_S), audio: []
+        }
+        let reader = SceneReader.open(sc, spec)?
+        let b1 = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let b4 = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+        let rerr: Option<Error> = try {
+            let d1 = std.buf.slice_mut<u8>(mut b1, 0, spec.frame_bytes())
+            let d4 = std.buf.slice_mut<u8>(mut b4, 0, spec.frame_bytes())
+            reader.read_bgra(sc, 0, BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }, mut d1)?
+            reader.read_bgra(sc, 0, BlurConfig { mode: .Fixed { samples: SubSamples(4u8) }, kernel: .Box, dither: false }, mut d4)?
+            .None
+        } catch { e => .Some(e) }
+        reader.close()
+        if rerr is .Some(e) { fail e }
+        let s1 = std.buf.slice<u8>(b1, 0, spec.frame_bytes())
+        let s4 = std.buf.slice<u8>(b4, 0, spec.frame_bytes())
+        // Center of the green chip (18, 18) in BGRA.
+        let at: u64 = 4u64 * (18u64 * 64u64 + 18u64)
+        assert s1[at + 1u64] > 200u8 && s4[at + 1u64] > 200u8
+        for c in 0..4u64 {
+            let diff = if s1[at + c] >= s4[at + c] { s1[at + c] - s4[at + c] } else { s4[at + c] - s1[at + c] }
+            assert diff <= 2u8
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ShutterTriWitness {
+    tri_count: u64
+    base_panel: bool
+    base_shader: bool
+    glow: bool
+    extra_layer: bool
+}
+
+impl Painter for ShutterTriWitness {
+    fn draw(r: ShutterTriWitness, _s: Sample, mut st: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("shutter-tri", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        if r.base_panel {
+            let black = ui.Color.from_rgb(0x000000u32, 1.0)
+            let _ = draw_panel(mut v, "bg", ui.Rect.new(0.0, 0.0, 64.0, 64.0), PanelSpec { fill: black })
+        }
+        if r.base_shader {
+            st.shader(ui.Rect.new(44.0, 44.0, 12.0, 12.0), bloodshot.gpu.ShaderKind.bar(0.8, 0.0, 4.0, 1.0), 0.0, 1.0)
+        }
+        st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+        if r.glow {
+            st.layer_effect(bloodshot.gpu.LayerEffect.glow(bloodshot.gpu.Glow { threshold: 0.2, radius_px: 8.0, intensity: 1.5 }))
+        }
+        let green = ui.Color.from_rgb(0x20e060u32, 1.0)
+        for _i in 0..r.tri_count {
+            st.tri(ui.engine.tri_solid(8.0, 8.0, 40.0, 8.0, 8.0, 40.0, green, 1.0, ui.engine.NO_CLIP, 0u32))
+        }
+        st.layer_end(v)
+        if r.extra_layer {
+            st.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
+            let blue = ui.Color.from_rgb(0x2040f0u32, 1.0)
+            let _ = draw_panel(mut v, "other", ui.Rect.new(44.0, 4.0, 12.0, 12.0), PanelSpec { fill: blue })
+            st.layer_end(v)
+        }
+        v.end(move root)
+    }
+}
+
+priv fn assert_tri_shutter_matches(rig: ShutterTriWitness, deep: bool) needs { ui.WindowHost, Host } fails { Error } {
+    let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(64u32), scale: .OneX, deep, ..CanvasSpec.hd1080p60() }
+    let sc = Scene<ShutterTriWitness> {
+        title: "ShutterTri", spec, duration_ns: NS_PER_S, rig,
+        tl: CompiledTimeline.empty(NS_PER_S), audio: [],
+    }
+    let reader = SceneReader.open(sc, spec)?
+    let b1 = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let b16 = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
+    let rerr: Option<Error> = try {
+        let d1 = std.buf.slice_mut<u8>(mut b1, 0, spec.frame_bytes())
+        let d16 = std.buf.slice_mut<u8>(mut b16, 0, spec.frame_bytes())
+        reader.read_bgra(sc, 0, BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, kernel: .Box, dither: false }, mut d1)?
+        reader.read_bgra(sc, 0, BlurConfig { mode: .Fixed { samples: SubSamples(16u8) }, kernel: .Box, dither: false }, mut d16)?
+        .None
+    } catch { e => .Some(e) }
+    reader.close()
+    if rerr is .Some(e) { fail e }
+    let s1 = std.buf.slice<u8>(b1, 0, spec.frame_bytes())
+    let s16 = std.buf.slice<u8>(b16, 0, spec.frame_bytes())
+    // Inside the triangle (16, 16) in BGRA.
+    let at: u64 = 4u64 * (16u64 * 64u64 + 16u64)
+    assert s1[at + 1u64] > 200u8
+    assert s16[at + 1u64] > 200u8
+    for c in 0..4u64 {
+        let diff = if s1[at + c] >= s16[at + c] { s1[at + c] - s16[at + c] } else { s16[at + c] - s1[at + c] }
+        assert diff <= 3u8
+    }
+}
+
+test "bloodshot.capture: triangle-only layer survives 16-sample shutter batch" {
+    provide { std.sys.SystemFs, ui.WindowHost, Host } {
+        // Inline upload (1 tri), no base panel (nq == 0), 8-bit and deep.
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 1, base_panel: false, base_shader: false, glow: false, extra_layer: false }, false)?
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 1, base_panel: true, base_shader: false, glow: false, extra_layer: false }, false)?
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 1, base_panel: true, base_shader: false, glow: false, extra_layer: false }, true)?
+        // Buffer upload (> 4096 bytes: 80 * 64 = 5120 bytes).
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 80, base_panel: true, base_shader: false, glow: false, extra_layer: false }, false)?
+        // Beside a base shader stamp and a sibling quad layer (masked zero-size quads).
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 2, base_panel: true, base_shader: true, glow: false, extra_layer: true }, false)?
+        // Deep canvas with LayerEffect.glow (sparse shutter-glow path).
+        assert_tri_shutter_matches(ShutterTriWitness { tri_count: 2, base_panel: true, base_shader: false, glow: true, extra_layer: false }, true)?
+    }
+}

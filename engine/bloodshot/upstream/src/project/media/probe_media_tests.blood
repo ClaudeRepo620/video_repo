@@ -1,0 +1,62 @@
+/// Hermetic regression tests for `probe_media` stderr tail truncation.
+namespace bloodshot
+
+test "project.probe_media: ffprobe error detail stays on UTF-8 boundaries at 1000 bytes" {
+    assert ffprobe_error_detail("  \n\t ") == ""
+    assert ffprobe_error_detail("  ok\n") == "ok"
+    let pad: str = ""
+    for _ in 0..999u64 { pad.push("x") }
+    for ch in ["é", "—", "🎬"] {
+        let tail = ffprobe_error_detail("head-${ch}${pad}\n")
+        assert tail.len() <= 1000u64
+        assert tail == pad
+    }
+    let keep_pad: str = ""
+    for _ in 0..998u64 { keep_pad.push("y") }
+    assert ffprobe_error_detail("head-é${keep_pad}") == "é${keep_pad}"
+}
+
+test "project.probe_mkv: parse_mkv_duration_tag rejects overflow and out-of-range fields" {
+    assert parse_mkv_duration_tag("999999999999999999:00:00").is_none()
+    assert parse_mkv_duration_tag("999999999999999999:00:00.500000000").is_none()
+    assert parse_mkv_duration_tag("2562047788015215:30:08").is_none()
+    assert parse_mkv_duration_tag("2562047788015216:00:00").is_none()
+    assert parse_mkv_duration_tag("2562047788015215:30:07.5").is_none()
+    assert parse_mkv_duration_tag("-1:00:00").is_none()
+    assert parse_mkv_duration_tag("00:-1:00").is_none()
+    assert parse_mkv_duration_tag("00:00:-1").is_none()
+    assert parse_mkv_duration_tag("00:60:00").is_none()
+    assert parse_mkv_duration_tag("00:00:60").is_none()
+    assert parse_mkv_duration_tag("2562047788015215:30:07") is .Some(max_r)
+        && rat_eq(max_r, rat_from_i64(std.i64.MAX))
+    assert parse_mkv_duration_tag("01:02:03.25") is .Some(ok_r)
+        && rat_eq(ok_r, rat_new(14893, 4)?)
+}
+
+test "project.probe_mkv: detects VP8/VP9 alpha_mode=1 and selects libvpx decoder" {
+    assert PROJ_PM_FFPROBE_ATTRS.contains("alpha_mode")
+    assert PROJ_PM_FFPROBE_ATTRS.contains("ALPHA_MODE")
+
+    assert mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\",\"tags\":{\"alpha_mode\":\"1\"}}")?)
+    assert mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\",\"tags\":{\"ALPHA_MODE\":\"1\"}}")?)
+    assert mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\",\"tags\":{\"Alpha_Mode\":\" 1 \"}}")?)
+    assert mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp8\",\"tags\":{\"alpha_mode\":\"1\"}}")?)
+    assert mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp8\",\"tags\":{\"ALPHA_MODE\":\"1\"}}")?)
+
+    assert !mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\",\"tags\":{\"alpha_mode\":\"0\"}}")?)
+    assert !mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\",\"tags\":{\"DURATION\":\"00:00:01\"}}")?)
+    assert !mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"vp9\"}")?)
+    assert !mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"h264\",\"tags\":{\"alpha_mode\":\"1\"}}")?)
+    assert !mkv_vp_has_alpha(proj_parse_json("{\"codec_name\":\"av1\",\"tags\":{\"alpha_mode\":\"1\"}}")?)
+
+    let vp9_a = render_dummy_codec_video("a.webm", "matroska,webm", "vp9", "yuv420p", true)
+    let vp8_a = render_dummy_codec_video("b.webm", "matroska,webm", "vp8", "yuv420p", true)
+    let vp9_o = render_dummy_codec_video("c.webm", "matroska,webm", "vp9", "yuv420p", false)
+    let vp9_y = render_dummy_codec_video("d.webm", "matroska,webm", "vp9", "yuva420p", true)
+    let h264_a = render_dummy_codec_video("e.mkv", "matroska,webm", "h264", "yuv420p", true)
+    assert vp_alpha_decoder(vp9_a) is .Some(d9) && d9 == "libvpx-vp9"
+    assert vp_alpha_decoder(vp8_a) is .Some(d8) && d8 == "libvpx"
+    assert vp_alpha_decoder(vp9_o).is_none()
+    assert vp_alpha_decoder(vp9_y).is_none()
+    assert vp_alpha_decoder(h264_a).is_none()
+}

@@ -1,0 +1,491 @@
+/// Private XPBD constraint solvers and deterministic cloth tearing for `XpbdWorld`:
+/// compliant distance/stretch, signed dihedral bending with plastic yield,
+/// inversion-safe tetrahedral volume + Stable Neo-Hookean deviatoric,
+/// discrete elastic rod bend & twist, kinematic pins, and seam-splitting tears.
+namespace bloodshot
+
+priv fn reset_xpbd_lambdas(mut w: XpbdWorld) {
+    let nd = w.dists.len()
+    w.lambda_dist.clear()
+    for _ in 0..nd { w.lambda_dist.push(0.0) }
+    let nb = w.bends.len()
+    w.lambda_bend.clear()
+    w.lambda_bend_f.clear()
+    for _ in 0..nb {
+        w.lambda_bend.push(0.0)
+        w.lambda_bend_f.push(0.0)
+    }
+    let nt = w.tets.len()
+    w.lambda_tet_v.clear()
+    w.lambda_tet_d.clear()
+    for _ in 0..nt {
+        w.lambda_tet_v.push(0.0)
+        w.lambda_tet_d.push(0.0)
+    }
+    let nr = w.rod_bends.len()
+    w.lambda_rod.clear()
+    for _ in 0..nr { w.lambda_rod.push(0.0) }
+    let nrt = w.rod_twists.len()
+    w.lambda_rod_twist.clear()
+    for _ in 0..nrt { w.lambda_rod_twist.push(0.0) }
+}
+
+@inline
+priv fn wrap_angle_pi(a: f32) -> f32 {
+    if a > std.f32.PI || a < -std.f32.PI {
+        let two_pi = 2.0 * std.f32.PI
+        a - two_pi * std.f32.floor((a + std.f32.PI) / two_pi)
+    } else {
+        a
+    }
+}
+
+/// Compute the constant kinematic velocity `(target - start) / dt` of a pin,
+/// returning exact zero for stationary pins or non-finite overflow.
+@inline
+priv fn kinematic_pin_vel_f32(p0: V3, p1: V3, inv_dt: f32) -> V3 {
+    if p0.x == p1.x && p0.y == p1.y && p0.z == p1.z { return v3(0.0, 0.0, 0.0) }
+    let v = p1.sub(p0).mul(inv_dt)
+    if vector_finite(v) { v } else { v3(0.0, 0.0, 0.0) }
+}
+
+/// Snapshot start-of-step positions for all pinned vertices (reusing scratch
+/// capacity so warm steps allocate nothing) and seed their kinematic velocity
+/// before start-of-substep aerodynamics.
+priv fn snapshot_xpbd_pin_starts(mut w: XpbdWorld, mut pin_start: Vec<V3>, dt: f32) {
+    let npin = w.pins.len()
+    let n = w.particles.len()
+    fill_scratch_vec(mut pin_start, npin, v3(0.0, 0.0, 0.0))
+    let inv_dt = 1.0 / dt
+    for i in 0..npin {
+        let pin = w.pins[i]
+        let idx = pin.vertex.to_u64()
+        if idx >= n { continue }
+        let p0 = w.particles[idx].pos
+        pin_start[i] = p0
+        w.particles[idx].vel = kinematic_pin_vel_f32(p0, pin.target, inv_dt)
+    }
+}
+
+/// Restore exact `(target - start) / dt` kinematic velocity on pinned vertices
+/// without amplifying per-substep `f32` interpolation rounding by `substeps`.
+priv fn restore_xpbd_pin_vels(mut w: XpbdWorld, pin_start: [V3], dt: f32) {
+    let n = w.particles.len()
+    let inv_dt = 1.0 / dt
+    for i in 0..w.pins.len() {
+        let pin = w.pins[i]
+        let idx = pin.vertex.to_u64()
+        if idx < n {
+            w.particles[idx].vel = kinematic_pin_vel_f32(pin_start[i], pin.target, inv_dt)
+        }
+    }
+}
+
+/// Place pinned vertices at `lerp(p0, p1, (sub + 1) / substeps)`, snapping
+/// exactly to `p1` on the final substep or when stationary (`p0 == p1`).
+priv fn apply_xpbd_pins(mut w: XpbdWorld, pin_start: [V3], sub: u32, substeps: u32) {
+    let n = w.particles.len()
+    let is_last = sub + 1 >= substeps
+    let alpha = if is_last { 1.0f64 } else { (sub + 1).to_f64() / substeps.to_f64() }
+    for i in 0..w.pins.len() {
+        let pin = w.pins[i]
+        let idx = pin.vertex.to_u64()
+        if idx >= n { continue }
+        let p0 = pin_start[i]
+        let p1 = pin.target
+        let pos = if is_last || (p0.x == p1.x && p0.y == p1.y && p0.z == p1.z) {
+            p1
+        } else {
+            let q = v3(
+                (p0.x.to_f64() + (p1.x.to_f64() - p0.x.to_f64()) * alpha).to_f32(),
+                (p0.y.to_f64() + (p1.y.to_f64() - p0.y.to_f64()) * alpha).to_f32(),
+                (p0.z.to_f64() + (p1.z.to_f64() - p0.z.to_f64()) * alpha).to_f32(),
+            )
+            if vector_finite(q) { q } else { p1 }
+        }
+        w.particles[idx].pos = pos
+        w.particles[idx].inv_mass = 0.0
+    }
+}
+
+/// Small-steps XPBD compliant distance constraint: `alpha_tilde = alpha / h^2`.
+/// Each call sweeps the constraints forward, then backward. A one-way sweep is not
+/// self-adjoint: on a fine grid its smooth modes have complex eigenvalues and gain
+/// speed every substep, so a sheet with millimetre edges shakes itself apart even in
+/// free fall. The two-way sweep has real eigenvalues in `[0, 1]` and only loses energy.
+priv const DIST_SSOR_OMEGA: f32 = 1.5
+priv const DIST_SSOR_SWEEPS: u32 = 2
+
+priv fn solve_xpbd_distance(mut w: XpbdWorld, h: f32, h2: f32) {
+    let inv_h = 1.0 / h
+    let inv_h2 = 1.0 / h2
+    let n = w.dists.len()
+    // Symmetric SOR sweeps (self-adjoint and convergent for 0 < omega < 2)
+    // accelerate long-wavelength stretch/shear convergence while preserving the
+    // exact compliant XPBD fixed point (lambda_dist accumulates); one unit-weight
+    // symmetric GS sweep polishes local residuals.
+    for _ in 0..DIST_SSOR_SWEEPS {
+        for i in 0..n { project_xpbd_distance(mut w, i, inv_h, inv_h2, DIST_SSOR_OMEGA) }
+        for i in 0..n { project_xpbd_distance(mut w, n - 1 - i, inv_h, inv_h2, DIST_SSOR_OMEGA) }
+    }
+    for i in 0..n { project_xpbd_distance(mut w, i, inv_h, inv_h2, 1.0) }
+    for i in 0..n { project_xpbd_distance(mut w, n - 1 - i, inv_h, inv_h2, 1.0) }
+}
+
+/// Scalar `f32` inner loop (avoids cross-unit `V3` calls and 64-byte particle copies).
+@inline
+priv fn project_xpbd_distance(mut w: XpbdWorld, i: u64, inv_h: f32, inv_h2: f32, omega: f32) {
+    let c = w.dists[i]
+    if !c.active { return }
+    let (ia, ib) = (c.a.to_u64(), c.b.to_u64())
+    let (wa, wb) = (w.particles[ia].inv_mass, w.particles[ib].inv_mass)
+    let w_sum = wa + wb
+    if !(w_sum > 0.0) { return }
+    let (pa, pb) = (w.particles[ia].pos, w.particles[ib].pos)
+    let (dx, dy, dz) = (pb.x - pa.x, pb.y - pa.y, pb.z - pa.z)
+    let inf = std.f32.INFINITY
+    let len = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if !(len > 1.0e-8 && len < inf) { return }
+    let alpha_t = c.compliance * inv_h2
+    let err_c = len - c.rest_len
+    let lam = w.lambda_dist[i]
+    let inv_len = 1.0 / len
+    let (nx, ny, nz) = (dx * inv_len, dy * inv_len, dz * inv_len)
+    let dlam = if c.damping > 0.0 && c.compliance > 0.0 {
+        // Macklin, Müller & Chentanez 2016, Eq. 26: beta = damping / alpha => gamma = damping / h.
+        let gamma = c.damping * inv_h
+        let denom = (1.0 + gamma) * w_sum + alpha_t
+        if !(denom > 1.0e-20 && denom < inf) { return }
+        let (qa, qb) = (w.particles[ia].prev, w.particles[ib].prev)
+        let d_rel = nx * ((pb.x - qb.x) - (pa.x - qa.x))
+            + ny * ((pb.y - qb.y) - (pa.y - qa.y))
+            + nz * ((pb.z - qb.z) - (pa.z - qa.z))
+        -(err_c + alpha_t * lam + gamma * d_rel) / denom
+    } else {
+        let denom = w_sum + alpha_t
+        if !(denom > 1.0e-20 && denom < inf) { return }
+        -(err_c + alpha_t * lam) / denom
+    }
+    if !(dlam > -inf && dlam < inf) { return }
+    dlam *= omega
+    w.lambda_dist[i] = lam + dlam
+    if wa > 0.0 {
+        let s = wa * dlam
+        w.particles[ia].pos = V3 { x: pa.x - nx * s, y: pa.y - ny * s, z: pa.z - nz * s }
+    }
+    if wb > 0.0 {
+        let s = wb * dlam
+        w.particles[ib].pos = V3 { x: pb.x + nx * s, y: pb.y + ny * s, z: pb.z + nz * s }
+    }
+}
+
+@derive(Copy)
+priv struct BendStep {
+    priv h: f32
+    priv h2: f32
+    priv inv_h: f32
+    priv inv_h2: f32
+}
+
+/// Exact singularity-free signed dihedral bending (Bridson 2003 / Tamstorf & Grinspun 2013)
+/// with XPBD Rayleigh damping (Macklin et al. 2016, Eq. 26), Kawabata 2HB dry-friction
+/// hysteresis (Miguel et al. 2013), and dt-scaled plastic yield/creep. Swept both ways for
+/// the same reason as `solve_xpbd_distance`; plastic flow happens on the way out.
+priv fn solve_xpbd_bend(mut w: XpbdWorld, h: f32, h2: f32, allow_plastic: bool) {
+    let step = BendStep { h, h2, inv_h: 1.0 / h, inv_h2: 1.0 / h2 }
+    let n = w.bends.len()
+    for i in 0..n { project_xpbd_bend(mut w, i, step, allow_plastic) }
+    for i in 0..n { project_xpbd_bend(mut w, n - 1 - i, step, false) }
+}
+
+/// Scalar `f32` inner loop (avoids cross-unit `V3` calls and 64-byte particle copies).
+priv fn project_xpbd_bend(mut w: XpbdWorld, i: u64, step: BendStep, allow_plastic: bool) {
+    let b = w.bends[i]
+    if !b.active { return }
+    let (ia, ib, ic, id) = (b.a.to_u64(), b.b.to_u64(), b.c.to_u64(), b.d.to_u64())
+    let (wa, wb) = (w.particles[ia].inv_mass, w.particles[ib].inv_mass)
+    let (wc, wd) = (w.particles[ic].inv_mass, w.particles[id].inv_mass)
+    let w_sum = wa + wb + wc + wd
+    if !(w_sum > 0.0) && !(allow_plastic && b.creep > 0.0) { return }
+
+    let (pa, pb) = (w.particles[ia].pos, w.particles[ib].pos)
+    let (ex, ey, ez) = (pb.x - pa.x, pb.y - pa.y, pb.z - pa.z)
+    let inf = std.f32.INFINITY
+    let e2 = ex * ex + ey * ey + ez * ez
+    if !(e2 > 1.0e-14 && e2 < inf) { return }
+    let e_len = std.f32.sqrt(e2)
+    let (pc, pd) = (w.particles[ic].pos, w.particles[id].pos)
+    let (ecx, ecy, ecz) = (pc.x - pa.x, pc.y - pa.y, pc.z - pa.z)
+    let (edx, edy, edz) = (pd.x - pa.x, pd.y - pa.y, pd.z - pa.z)
+    let (n0x, n0y, n0z) = (ey * ecz - ez * ecy, ez * ecx - ex * ecz, ex * ecy - ey * ecx)
+    let (n1x, n1y, n1z) = (edy * ez - edz * ey, edz * ex - edx * ez, edx * ey - edy * ex)
+    let l0 = std.f32.sqrt(n0x * n0x + n0y * n0y + n0z * n0z)
+    let l1 = std.f32.sqrt(n1x * n1x + n1y * n1y + n1z * n1z)
+    if !(l0 > 1.0e-10) || !(l1 > 1.0e-10) { return }
+
+    let (il0, il1, ile) = (1.0 / l0, 1.0 / l1, 1.0 / e_len)
+    let (u0x, u0y, u0z) = (n0x * il0, n0y * il0, n0z * il0)
+    let (u1x, u1y, u1z) = (n1x * il1, n1y * il1, n1z * il1)
+    let (ehx, ehy, ehz) = (ex * ile, ey * ile, ez * ile)
+    let sin_p = (u1y * u0z - u1z * u0y) * ehx + (u1z * u0x - u1x * u0z) * ehy + (u1x * u0y - u1y * u0x) * ehz
+    let phi = std.f32.atan2(sin_p, u0x * u1x + u0y * u1y + u0z * u1z)
+    if !(phi > -inf && phi < inf) { return }
+
+    let rest = b.rest_angle
+    let diff = wrap_angle_pi(phi - rest)
+    if allow_plastic && b.creep > 0.0 {
+        let ad = std.f32.abs(diff)
+        if ad > b.yield_rad {
+            let sign = if diff > 0.0 { 1.0 } else { -1.0 }
+            let x = b.creep * step.h
+            let frac = if x < 1.0e-3 { x * (1.0 - 0.5 * x) } else { 1.0 - std.f32.exp(-x) }
+            let shift = sign * (ad - b.yield_rad) * clamp_f32(frac, 0.0, 1.0)
+            rest = clamp_f32(rest + shift, -3.05, 3.05)
+            w.bends[i].rest_angle = rest
+            diff = wrap_angle_pi(phi - rest)
+        }
+    }
+    let has_damp = b.damping > 0.0 && b.compliance > 0.0
+    let has_hyst = b.hysteresis > 0.0
+    if !(w_sum > 0.0) { return }
+    if !has_damp && !has_hyst && std.f32.abs(diff) < 1.0e-7 { return }
+
+    // Smoothly guard sheared slivers (altitude < 2% of hinge edge length) so 1/h
+    // gradients stay bounded and degenerate normals fade out without chatter.
+    let min_l = 0.02 * e2
+    let l_min = std.num.min<f32>(l0, l1)
+    let sliver_w = if l_min < min_l {
+        let s = l_min / min_l
+        s * s * (3.0 - 2.0 * s)
+    } else {
+        1.0
+    }
+    if !(sliver_w > 1.0e-6) { return }
+    let l0_safe = if l0 < min_l { min_l } else { l0 }
+    let l1_safe = if l1 < min_l { min_l } else { l1 }
+
+    let (sc0, sc1) = (e_len / l0_safe, e_len / l1_safe)
+    let (gcx, gcy, gcz) = (u0x * sc0, u0y * sc0, u0z * sc0)
+    let (gdx, gdy, gdz) = (u1x * sc1, u1y * sc1, u1z * sc1)
+    let t0 = (ecx * ex + ecy * ey + ecz * ez) / e2
+    let t1 = (edx * ex + edy * ey + edz * ez) / e2
+    let (mt0, mt1) = (-(1.0 - t0), 1.0 - t1)
+    let (gax, gay, gaz) = (gcx * mt0 - gdx * mt1, gcy * mt0 - gdy * mt1, gcz * mt0 - gdz * mt1)
+    let (gbx, gby, gbz) = (gcx * (-t0) - gdx * t1, gcy * (-t0) - gdy * t1, gcz * (-t0) - gdz * t1)
+
+    let w_grad = wa * (gax * gax + gay * gay + gaz * gaz) + wb * (gbx * gbx + gby * gby + gbz * gbz) +
+                 wc * (gcx * gcx + gcy * gcy + gcz * gcz) + wd * (gdx * gdx + gdy * gdy + gdz * gdz)
+    let alpha_t = b.compliance * step.inv_h2
+    let d_rel = if has_damp || has_hyst {
+        let (qa, qb) = (w.particles[ia].prev, w.particles[ib].prev)
+        let (qc, qd) = (w.particles[ic].prev, w.particles[id].prev)
+        (gax * (pa.x - qa.x) + gay * (pa.y - qa.y) + gaz * (pa.z - qa.z)) +
+        (gbx * (pb.x - qb.x) + gby * (pb.y - qb.y) + gbz * (pb.z - qb.z)) +
+        (gcx * (pc.x - qc.x) + gcy * (pc.y - qc.y) + gcz * (pc.z - qc.z)) +
+        (gdx * (pd.x - qd.x) + gdy * (pd.y - qd.y) + gdz * (pd.z - qd.z))
+    } else {
+        0.0
+    }
+
+    let dlam: f32 = 0.0
+    if has_damp {
+        let gamma = b.damping * step.inv_h
+        let denom = (1.0 + gamma) * w_grad + alpha_t
+        if denom > 1.0e-20 && denom < inf {
+            let lam = w.lambda_bend[i]
+            let raw = -(diff + alpha_t * lam + gamma * d_rel) / denom
+            if raw > -inf && raw < inf {
+                dlam = raw * sliver_w
+                w.lambda_bend[i] = lam + dlam
+            }
+        }
+    } else {
+        let denom = w_grad + alpha_t
+        if !(denom > 1.0e-20 && denom < inf) { return }
+        let lam = w.lambda_bend[i]
+        let raw = -(diff + alpha_t * lam) / denom
+        if !(raw > -inf && raw < inf) { return }
+        dlam = if sliver_w < 1.0 { raw * sliver_w } else { raw }
+        w.lambda_bend[i] = lam + dlam
+    }
+
+    // Box-clamped dry-friction hinge multiplier |lambda_f| <= T_c * h^2 opposing
+    // substep dihedral motion; stops small-amplitude ringing dead in finite time.
+    let dlam_total = dlam
+    if has_hyst && w_grad > 1.0e-20 && w_grad < inf {
+        let d_after = d_rel + w_grad * dlam
+        let lam_max = b.hysteresis * step.h2
+        let lam_f = w.lambda_bend_f[i]
+        let cand = lam_f - d_after / w_grad
+        let lam_f_new = if cand < -lam_max { -lam_max } else if cand > lam_max { lam_max } else { cand }
+        let dlam_f = (lam_f_new - lam_f) * sliver_w
+        if dlam_f > -inf && dlam_f < inf {
+            w.lambda_bend_f[i] = lam_f + dlam_f
+            dlam_total += dlam_f
+        }
+    }
+
+    if dlam_total == 0.0 && (has_damp || has_hyst) { return }
+    if wa > 0.0 { let s = wa * dlam_total; w.particles[ia].pos = V3 { x: pa.x + gax * s, y: pa.y + gay * s, z: pa.z + gaz * s } }
+    if wb > 0.0 { let s = wb * dlam_total; w.particles[ib].pos = V3 { x: pb.x + gbx * s, y: pb.y + gby * s, z: pb.z + gbz * s } }
+    if wc > 0.0 { let s = wc * dlam_total; w.particles[ic].pos = V3 { x: pc.x + gcx * s, y: pc.y + gcy * s, z: pc.z + gcz * s } }
+    if wd > 0.0 { let s = wd * dlam_total; w.particles[id].pos = V3 { x: pd.x + gdx * s, y: pd.y + gdy * s, z: pd.z + gdz * s } }
+}
+
+/// Inversion-safe tetrahedral hydrostatic (signed-volume) and optional
+/// Stable Neo-Hookean deviatoric (Macklin & Müller 2021) XPBD constraints.
+priv fn solve_xpbd_tets(mut w: XpbdWorld, h2: f32) {
+    let inv_h2 = 1.0 / h2
+    let sixth = 1.0 / 6.0
+    for i in 0..w.tets.len() {
+        let t = w.tets[i]
+        if !(t.rest_vol > 1.0e-15) { continue }
+        let k0 = t.i0.to_u64()
+        let k1 = t.i1.to_u64()
+        let k2 = t.i2.to_u64()
+        let k3 = t.i3.to_u64()
+        let w0 = w.particles[k0].inv_mass
+        let w1 = w.particles[k1].inv_mass
+        let w2 = w.particles[k2].inv_mass
+        let w3 = w.particles[k3].inv_mass
+        if !(w0 + w1 + w2 + w3 > 0.0) { continue }
+
+        // Optional Stable Neo-Hookean deviatoric energy: C_D = sqrt(tr(F^T F)).
+        if t.shear_modulus > 0.0 {
+            let p0 = w.particles[k0].pos
+            let e1 = w.particles[k1].pos.sub(p0)
+            let e2 = w.particles[k2].pos.sub(p0)
+            let e3 = w.particles[k3].pos.sub(p0)
+            let f0 = e1.mul(t.q0.x).add(e2.mul(t.q0.y)).add(e3.mul(t.q0.z))
+            let f1 = e1.mul(t.q1.x).add(e2.mul(t.q1.y)).add(e3.mul(t.q1.z))
+            let f2 = e1.mul(t.q2.x).add(e2.mul(t.q2.y)).add(e3.mul(t.q2.z))
+            let rs2 = f0.dot(f0) + f1.dot(f1) + f2.dot(f2)
+            if rs2 > 1.0e-12 && std.f32.is_finite(rs2) {
+                let rs = std.f32.sqrt(rs2)
+                let inv_r = 1.0 / rs
+                let g1 = f0.mul(t.q0.x).add(f1.mul(t.q1.x)).add(f2.mul(t.q2.x)).mul(inv_r)
+                let g2 = f0.mul(t.q0.y).add(f1.mul(t.q1.y)).add(f2.mul(t.q2.y)).mul(inv_r)
+                let g3 = f0.mul(t.q0.z).add(f1.mul(t.q1.z)).add(f2.mul(t.q2.z)).mul(inv_r)
+                let g0 = g1.add(g2).add(g3).mul(-1.0)
+                let alpha_d = inv_h2 / (t.shear_modulus * t.rest_vol)
+                let denom = w0 * g0.dot(g0) + w1 * g1.dot(g1) +
+                            w2 * g2.dot(g2) + w3 * g3.dot(g3) + alpha_d
+                if denom > 1.0e-20 && std.f32.is_finite(denom) {
+                    let lam = w.lambda_tet_d[i]
+                    let dlam = -(rs + alpha_d * lam) / denom
+                    if std.f32.is_finite(dlam) {
+                        w.lambda_tet_d[i] = lam + dlam
+                        if w0 > 0.0 { w.particles[k0].pos = w.particles[k0].pos.add(g0.mul(w0 * dlam)) }
+                        if w1 > 0.0 { w.particles[k1].pos = w.particles[k1].pos.add(g1.mul(w1 * dlam)) }
+                        if w2 > 0.0 { w.particles[k2].pos = w.particles[k2].pos.add(g2.mul(w2 * dlam)) }
+                        if w3 > 0.0 { w.particles[k3].pos = w.particles[k3].pos.add(g3.mul(w3 * dlam)) }
+                    }
+                }
+            }
+        }
+
+        // Signed-volume hydrostatic constraint: C_V = V - V_0 * (1 + gamma).
+        let p0 = w.particles[k0].pos
+        let e1 = w.particles[k1].pos.sub(p0)
+        let e2 = w.particles[k2].pos.sub(p0)
+        let e3 = w.particles[k3].pos.sub(p0)
+        let c23 = e2.cross(e3)
+        let vol = e1.dot(c23) * sixth
+        let gamma = if t.shear_modulus > 0.0 {
+            clamp_f32(t.shear_modulus * t.vol_compliance, 0.0, 0.5)
+        } else {
+            0.0
+        }
+        let cv = vol - t.rest_vol * (1.0 + gamma)
+        let g1 = c23.mul(sixth)
+        let g2 = e3.cross(e1).mul(sixth)
+        let g3 = e1.cross(e2).mul(sixth)
+        let g0 = g1.add(g2).add(g3).mul(-1.0)
+        let alpha_v = t.vol_compliance * t.rest_vol * inv_h2
+        let denom = w0 * g0.dot(g0) + w1 * g1.dot(g1) +
+                    w2 * g2.dot(g2) + w3 * g3.dot(g3) + alpha_v
+        if !(denom > 1.0e-24) || !std.f32.is_finite(denom) { continue }
+        let lam = w.lambda_tet_v[i]
+        let dlam = -(cv + alpha_v * lam) / denom
+        if !std.f32.is_finite(dlam) { continue }
+        w.lambda_tet_v[i] = lam + dlam
+        if w0 > 0.0 { w.particles[k0].pos = w.particles[k0].pos.add(g0.mul(w0 * dlam)) }
+        if w1 > 0.0 { w.particles[k1].pos = w.particles[k1].pos.add(g1.mul(w1 * dlam)) }
+        if w2 > 0.0 { w.particles[k2].pos = w.particles[k2].pos.add(g2.mul(w2 * dlam)) }
+        if w3 > 0.0 { w.particles[k3].pos = w.particles[k3].pos.add(g3.mul(w3 * dlam)) }
+    }
+}
+
+/// Discrete elastic rod bending (3-vertex tangent angle) and 1D twist constraints.
+priv fn solve_xpbd_rods(mut w: XpbdWorld, h2: f32) {
+    let inv_h2 = 1.0 / h2
+    for i in 0..w.rod_bends.len() {
+        let rb = w.rod_bends[i]
+        let ia = rb.a.to_u64()
+        let ib = rb.b.to_u64()
+        let ic = rb.c.to_u64()
+        let pa = w.particles[ia]
+        let pb = w.particles[ib]
+        let pc = w.particles[ic]
+        if !(pa.inv_mass + pb.inv_mass + pc.inv_mass > 0.0) { continue }
+
+        let e0 = pb.pos.sub(pa.pos)
+        let e1 = pc.pos.sub(pb.pos)
+        let l0 = e0.length()
+        let l1 = e1.length()
+        if !(l0 > 1.0e-7) || !(l1 > 1.0e-7) { continue }
+        let t0 = e0.mul(1.0 / l0)
+        let t1 = e1.mul(1.0 / l1)
+        let ax = t0.cross(t1)
+        let s = ax.length()
+        if !(s > 1.0e-6) || !std.f32.is_finite(s) { continue }
+        let theta = std.f32.atan2(s, t0.dot(t1))
+        let diff = theta - rb.rest_angle
+        if std.f32.abs(diff) < 1.0e-7 { continue }
+
+        let n = ax.mul(1.0 / s)
+        let ga = n.cross(t0).mul(1.0 / l0)
+        let gc = n.cross(t1).mul(1.0 / l1)
+        let gb = ga.add(gc).mul(-1.0)
+        let alpha_t = rb.compliance * inv_h2
+        let denom = pa.inv_mass * ga.dot(ga) + pb.inv_mass * gb.dot(gb) +
+                    pc.inv_mass * gc.dot(gc) + alpha_t
+        if !(denom > 1.0e-20) || !std.f32.is_finite(denom) { continue }
+        let lam = w.lambda_rod[i]
+        let dlam = -(diff + alpha_t * lam) / denom
+        if !std.f32.is_finite(dlam) { continue }
+        w.lambda_rod[i] = lam + dlam
+        if pa.inv_mass > 0.0 { w.particles[ia].pos = pa.pos.add(ga.mul(pa.inv_mass * dlam)) }
+        if pb.inv_mass > 0.0 { w.particles[ib].pos = pb.pos.add(gb.mul(pb.inv_mass * dlam)) }
+        if pc.inv_mass > 0.0 { w.particles[ic].pos = pc.pos.add(gc.mul(pc.inv_mass * dlam)) }
+    }
+
+    // Evaluate twist projection in f64 so fibre-scale inv_inertia (up to 1e30)
+    // and compliance / h^2 stay free of intermediate f32 overflow or underflow.
+    let inv_h2_64 = 1.0 / h2.to_f64()
+    for i in 0..w.rod_twists.len() {
+        let rt = w.rod_twists[i]
+        let k0 = rt.s0.to_u64()
+        let k1 = rt.s1.to_u64()
+        let s0 = w.rod_segs[k0]
+        let s1 = w.rod_segs[k1]
+        let w0 = s0.inv_inertia.to_f64()
+        let w1 = s1.inv_inertia.to_f64()
+        let w_sum = w0 + w1
+        if !(w_sum > 0.0) { continue }
+        let alpha_t = rt.compliance.to_f64() * inv_h2_64
+        let denom = w_sum + alpha_t
+        if !(denom > 1.0e-20) || !std.f64.is_finite(denom) { continue }
+        let diff = (s1.twist.to_f64() - s0.twist.to_f64()) - rt.rest_delta.to_f64()
+        let lam = w.lambda_rod_twist[i].to_f64()
+        let dlam = -(diff + alpha_t * lam) / denom
+        if !std.f64.is_finite(dlam) { continue }
+        let next_lam = (lam + dlam).to_f32()
+        let t0 = (s0.twist.to_f64() - w0 * dlam).to_f32()
+        let t1 = (s1.twist.to_f64() + w1 * dlam).to_f32()
+        if !std.f32.is_finite(next_lam) || !std.f32.is_finite(t0) || !std.f32.is_finite(t1) { continue }
+        w.lambda_rod_twist[i] = next_lam
+        w.rod_segs[k0].twist = t0
+        w.rod_segs[k1].twist = t1
+    }
+}

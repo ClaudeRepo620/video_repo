@@ -1,0 +1,263 @@
+/// Quaternion, 3x3 matrix, AABB, vector, and deterministic hash math for the
+/// deterministic 3D rigid-body solver. Inertia tensors and torque-free rotation
+/// live in `inertia.blood`. Right-handed Y-up, SI units (metres, kg, seconds, radians).
+namespace bloodshot
+
+@inline
+priv fn to_math_vec3(v: V3) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+
+@inline
+priv fn from_math_vec3(v: math.Vec3) -> V3 { v3(v.x, v.y, v.z) }
+
+@inline
+priv fn to_math_quat(q: RigidQuat) -> math.Quat { math.Quat.from_xyzw(q.x, q.y, q.z, q.w) }
+
+@inline
+priv fn from_math_quat(q: math.Quat) -> RigidQuat { RigidQuat { x: q.x, y: q.y, z: q.z, w: q.w } }
+
+/// Unit Hamilton quaternion `(x, y, z, w)` in `f32`. Default is identity.
+@derive(Copy, Eq)
+pub struct RigidQuat {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub w: f32 = 1.0
+}
+
+/// Construct a unit rotation quaternion around `axis` by `rad` radians.
+pub fn RigidQuat.from_axis_angle(axis: V3, rad: f32) -> RigidQuat {
+    let len = axis.length()
+    if !(len > 1.0e-8f32) || !std.f32.is_finite(len) {
+        return RigidQuat {}
+    }
+    from_math_quat(math.Quat.from_axis_angle(to_math_vec3(axis), rad))
+}
+
+/// Return a normalized copy, falling back to identity on zero or non-finite input.
+@inline
+pub fn RigidQuat.normalized(q: RigidQuat) -> RigidQuat {
+    let mq = to_math_quat(q)
+    let n2 = mq.length_sq()
+    if !(n2 > 1.0e-20f32) || !std.f32.is_finite(n2) {
+        return RigidQuat {}
+    }
+    from_math_quat(mq.normalize_or_identity())
+}
+
+/// Inverse of a unit quaternion (its conjugate).
+@inline
+pub fn RigidQuat.conjugate(q: RigidQuat) -> RigidQuat {
+    from_math_quat(to_math_quat(q).conjugate())
+}
+
+/// Hamilton product `a * b` (applies `b` first, then `a`).
+@inline
+pub fn RigidQuat.mul(a: RigidQuat, b: RigidQuat) -> RigidQuat {
+    from_math_quat(to_math_quat(a).mul(to_math_quat(b)))
+}
+
+/// Rotate vector `v` by unit quaternion `q`.
+@inline
+pub fn RigidQuat.rotate(q: RigidQuat, v: V3) -> V3 {
+    from_math_vec3(to_math_quat(q).mul_vec3(to_math_vec3(v)))
+}
+
+/// Rotate vector `v` by the inverse of unit quaternion `q`.
+@inline
+pub fn RigidQuat.inv_rotate(q: RigidQuat, v: V3) -> V3 {
+    q.conjugate().rotate(v)
+}
+
+/// Shortest-arc spherical linear interpolation between unit quaternions `a` and `b`.
+pub fn RigidQuat.slerp(a: RigidQuat, b: RigidQuat, t: f32) -> RigidQuat {
+    let u = clamp_f32(t, 0.0f32, 1.0f32)
+    from_math_quat(to_math_quat(a.normalized()).slerp(to_math_quat(b.normalized()), u)).normalized()
+}
+
+/// Convert to a `Transform3D` placed at `origin`.
+@inline
+pub fn RigidQuat.to_transform(q: RigidQuat, origin: V3) -> Transform3D {
+    let r = Transform3D.quaternion(v3(q.x, q.y, q.z), q.w)
+    Transform3D { origin, ..r }
+}
+
+/// Exponential-map integration of `q` by world-space angular velocity `omega` over `dt`.
+@inline
+priv fn quaternion_integrate(q: RigidQuat, omega: V3, dt: f32) -> RigidQuat {
+    let speed = omega.length()
+    if !(speed > 1.0e-8f32) || !std.f32.is_finite(speed) || !(dt > 0.0f32) {
+        return q
+    }
+    from_math_quat(to_math_quat(q).integrate(to_math_vec3(omega), dt))
+}
+
+@inline
+priv fn matrix_from_quat(q: RigidQuat) -> math.Mat3 {
+    math.Mat3.from_quat(to_math_quat(q))
+}
+
+@inline
+priv fn matrix_mul_vec(m: math.Mat3, v: V3) -> V3 {
+    from_math_vec3(m.mul_vec3(to_math_vec3(v)))
+}
+
+@inline
+priv fn matrix_add(a: math.Mat3, b: math.Mat3) -> math.Mat3 {
+    math.Mat3.from_cols(a.x_axis.add(b.x_axis), a.y_axis.add(b.y_axis), a.z_axis.add(b.z_axis))
+}
+
+@inline
+priv fn matrix_diag(d: V3) -> math.Mat3 {
+    math.Mat3.from_diagonal(to_math_vec3(d))
+}
+
+@inline
+priv fn matrix_scale(m: math.Mat3, s: f32) -> math.Mat3 {
+    math.Mat3.from_cols(m.x_axis.scale(s), m.y_axis.scale(s), m.z_axis.scale(s))
+}
+
+/// Compute `R * M * R^T` for a rotation matrix `r` and 3x3 tensor `m`.
+@inline
+priv fn matrix_rotate_mat(r: math.Mat3, m: math.Mat3) -> math.Mat3 {
+    r.mul(m).mul(r.transpose())
+}
+
+/// Compute `R * diag(d) * R^T` for a rotation matrix `r` and diagonal `d`.
+@inline
+priv fn matrix_rotate_diag(r: math.Mat3, d: V3) -> math.Mat3 {
+    matrix_rotate_mat(r, matrix_diag(d))
+}
+
+/// Compute `-[r]x * inv_i * [r]x` (positive semi-definite rotational contribution to `K`).
+priv fn matrix_skew_inertia(r: V3, inv_i: math.Mat3) -> math.Mat3 {
+    // Columns of [r]x: r x e_x, r x e_y, r x e_z.
+    let rx0 = v3(0.0, r.z, -r.y)
+    let rx1 = v3(-r.z, 0.0, r.x)
+    let rx2 = v3(r.y, -r.x, 0.0)
+    // -[r]x * (inv_i * col) = (inv_i * col) x r
+    math.Mat3.from_cols(
+        to_math_vec3(matrix_mul_vec(inv_i, rx0).cross(r)),
+        to_math_vec3(matrix_mul_vec(inv_i, rx1).cross(r)),
+        to_math_vec3(matrix_mul_vec(inv_i, rx2).cross(r)),
+    )
+}
+
+/// Invert a 3x3 matrix, returning `math.Mat3.ZERO` if non-finite, singular, or
+/// near-singular (`|det(m / max_abs(m))| <= 1e-18`, stricter than `Mat3.try_inverse`'s
+/// exact-zero check so ill-conditioned effective-mass matrices cannot explode impulses).
+priv fn matrix_inverse(m: math.Mat3) -> math.Mat3 {
+    if !m.is_finite() { return math.Mat3.ZERO }
+    let a = m.x_axis.abs().max(m.y_axis.abs()).max(m.z_axis.abs())
+    let s = std.f32.max(a.x, std.f32.max(a.y, a.z))
+    if !(s > 0.0f32) { return math.Mat3.ZERO }
+    let inv_s = 1.0f32 / s
+    if !std.f32.is_finite(inv_s) || !(inv_s > 0.0f32) { return math.Mat3.ZERO }
+    let det = matrix_scale(m, inv_s).determinant()
+    if !(std.f32.abs(det) > 1.0e-18f32) || !std.f32.is_finite(det) { return math.Mat3.ZERO }
+    m.try_inverse() ?? math.Mat3.ZERO
+}
+
+/// Axis-aligned bounding box (24 bytes).
+@derive(Copy)
+priv struct RigidAabb {
+    priv min: V3
+    priv max: V3
+}
+
+@inline
+priv fn bounds_overlaps(a: RigidAabb, b: RigidAabb) -> bool {
+    a.min.x <= b.max.x && a.max.x >= b.min.x &&
+        a.min.y <= b.max.y && a.max.y >= b.min.y &&
+        a.min.z <= b.max.z && a.max.z >= b.min.z
+}
+
+@inline
+priv fn bounds_merge(a: RigidAabb, b: RigidAabb) -> RigidAabb {
+    RigidAabb {
+        min: v3(
+            std.num.min<f32>(a.min.x, b.min.x),
+            std.num.min<f32>(a.min.y, b.min.y),
+            std.num.min<f32>(a.min.z, b.min.z),
+        )
+        max: v3(
+            std.num.max<f32>(a.max.x, b.max.x),
+            std.num.max<f32>(a.max.y, b.max.y),
+            std.num.max<f32>(a.max.z, b.max.z),
+        )
+    }
+}
+
+@inline
+priv fn bounds_expanded(a: RigidAabb, margin: f32) -> RigidAabb {
+    let m = v3(margin, margin, margin)
+    RigidAabb { min: a.min.sub(m), max: a.max.add(m) }
+}
+
+@inline
+priv fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if !(x > lo) { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+priv fn vector_finite(v: V3) -> bool {
+    std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+@inline
+priv fn vector_unit_or(v: V3, fallback: V3) -> V3 {
+    let len = v.length()
+    if len > 1.0e-8f32 && std.f32.is_finite(len) { v.mul(1.0f32 / len) } else { fallback }
+}
+
+@inline
+priv fn vector_clamp_len(v: V3, max_len: f32) -> V3 {
+    if !vector_finite(v) { return v3(0.0, 0.0, 0.0) }
+    let l2 = v.dot(v)
+    if l2 > max_len * max_len && max_len > 0.0f32 {
+        v.mul(max_len / std.f32.sqrt(l2))
+    } else {
+        v
+    }
+}
+
+@inline
+priv fn vector_axis(v: V3, i: u64) -> f32 {
+    if i == 0 { v.x } else if i == 1 { v.y } else { v.z }
+}
+
+/// Deterministic orthonormal tangent pair `(t1, t2)` perpendicular to unit `n`.
+@inline
+priv fn tangent_basis(n: V3) -> (V3, V3) {
+    let ref_v = if std.f32.abs(n.x) < 0.8f32 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+    let t1 = vector_unit_or(n.cross(ref_v), v3(0.0, 1.0, 0.0))
+    let t2 = n.cross(t1)
+    (t1, t2)
+}
+
+/// Deterministic 32-bit integer mix for procedural seeds and contact keys.
+@overflow(wrap)
+@inline
+priv fn hash_u32(x: u32) -> u32 {
+    let h = x ^ (x >> 16u32)
+    h = h * 0x7feb_352du32
+    h = h ^ (h >> 15u32)
+    h = h * 0x846c_a68bu32
+    h ^ (h >> 16u32)
+}
+
+/// Deterministic 64-bit integer mix for persistent contact cache keys.
+@overflow(wrap)
+@inline
+priv fn hash_contact_key(a: u32, b: u32, sa: u32, sb: u32, feature: u32) -> u64 {
+    let h = a.to_u64() * 0x9e37_79b9_7f4a_7c15u64
+    h = (h ^ (b.to_u64() + 0x517c_c1b7_2722_0a95u64)) * 0xbf58_476d_1ce4_e5b9u64
+    h = (h ^ ((sa.to_u64() << 16u64) | sb.to_u64())) * 0x94d0_49bb_1331_11ebu64
+    h = h ^ feature.to_u64()
+    h ^ (h >> 31u64)
+}
+
+/// Deterministic float in `[0, 1)` from a `u32` seed.
+@inline
+priv fn hash_unit_f32(x: u32) -> f32 {
+    (hash_u32(x) >> 8u32).to_f32() * (1.0f32 / 16777216.0f32)
+}

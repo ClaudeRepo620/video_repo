@@ -1,0 +1,647 @@
+/// Sequential-impulse (PGS) contact solver with persistent warm-starting,
+/// isotropic 2-tangent Coulomb friction cone, split-impulse positional
+/// stabilization, soft-ground drag, and compacted `ContactEvent` logging.
+namespace bloodshot
+
+priv struct RigidBodyState {
+    priv pos: V3
+    priv rot: RigidQuat
+    priv vel: V3
+    priv omega: V3
+    priv pseudo_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv pseudo_omega: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv delta_pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv delta_rot: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv force: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv torque: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    priv mass: f32
+    priv inv_mass: f32
+    priv inertia_local: math.Mat3
+    priv inv_inertia_local: math.Mat3
+    priv inv_inertia_world: math.Mat3 = math.Mat3 {}
+    priv linear_damping: f32
+    priv angular_damping: f32
+    priv gravity_scale: f32
+    priv is_static: bool
+    priv can_sleep: bool
+    priv no_collide_group: Option<u32> = .None
+    priv sleeping: bool = false
+    priv sleep_timer: f32 = 0.0
+    priv colliders: Vec<RigidCollider>
+    priv aabb: RigidAabb = RigidAabb { min: V3 { x: 0.0, y: 0.0, z: 0.0 }, max: V3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+priv fn compute_compound_inertia(mass: f32, colliders: Vec<RigidCollider>, hulls: Vec<ConvexHull>) -> math.Mat3 {
+    let n = colliders.len()
+    if n == 0 || !(mass > 0.0f32) {
+        let i = if mass > 0.0f32 { std.num.max<f32>(mass * 0.1f32, INERTIA_MIN_ABS) } else { INERTIA_FALLBACK }
+        return matrix_diag(v3(i, i, i))
+    }
+    let vols = Vec.with_capacity<f32>(n)
+    let total_vol = 0.0f32
+    for c in colliders {
+        let v = match c.shape {
+            .Obb { half } => 8.0f32 * std.num.max<f32>(half.x, 0.01f32) * std.num.max<f32>(half.y, 0.01f32) * std.num.max<f32>(half.z, 0.01f32)
+            .Sphere { radius } => {
+                let r = std.num.max<f32>(radius, 0.01f32)
+                4.18879f32 * r * r * r
+            }
+            .Capsule { radius, half_height } => {
+                let r = std.num.max<f32>(radius, 0.01f32)
+                let h = std.num.max<f32>(half_height, 0.0f32) * 2.0f32
+                3.14159f32 * r * r * (h + 1.33333f32 * r)
+            }
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() { std.num.max<f32>(hulls[hi].volume, 1.0e-6f32) } else { 1.0e-3f32 }
+            }
+        }
+        vols.push(v)
+        total_vol += v
+    }
+    let acc = math.Mat3.ZERO
+    for idx in 0..n {
+        let c = colliders[idx]
+        let m = if total_vol > 1.0e-9f32 { mass * (vols[idx] / total_vol) } else { mass / n.to_f32() }
+        let q = c.rotation.normalized()
+        let r = matrix_from_quat(q)
+        let (rot_i, com_off) = match c.shape {
+            .Obb { half } => (matrix_rotate_diag(r, box_inertia_diag(m, half)), c.offset)
+            .Sphere { radius } => (matrix_rotate_diag(r, sphere_inertia_diag(m, radius)), c.offset)
+            .Capsule { radius, half_height } => (matrix_rotate_diag(r, capsule_inertia_diag(m, radius, half_height)), c.offset)
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() {
+                    let li = inertia_to_matrix(hulls[hi].inertia(m))
+                    (matrix_rotate_mat(r, li), c.offset.add(q.rotate(hulls[hi].centroid)))
+                } else {
+                    (matrix_diag(v3(m * 0.01f32, m * 0.01f32, m * 0.01f32)), c.offset)
+                }
+            }
+        }
+        acc = matrix_add(acc, matrix_add(rot_i, matrix_parallel_axis(m, com_off)))
+    }
+    acc
+}
+
+priv fn rigid_body_from_spec(move spec: BodySpec, hulls: Vec<ConvexHull>) -> RigidBodyState {
+    let is_static = spec.is_static || !(spec.mass > 0.0f32) || !std.f32.is_finite(spec.mass)
+    let mass = if is_static { 0.0f32 } else { spec.mass }
+    let inv_mass = if is_static { 0.0f32 } else { 1.0f32 / mass }
+    let (inertia, inv_i) = if is_static {
+        (math.Mat3.ZERO, math.Mat3.ZERO)
+    } else if spec.inertia_tensor is .Some(it) {
+        matrix_inverse_inertia(inertia_to_matrix(it))
+    } else if spec.inertia is .Some(iv) {
+        matrix_inverse_inertia(matrix_diag(iv))
+    } else {
+        matrix_inverse_inertia(compute_compound_inertia(mass, spec.colliders, hulls))
+    }
+    let start_sleep = spec.start_sleeping && !is_static
+    let st = RigidBodyState {
+        pos: if vector_finite(spec.position) { spec.position } else { v3(0.0, 0.0, 0.0) }
+        rot: spec.rotation.normalized()
+        vel: if !is_static && !start_sleep && vector_finite(spec.velocity) { spec.velocity } else { v3(0.0, 0.0, 0.0) }
+        omega: if !is_static && !start_sleep && vector_finite(spec.angular_velocity) { spec.angular_velocity } else { v3(0.0, 0.0, 0.0) }
+        mass
+        inv_mass
+        inertia_local: inertia
+        inv_inertia_local: inv_i
+        linear_damping: std.num.max<f32>(spec.linear_damping, 0.0f32)
+        angular_damping: std.num.max<f32>(spec.angular_damping, 0.0f32)
+        gravity_scale: spec.gravity_scale
+        is_static
+        can_sleep: spec.can_sleep && !is_static
+        no_collide_group: spec.no_collide_group
+        sleeping: start_sleep
+        colliders: move spec.colliders
+    }
+    rigid_body_refresh(mut st, hulls)
+    st
+}
+
+priv fn rigid_body_refresh(mut b: RigidBodyState, hulls: Vec<ConvexHull>) {
+    if b.is_static {
+        b.inv_inertia_world = math.Mat3.ZERO
+    } else {
+        let r = matrix_from_quat(b.rot)
+        b.inv_inertia_world = matrix_rotate_mat(r, b.inv_inertia_local)
+    }
+    if b.colliders.is_empty() {
+        b.aabb = RigidAabb { min: b.pos, max: b.pos }
+        return
+    }
+    let first = true
+    let acc = RigidAabb { min: b.pos, max: b.pos }
+    for c in b.colliders {
+        let ca = match c.shape {
+            .Obb { half } => world_obb_aabb(world_obb_from_pose(b.pos, b.rot, c, half))
+            .Sphere { radius } => {
+                let wc = b.pos.add(b.rot.rotate(c.offset))
+                let r = v3(radius, radius, radius)
+                RigidAabb { min: wc.sub(r), max: wc.add(r) }
+            }
+            .Capsule { radius, half_height } => world_capsule_aabb(world_capsule_from_pose(b.pos, b.rot, c, radius, half_height))
+            .Convex { hull } => {
+                let hi = hull.to_u64()
+                if hi < hulls.len() {
+                    world_convex_aabb(hulls[hi], b.pos, b.rot, c)
+                } else {
+                    RigidAabb { min: b.pos, max: b.pos }
+                }
+            }
+        }
+        if first { acc = ca; first = false } else { acc = bounds_merge(acc, ca) }
+    }
+    b.aabb = acc
+}
+
+@inline
+priv fn rigid_body_pose(b: RigidBodyState) -> BodyPose {
+    BodyPose { position: b.pos, rotation: b.rot, velocity: b.vel, angular_velocity: b.omega }
+}
+
+@inline
+priv fn rigid_body_vel_at(b: RigidBodyState, world_pt: V3) -> V3 {
+    b.vel.add(b.omega.cross(world_pt.sub(b.pos)))
+}
+
+@derive(Copy)
+priv struct WarmEntry {
+    priv jn: f32
+    priv jt1: f32
+    priv jt2: f32
+}
+
+priv struct ContactConstraint {
+    priv body_a: u32
+    priv body_b: Option<u32>
+    priv point: V3
+    priv normal: V3
+    priv t1: V3
+    priv t2: V3
+    priv r_a: V3
+    priv r_b: V3
+    priv penetration: f32
+    priv eff_slop: f32
+    priv eff_n: f32
+    priv eff_t1: f32
+    priv eff_t2: f32
+    priv bias_bounce: f32
+    priv bias_pos: f32
+    priv mu_s: f32
+    priv mu_d: f32
+    priv drag: f32
+    priv jn: f32
+    priv jt1: f32
+    priv jt2: f32
+    priv jn_pos: f32
+    priv key: u64
+    priv surface: SurfaceKind
+    priv init_rel_vel: V3
+    priv cfm_n: f32 = 0.0
+    priv sep_scale: f32 = 1.0
+}
+
+@inline
+priv fn contact_eff_mass(im_a: f32, ii_a: math.Mat3, ra: V3, im_b: f32, ii_b: math.Mat3, rb: V3, dir: V3) -> f32 {
+    let rna = ra.cross(dir)
+    let rnb = rb.cross(dir)
+    let k = im_a + im_b + rna.dot(matrix_mul_vec(ii_a, rna)) + rnb.dot(matrix_mul_vec(ii_b, rnb))
+    if k > 1.0e-10f32 && std.f32.is_finite(k) { 1.0f32 / k } else { 0.0f32 }
+}
+
+@derive(Copy)
+priv struct RigidContactPair {
+    priv body_a: u32, priv body_b: Option<u32>
+    priv fric_b_scale: f32, priv rest_b_scale: f32
+}
+
+priv fn push_contact_constraint(
+    mut out: Vec<ContactConstraint>,
+    bodies: Vec<RigidBodyState>,
+    cache: Map<u64, WarmEntry>,
+    cfg: RigidConfig,
+    dt: f32,
+    pair: RigidContactPair,
+    col_a: RigidCollider,
+    key: u64,
+    raw: RawContact,
+) {
+    let (body_a, body_b, fric_b_scale, rest_b_scale) = (pair.body_a, pair.body_b, pair.fric_b_scale, pair.rest_b_scale)
+    let ai = body_a.to_u64()
+    let a_sleep = bodies[ai].sleeping
+    let im_a = if a_sleep { 0.0f32 } else { bodies[ai].inv_mass }
+    let ii_a = if a_sleep { math.Mat3.ZERO } else { bodies[ai].inv_inertia_world }
+    let ra = raw.point.sub(bodies[ai].pos)
+    let va = if a_sleep { v3(0.0, 0.0, 0.0) } else { bodies[ai].vel.add(bodies[ai].omega.cross(ra)) }
+
+    let (im_b, ii_b, rb, vb) = match body_b {
+        .Some(bi) => {
+            let k = bi.to_u64()
+            let r = raw.point.sub(bodies[k].pos)
+            if bodies[k].sleeping {
+                (0.0f32, math.Mat3.ZERO, r, v3(0.0, 0.0, 0.0))
+            } else {
+                (bodies[k].inv_mass, bodies[k].inv_inertia_world, r, bodies[k].vel.add(bodies[k].omega.cross(r)))
+            }
+        }
+        .None => (0.0f32, math.Mat3.ZERO, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0))
+    }
+    if im_a + im_b <= 0.0f32 { return }
+
+    let n = vector_unit_or(raw.normal, v3(0.0, 1.0, 0.0))
+    let (t1, t2) = tangent_basis(n)
+    let rv = va.sub(vb)
+    let vn = rv.dot(n)
+
+    let pa = col_a.surface.params()
+    let pb = raw.surface_b.params()
+    let fs = std.num.max<f32>(col_a.friction_scale * fric_b_scale, 0.0f32)
+    let mu_s = std.f32.sqrt(pa.static_friction * pb.static_friction) * fs
+    let mu_d = std.f32.sqrt(pa.dynamic_friction * pb.dynamic_friction) * fs
+    let e = clamp_f32(std.num.max<f32>(pa.restitution, pb.restitution) * col_a.restitution_scale * rest_b_scale, 0.0f32, 0.95f32)
+    let bias_bounce = if vn < -cfg.restitution_threshold { e * vn } else { 0.0f32 }
+    // Allow slight soft-ground sinkage slop on sand/dirt without adding bounce.
+    let eff_slop = cfg.slop + pb.sinkage * 0.08f32
+    let pen_err = std.num.max<f32>(raw.penetration - eff_slop, 0.0f32)
+    let bias_pos = clamp_f32((cfg.baumgarte / dt) * pen_err, 0.0f32, 6.0f32)
+
+    let (jn, jt1, jt2) = match cache.lookup(key) {
+        .Some(w) => (w.jn * cfg.warm_start, w.jt1 * cfg.warm_start, w.jt2 * cfg.warm_start)
+        .None => (0.0f32, 0.0f32, 0.0f32)
+    }
+
+    out.push(ContactConstraint {
+        body_a
+        body_b
+        point: raw.point
+        normal: n
+        t1
+        t2
+        r_a: ra
+        r_b: rb
+        penetration: raw.penetration
+        eff_slop
+        eff_n: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, n)
+        eff_t1: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, t1)
+        eff_t2: contact_eff_mass(im_a, ii_a, ra, im_b, ii_b, rb, t2)
+        bias_bounce
+        bias_pos
+        mu_s
+        mu_d
+        drag: pb.drag
+        jn
+        jt1
+        jt2
+        jn_pos: 0.0f32
+        key
+        surface: raw.surface_b
+        init_rel_vel: rv
+    })
+}
+
+priv fn warm_start_contacts(contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>) {
+    for i in 0..contacts.len() {
+        let j = contacts[i].normal.mul(contacts[i].jn)
+            .add(contacts[i].t1.mul(contacts[i].jt1))
+            .add(contacts[i].t2.mul(contacts[i].jt2))
+        if j.dot(j) > 1.0e-14f32 {
+            apply_pair_impulse(
+                mut bodies,
+                contacts[i].body_a.to_u64(),
+                contacts[i].body_b,
+                contacts[i].r_a,
+                contacts[i].r_b,
+                j,
+                v3(0.0, 0.0, 0.0),
+            )
+        }
+    }
+}
+
+/// Scalar `f32` `inv_inertia * (r x j)` matching `matrix_mul_vec(ii, r.cross(j).add(0))` bit-for-bit.
+@inline
+priv fn ang_impulse_delta(ii: math.Mat3, r: V3, jx: f32, jy: f32, jz: f32) -> (f32, f32, f32) {
+    let tx = (r.y * jz - r.z * jy) + 0.0f32
+    let ty = (r.z * jx - r.x * jz) + 0.0f32
+    let tz = (r.x * jy - r.y * jx) + 0.0f32
+    (
+        ii.x_axis.x * tx + ii.y_axis.x * ty + ii.z_axis.x * tz,
+        ii.x_axis.y * tx + ii.y_axis.y * ty + ii.z_axis.y * tz,
+        ii.x_axis.z * tx + ii.y_axis.z * ty + ii.z_axis.z * tz,
+    )
+}
+
+/// Scalar `f32` PGS velocity sweep over borrowed slices (avoids cross-unit `V3` calls and COW checks).
+priv fn solve_contacts_velocity(mut contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>, reverse: bool) {
+    let n = contacts.len()
+    if n == 0 { return }
+    let nb = bodies.len()
+    let cs = contacts.items.slice_mut(0, n)
+    let bs = bodies.items.slice_mut(0, nb)
+    for step_i in 0..n {
+        let i = if reverse { n - 1 - step_i } else { step_i }
+        let ai = cs[i].body_a.to_u64()
+        let b_opt = cs[i].body_b
+        let ra = cs[i].r_a
+        let rb = cs[i].r_b
+        let cn = cs[i].normal
+
+        let va0 = bs[ai].vel
+        let wa0 = bs[ai].omega
+        let (vax, vay, vaz) = (va0.x, va0.y, va0.z)
+        let (wax, way, waz) = (wa0.x, wa0.y, wa0.z)
+        let (has_b, bi) = match b_opt {
+            .Some(idx) => (true, idx.to_u64())
+            .None => (false, 0u64)
+        }
+        let (vbx, vby, vbz, wbx, wby, wbz) = if has_b {
+            let vb0 = bs[bi].vel
+            let wb0 = bs[bi].omega
+            (vb0.x, vb0.y, vb0.z, wb0.x, wb0.y, wb0.z)
+        } else {
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+
+        let pax = vax + (way * ra.z - waz * ra.y)
+        let pay = vay + (waz * ra.x - wax * ra.z)
+        let paz = vaz + (wax * ra.y - way * ra.x)
+        let (pbx, pby, pbz) = if has_b {
+            (vbx + (wby * rb.z - wbz * rb.y), vby + (wbz * rb.x - wbx * rb.z), vbz + (wbx * rb.y - wby * rb.x))
+        } else {
+            (0.0f32, 0.0f32, 0.0f32)
+        }
+        let (rvx, rvy, rvz) = (pax - pbx, pay - pby, paz - pbz)
+
+        // Normal impulse (unilateral, jn >= 0).
+        let vn = rvx * cn.x + rvy * cn.y + rvz * cn.z
+        let cfm = cs[i].cfm_n
+        let old_jn = cs[i].jn
+        let rhs = if cfm > 0.0f32 { vn + cs[i].bias_bounce + old_jn * cfm } else { vn + cs[i].bias_bounce }
+        let djn = -rhs * cs[i].eff_n
+        let cand_jn = old_jn + djn
+        let new_jn = if cand_jn > 0.0f32 { cand_jn } else { 0.0f32 }
+        let applied_jn = new_jn - old_jn
+        cs[i].jn = new_jn
+
+        let dirty_a = false
+        let dirty_b = false
+        if std.f32.abs(applied_jn) > 1.0e-10f32 {
+            let (jx, jy, jz) = (cn.x * applied_jn, cn.y * applied_jn, cn.z * applied_jn)
+            let im_a = bs[ai].inv_mass
+            if im_a > 0.0f32 && !bs[ai].sleeping {
+                let (dwx, dwy, dwz) = ang_impulse_delta(bs[ai].inv_inertia_world, ra, jx, jy, jz)
+                vax += jx * im_a; vay += jy * im_a; vaz += jz * im_a
+                wax += dwx; way += dwy; waz += dwz
+                dirty_a = true
+            }
+            if has_b {
+                let im_b = bs[bi].inv_mass
+                if im_b > 0.0f32 && !bs[bi].sleeping {
+                    let (dwx, dwy, dwz) = ang_impulse_delta(bs[bi].inv_inertia_world, rb, jx, jy, jz)
+                    vbx -= jx * im_b; vby -= jy * im_b; vbz -= jz * im_b
+                    wbx -= dwx; wby -= dwy; wbz -= dwz
+                    dirty_b = true
+                }
+            }
+            if dirty_a {
+                pax = vax + (way * ra.z - waz * ra.y)
+                pay = vay + (waz * ra.x - wax * ra.z)
+                paz = vaz + (wax * ra.y - way * ra.x)
+            }
+            if dirty_b {
+                pbx = vbx + (wby * rb.z - wbz * rb.y)
+                pby = vby + (wbz * rb.x - wbx * rb.z)
+                pbz = vbz + (wbx * rb.y - wby * rb.x)
+            }
+            if dirty_a || dirty_b {
+                rvx = pax - pbx; rvy = pay - pby; rvz = paz - pbz
+            }
+        }
+
+        // 2-tangent isotropic Coulomb friction cone.
+        let t1 = cs[i].t1
+        let t2 = cs[i].t2
+        let vt1 = rvx * t1.x + rvy * t1.y + rvz * t1.z
+        let vt2 = rvx * t2.x + rvy * t2.y + rvz * t2.z
+        let slip = std.f32.sqrt(vt1 * vt1 + vt2 * vt2)
+        let mu = if slip < 0.05f32 { cs[i].mu_s } else { cs[i].mu_d }
+        let max_jt = mu * new_jn
+
+        let old_t1 = cs[i].jt1
+        let old_t2 = cs[i].jt2
+        let new_t1 = old_t1 - vt1 * cs[i].eff_t1
+        let new_t2 = old_t2 - vt2 * cs[i].eff_t2
+        let mag2 = new_t1 * new_t1 + new_t2 * new_t2
+        if mag2 > max_jt * max_jt {
+            if max_jt > 0.0f32 && mag2 > 1.0e-20f32 {
+                let s = max_jt / std.f32.sqrt(mag2)
+                new_t1 *= s
+                new_t2 *= s
+            } else {
+                new_t1 = 0.0f32
+                new_t2 = 0.0f32
+            }
+        }
+        cs[i].jt1 = new_t1
+        cs[i].jt2 = new_t2
+        let dt1 = new_t1 - old_t1
+        let dt2 = new_t2 - old_t2
+        let jtx = t1.x * dt1 + t2.x * dt2
+        let jty = t1.y * dt1 + t2.y * dt2
+        let jtz = t1.z * dt1 + t2.z * dt2
+        if jtx * jtx + jty * jty + jtz * jtz > 1.0e-18f32 {
+            let im_a = bs[ai].inv_mass
+            if im_a > 0.0f32 && !bs[ai].sleeping {
+                let (dwx, dwy, dwz) = ang_impulse_delta(bs[ai].inv_inertia_world, ra, jtx, jty, jtz)
+                vax += jtx * im_a; vay += jty * im_a; vaz += jtz * im_a
+                wax += dwx; way += dwy; waz += dwz
+                dirty_a = true
+            }
+            if has_b {
+                let im_b = bs[bi].inv_mass
+                if im_b > 0.0f32 && !bs[bi].sleeping {
+                    let (dwx, dwy, dwz) = ang_impulse_delta(bs[bi].inv_inertia_world, rb, jtx, jty, jtz)
+                    vbx -= jtx * im_b; vby -= jty * im_b; vbz -= jtz * im_b
+                    wbx -= dwx; wby -= dwy; wbz -= dwz
+                    dirty_b = true
+                }
+            }
+        }
+        if dirty_a {
+            bs[ai].vel = V3 { x: vax, y: vay, z: vaz }
+            bs[ai].omega = V3 { x: wax, y: way, z: waz }
+        }
+        if dirty_b {
+            bs[bi].vel = V3 { x: vbx, y: vby, z: vbz }
+            bs[bi].omega = V3 { x: wbx, y: wby, z: wbz }
+        }
+    }
+}
+
+priv fn solve_contacts_position(mut contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>) {
+    let n = contacts.len()
+    for i in 0..n {
+        if contacts[i].bias_pos <= 0.0f32 { continue }
+        let ai = contacts[i].body_a.to_u64()
+        let b_opt = contacts[i].body_b
+        let ra = contacts[i].r_a
+        let rb = contacts[i].r_b
+        let cn = contacts[i].normal
+
+        let pva = bodies[ai].pseudo_vel.add(bodies[ai].pseudo_omega.cross(ra))
+        let pvb = match b_opt {
+            .Some(bi) => bodies[bi.to_u64()].pseudo_vel.add(bodies[bi.to_u64()].pseudo_omega.cross(rb))
+            .None => v3(0.0, 0.0, 0.0)
+        }
+        let pvn = pva.sub(pvb).dot(cn)
+        let djp = (contacts[i].bias_pos - pvn) * contacts[i].eff_n
+        let old = contacts[i].jn_pos
+        let next = std.num.max<f32>(old + djp, 0.0f32)
+        let applied = next - old
+        contacts[i].jn_pos = next
+        if std.f32.abs(applied) > 1.0e-10f32 {
+            apply_pair_pseudo(mut bodies, ai, b_opt, ra, rb, cn.mul(applied), v3(0.0, 0.0, 0.0))
+        }
+    }
+}
+
+/// Temporal Gauss-Seidel (TGS) incremental-pose contact projection.
+/// Re-evaluates each contact's linearized separation against accumulated
+/// `delta_pos` / `delta_rot` so tall stacks converge without injecting bounce energy.
+priv fn solve_contacts_position_tgs(contacts: Vec<ContactConstraint>, mut bodies: Vec<RigidBodyState>, beta: f32, reverse: bool) {
+    let gain = clamp_f32(beta * 1.2f32, 0.05f32, 0.80f32)
+    let n = contacts.len()
+    for step_i in 0..n {
+        let i = if reverse { n - 1 - step_i } else { step_i }
+        let base_err = contacts[i].penetration - contacts[i].eff_slop
+        if base_err <= 0.0f32 { continue }
+        let ai = contacts[i].body_a.to_u64()
+        let b_opt = contacts[i].body_b
+        let ra = contacts[i].r_a
+        let rb = contacts[i].r_b
+        let cn = contacts[i].normal
+
+        let dpa = bodies[ai].delta_pos.add(bodies[ai].delta_rot.cross(ra))
+        let dpb = match b_opt {
+            .Some(bi) => bodies[bi.to_u64()].delta_pos.add(bodies[bi.to_u64()].delta_rot.cross(rb))
+            .None => v3(0.0, 0.0, 0.0)
+        }
+        let rem = base_err - dpa.sub(dpb).dot(cn)
+        if rem <= 1.0e-6f32 { continue }
+        let sep = contacts[i].sep_scale
+        let step_corr = if sep < 1.0f32 { rem * gain * sep } else { rem * gain }
+        let corr = std.num.min<f32>(step_corr, 0.05f32)
+        let lambda = corr * contacts[i].eff_n
+        if !(lambda > 1.0e-12f32) { continue }
+        let imp = cn.mul(lambda)
+        if bodies[ai].inv_mass > 0.0f32 && !bodies[ai].sleeping {
+            bodies[ai].delta_pos = bodies[ai].delta_pos.add(imp.mul(bodies[ai].inv_mass))
+            bodies[ai].delta_rot = bodies[ai].delta_rot.add(matrix_mul_vec(bodies[ai].inv_inertia_world, ra.cross(imp)))
+        }
+        if b_opt is .Some(bi) {
+            let k = bi.to_u64()
+            if bodies[k].inv_mass > 0.0f32 && !bodies[k].sleeping {
+                bodies[k].delta_pos = bodies[k].delta_pos.sub(imp.mul(bodies[k].inv_mass))
+                bodies[k].delta_rot = bodies[k].delta_rot.sub(matrix_mul_vec(bodies[k].inv_inertia_world, rb.cross(imp)))
+            }
+        }
+    }
+}
+/// Apply gentle soft-ground tangential drag (sand/dirt plowing) and refresh the
+/// warm-start cache and compacted `ContactEvent` log.
+priv fn finalize_contacts(
+    contacts: Vec<ContactConstraint>,
+    mut bodies: Vec<RigidBodyState>,
+    mut cache: Map<u64, WarmEntry>,
+    mut events: Vec<ContactEvent>,
+    cfg: RigidConfig,
+    t: f32,
+    dt: f32,
+) {
+    cache.clear()
+    for i in 0..contacts.len() {
+        let jn = contacts[i].jn
+        let jt1 = contacts[i].jt1
+        let jt2 = contacts[i].jt2
+        if jn > 0.0f32 {
+            cache.insert(contacts[i].key, WarmEntry { jn, jt1, jt2 })
+        }
+        if contacts[i].drag > 0.0f32 && jn > 0.0f32 {
+            let ai = contacts[i].body_a.to_u64()
+            if bodies[ai].inv_mass > 0.0f32 {
+                let cn = contacts[i].normal
+                let vt = bodies[ai].vel.sub(cn.mul(bodies[ai].vel.dot(cn)))
+                let damp = clamp_f32(contacts[i].drag * dt * 0.15f32, 0.0f32, 0.12f32)
+                bodies[ai].vel = bodies[ai].vel.sub(vt.mul(damp))
+            }
+        }
+        let rv = contacts[i].init_rel_vel
+        let cn = contacts[i].normal
+        let vt = rv.sub(cn.mul(rv.dot(cn)))
+        let slip = vt.length()
+        let jt_mag = std.f32.sqrt(jt1 * jt1 + jt2 * jt2)
+        if jn >= cfg.min_event_impulse || (jn > 1.0e-2f32 && slip >= cfg.min_event_slip) {
+            record_compacted_contact(
+                mut events,
+                ContactEvent {
+                    t
+                    body_a: contacts[i].body_a
+                    body_b: contacts[i].body_b
+                    point: contacts[i].point
+                    normal: cn
+                    normal_impulse: jn
+                    tangent_impulse: jt_mag
+                    rel_vel: rv
+                    slip_speed: slip
+                    surface: contacts[i].surface
+                    penetration: contacts[i].penetration
+                },
+                cfg.event_compact_dt,
+            )
+        }
+    }
+}
+
+priv fn same_opt_u32(a: Option<u32>, b: Option<u32>) -> bool {
+    match a {
+        .Some(x) => match b { .Some(y) => x == y, .None => false }
+        .None => b.is_none()
+    }
+}
+
+priv fn record_compacted_contact(mut events: Vec<ContactEvent>, move ev: ContactEvent, window_dt: f32) {
+    let n = events.len()
+    if window_dt > 0.0f32 && n > 0 {
+        let scan = if n > 24 { n - 24 } else { 0 }
+        let idx = n
+        while idx > scan {
+            idx -= 1
+            if ev.t - events[idx].t > window_dt { break }
+            if events[idx].body_a == ev.body_a &&
+                same_opt_u32(events[idx].body_b, ev.body_b) &&
+                events[idx].surface == ev.surface {
+                let d = events[idx].point.sub(ev.point)
+                if d.dot(d) <= 0.25f32 {
+                    let prev_j = events[idx].normal_impulse
+                    let sum_j = prev_j + ev.normal_impulse
+                    let w = if sum_j > 1.0e-6f32 { ev.normal_impulse / sum_j } else { 0.5f32 }
+                    events[idx].point = V3.lerp(events[idx].point, ev.point, w)
+                    events[idx].normal = vector_unit_or(V3.lerp(events[idx].normal, ev.normal, w), ev.normal)
+                    events[idx].normal_impulse = sum_j
+                    events[idx].tangent_impulse += ev.tangent_impulse
+                    if ev.slip_speed > events[idx].slip_speed {
+                        events[idx].slip_speed = ev.slip_speed
+                        events[idx].rel_vel = ev.rel_vel
+                    }
+                    if ev.penetration > events[idx].penetration {
+                        events[idx].penetration = ev.penetration
+                    }
+                    return
+                }
+            }
+        }
+    }
+    events.push(move ev)
+}

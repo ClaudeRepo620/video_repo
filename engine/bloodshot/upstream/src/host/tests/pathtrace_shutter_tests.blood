@@ -1,0 +1,506 @@
+/// Isolate the shutter in ungraded radiance. Here one vertical edge is
+/// moving but the opposite edge and both objects' transforms are fixed.
+/// Over the full shutter the right edge sweeps sixteen pixels exactly.
+namespace bloodshot
+
+priv fn expose_edge(close: f32, second: bool, coverage: f32, budget: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let wall = g.add(Mesh3D.panel())
+    let paper = Mesh3D.panel()
+    for i in 0..4 {
+        let x = if i%2==0 { -2.0f32 } else { -0.5f32 }
+        paper.positions[i].x = x
+        paper.positions[i].y = paper.positions[i].y*3.0
+    }
+    let closing = [v3(-2.0,-1.5,0.0),v3(close,-1.5,0.0),v3(-2.0,1.5,0.0),v3(close,1.5,0.0)]
+    let fixed: [V3; 0] = []
+    let moving = g.shutter_mesh(move paper,closing,fixed)?
+    // A second endpoint span changes the packed base vertex. It must
+    // not invalidate the local index rule on either side of the bank.
+    if second {
+        let end = Mesh3D.panel()
+        let _ = g.shutter_mesh(Mesh3D.panel(),end.positions.view_of(),end.normals.view_of())?
+    }
+    let s = Scene3D {}
+    s.begin(Camera3D.photograph(v3(0.0,0.0,3.0),v3(0.0,0.0,0.0),3.0,0.024,0.036,0.0),
+        Trace3D { spp: budget, bounces: 1u32, firefly_limit: 0.0, coverage_filter: coverage
+                  denoise_passes: if coverage>0.0 { 3u32 } else { 0u32 } })
+    s.instance(wall,Transform3D.at(v3(0.0,0.0,-1.0)).scaled(4.4,4.4,1.0),Material3D { emission: v3(0.0,0.0,1.0) })
+    s.instance(moving,Transform3D {},Material3D { emission: v3(1.0,0.0,0.0) })
+    trace_size(g,s,48u32,32u32)?
+}
+
+test "bloodshot.gpu: a flexible shutter edge integrates the analytic ramp, changes its endpoint and replays" {
+    provide { Host } {
+        let ramp = expose_edge(0.5,false,0.0,64u32)?
+        let stop = expose_edge(-0.5,false,0.0,64u32)?
+        let replay = expose_edge(0.5,true,0.0,64u32)?
+        for x in 0..48 {
+            let expected = ui.clamp01((31.5-x.to_f32())/16.0)
+            let total = 0.0f32
+            for y in 2..30 {
+                let k = 4*(y*48+x)
+                assert ramp[k]==replay[k] && ramp[k+2]==replay[k+2]
+                assert std.f32.abs(ramp[k]+ramp[k+2]-1.0)<0.001
+                assert stop[k]==(if x<16 { 1.0f32 } else { 0.0f32 })
+                total+=ramp[k]
+            }
+            assert std.f32.abs(total/28.0-expected)<0.024
+        }
+    }
+}
+
+// The eye moves 1.25, the placement moves 0.375 and the vertices move
+// 0.875. All primary rays should agree on a pixel-perfect vertical split.
+// An independent random time at any of the three layers blurs the edge.
+test "bloodshot.gpu: pupil, moving placement and deforming vertices share one shutter tick" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let paper = Mesh3D.panel()
+        let close: [V3; 4] = [v3(0.0,0.0,0.0); 4]
+        for i in 0..4 {
+            let p = paper.positions[i]
+            let a = v3(3.0*(p.x-0.5),p.y*3.0,0.0)
+            paper.positions[i]=a
+            close[i]=a.add(v3(0.875,0.0,0.0))
+        }
+        let fixed: [V3; 0] = []
+        let mark = g.shutter_mesh(move paper,close,fixed)?
+        let camera = Camera3D.photograph(v3(0.0,0.0,3.0),v3(0.0,0.0,0.0),3.0,0.024,0.036,0.52)
+        let track = v3(1.25,0.0,0.0)
+        let end = Camera3D { eye: camera.eye.add(track), target: camera.target.add(track), ..camera }
+        let s = Scene3D {}
+        s.begin_shutter(camera,end,Trace3D { spp: 24u32, bounces: 1u32, environment: v3(0.0,0.0,1.0) })
+        s.moving_instance(mark,Transform3D {},Transform3D.at(v3(0.375,0.0,0.0)),
+                          Material3D { emission: v3(1.0,0.0,0.0) })
+        let picture = trace_size(g,s,48u32,32u32)?
+        for y in 0..32 {
+            for x in 0..48 {
+                let i = (y*48+x)*4
+                assert picture[i]==(if x<24 { 1.0f32 } else { 0.0f32 })
+                assert picture[i]+picture[i+2]==1.0
+            }
+        }
+    }
+}
+
+test "bloodshot.gpu: a spatial reconstruction keeps both colours of a moving silhouette and never borrows its own past" {
+    provide { Host } {
+        let raw = expose_edge(0.5,false,0.0,8u32)?
+        let clean = expose_edge(0.5,false,1.0,8u32)?
+        let replay = expose_edge(0.5,false,1.0,8u32)?
+        let before = 0.0f32
+        let after = 0.0f32
+        for x in 1..47 {
+            for y in 1..31 {
+                let k = (y*48+x)*4
+                let expected = ui.clamp01((31.5-x.to_f32())/16.0)
+                let e = raw[k]-expected
+                let d = clean[k]-expected
+                assert clean[k]==replay[k] && clean[k+2]==replay[k+2]
+                assert std.f32.abs(clean[k]+clean[k+2]-1.0)<0.002
+                if x<12 || x>36 { assert std.f32.abs(d)<0.001 }
+                before+=e*e
+                after+=d*d
+            }
+        }
+        assert after<0.75*before
+    }
+}
+
+// A one-pixel sweep integrates to half red at x = 16. The two
+// neighbouring pixels never see the opposite colour, even at the
+// endpoints. A spatial sensor blur would expose both of them again.
+test "bloodshot.gpu: a narrow shutter ramp keeps its fully covered neighbours" {
+    provide { Host } {
+        let image = expose_edge(-0.4375,false,1.0,64u32)?
+        let middle = 0.0f32
+        for y in 2..30 {
+            let k = (48*y+16)*4
+            assert image[k-4] > 0.995 && image[k+4] < 0.005
+            assert image[k-2] < 0.005 && image[k+6] > 0.995
+            middle += image[k]
+        }
+        assert std.f32.abs(middle/28.0-0.5)<0.02
+    }
+}
+
+test "bloodshot.gpu: the left side of the print stays left through a vertical crane" {
+    provide { Host } {
+        let g=Geometry3D {}
+        let page=g.add(Mesh3D.panel())
+        let left=Transform3D.at(v3(-2.0,0.0,0.0)).pitch(-0.5*std.f32.PI).scaled(4.0,8.0,1.0)
+        let right=Transform3D { origin:v3(2.0,0.0,0.0),..left }
+        let target=v3(0.0,0.0,0.0)
+        for z in [0.20f32,0.05f32,0.0f32] {
+            let open=Camera3D.photograph(v3(0.0,3.0,z),target,3.0,0.024,0.036,0.0)
+            let close=Camera3D.photograph(v3(0.0,3.0,z*0.31),target,3.0,0.024,0.036,0.0)
+            let s=Scene3D {}
+            s.begin_shutter(open,close,Trace3D { spp:4u32,bounces:1u32,firefly_limit:0.0 })
+            s.instance(page,left,Material3D { emission:v3(1.0,0.0,0.0) })
+            s.instance(page,right,Material3D { emission:v3(0.0,0.0,1.0) })
+            let pixels=trace_size(g,s,48u32,32u32)?
+            for y in 6..27 {
+                let p=y*48*4
+                assert pixels[p+40]>0.99 && pixels[p+150]>0.99
+            }
+        }
+    }
+}
+
+priv fn rolling_exposure(roll: bool, silhouette: bool) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let marble = g.add(Mesh3D.sphere(1.0,3))
+    let s = Scene3D {}
+    let open = Camera3D { eye:v3(0.0,0.0,4.0),target:v3(0.0,0.0,0.0),focus_distance:4.0,fov_y_deg:38.0 }
+    let d = v3(std.f32.PI,0.0,0.0)
+    let close = Camera3D { eye:open.eye.add(d),target:d,..open }
+    s.begin_shutter(open,close,Trace3D { spp:64u32,bounces:2u32,environment:v3(0.8,0.0,0.0) })
+    // A bare emitter ends the path. Measure the contour in a separate exposure.
+    let mat = if silhouette { Material3D { emission:v3(0.0,0.0,1.0) } }
+    else { Material3D {
+        albedo:v3(0.83,0.0,0.0)
+        grain:.Agate,texture_strength:0.97,base_ior:1.01,roughness:0.75
+    } }
+    if roll { s.rolling_sphere(marble,Transform3D {},d,mat) }
+    else { s.moving_instance(marble,Transform3D {},Transform3D.at(d),mat) }
+    trace_size(g,s,32u32,32u32)?
+}
+
+test "bloodshot.gpu: tracking half a turn changes the strata without squeezing the blue silhouette" {
+    provide { Host } {
+        let contour = rolling_exposure(false,true)?
+        let spun = rolling_exposure(true,true)?
+        let slide = rolling_exposure(false,false)?
+        let turn = rolling_exposure(true,false)?
+        let diff = 0.0f32
+        for i in 0..1024 {
+            assert contour[i*4+2] == spun[i*4+2]
+            diff += std.f32.abs(slide[i*4]-turn[i*4])
+        }
+        assert contour[4*(16*32+16)+2] > 0.95 && diff > 1.0
+    }
+}
+
+// Endpoints det = 0.1369 and 0.3969, midpoint det = 0.0169, all strictly positive,
+// yet det(A + t*(B - A)) = (t - 0.37)^2 vanishes at t = 0.37.
+test "bloodshot.gpu: moving instance singular only mid-shutter is rejected" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let s = Scene3D {}
+        let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 38.0 }
+        s.begin_shutter(cam, cam, Trace3D { spp: 4u32, bounces: 1u32 })
+        s.moving_instance(panel,
+            Transform3D {}.scaled(-0.37, -0.37, 1.0),
+            Transform3D {}.scaled(0.63, 0.63, 1.0),
+            Material3D { emission: v3(1.0, 0.0, 0.0) })
+        let rejected = try { let _ = trace_size(g, s, 8u32, 8u32)?; false } catch { Error { .. } => true }
+        assert rejected
+    }
+}
+
+priv fn spin_tab_render(use_trs: bool, lit_diffuse: bool, half_angle_rad: f32) -> Vec<f32> needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    // Small rim tab at local x in [0.72, 0.96], y in [-0.08, 0.08], z = 0.
+    let tab = Mesh3D.panel()
+    for i in 0..4u64 {
+        tab.positions[i].x = 0.84 + tab.positions[i].x * 0.24
+        tab.positions[i].y = tab.positions[i].y * 0.16
+    }
+    let id = g.add(move tab)
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    // fov_y = 90 deg at z = 1.2 => visible half-height = half-width = 1.2 at z = 0.
+    let cam = Camera3D { eye: v3(0.0, 0.0, 1.2), target: v3(0.0, 0.0, 0.0), focus_distance: 1.2, fov_y_deg: 90.0 }
+    s.begin_shutter(cam, cam, Trace3D { sample_key: .Some(13u64), spp: 128u32, bounces: 1u32, denoise_passes: 0u32, firefly_limit: 0.0 })
+    let open = Transform3D {}.rotated_about(v3(0.0, 0.0, 1.0), -half_angle_rad)
+    let close = Transform3D {}.rotated_about(v3(0.0, 0.0, 1.0), half_angle_rad)
+    let mat = if lit_diffuse {
+        Material3D { albedo: v3(0.9, 0.9, 0.9), roughness: 1.0, base_ior: 1.0 }
+    } else {
+        Material3D { emission: v3(1.0, 1.0, 1.0) }
+    }
+    if lit_diffuse {
+        s.directional(panel, v3(0.0, 0.0, -1.0), 0.5, v3(4.0, 4.0, 4.0))
+    }
+    if use_trs {
+        s.moving_instance_trs(id, open, close, mat)
+    } else {
+        s.moving_instance(id, open, close, mat)
+    }
+    trace_size(g, s, 64u32, 64u32)?
+}
+
+priv fn sample_x_band(img: [f32], x_world: f32) -> f32 {
+    // 64x64 covers [-1.2, 1.2]^2; average a 3x3 patch around (x_world, 0).
+    let cx = ((x_world / 1.2 * 0.5 + 0.5) * 64.0).to_u64()
+    let sum = 0.0f32
+    for dy in 31u64..34u64 {
+        for dx in (cx - 1)..(cx + 2) {
+            sum += img[4 * (dy * 64 + dx)]
+        }
+    }
+    sum / 9.0
+}
+
+test "bloodshot.gpu: moving_instance_trs sweeps a 120-deg circular arc without radial pinching" {
+    provide { Host, std.sys.SystemStdio } {
+        let half_120 = std.f32.PI / 3.0 // 120 deg total over the shutter
+        let affine = spin_tab_render(false, false, half_120)?
+        let trs = spin_tab_render(true, false, half_120)?
+        let trs_lit = spin_tab_render(true, true, half_120)?
+        // Mid-shutter (t=0.5, angle=0): true arc sits at x=0.84; linear affine pinches by cos(60 deg)=0.5 to x=0.42.
+        let aff_outer = sample_x_band(affine.view_of(), 0.84)
+        let aff_pinch = sample_x_band(affine.view_of(), 0.42)
+        let trs_outer = sample_x_band(trs.view_of(), 0.84)
+        let trs_pinch = sample_x_band(trs.view_of(), 0.42)
+        let lit_outer = sample_x_band(trs_lit.view_of(), 0.84)
+        std.sys.Stdio.eprintln("spin 120deg A/B: affine(outer=$aff_outer, pinch=$aff_pinch) trs(outer=$trs_outer, pinch=$trs_pinch, lit_outer=$lit_outer)")
+        assert aff_outer < 0.001 && aff_pinch > 0.02
+        assert trs_outer > 0.02 && trs_pinch < 0.001
+        assert lit_outer > 0.02
+        for x in trs_lit.view_of() { assert std.f32.is_finite(x) && x >= 0.0 }
+
+        // A full 180-deg turn succeeds without mid-shutter singularity.
+        let half_turn = spin_tab_render(true, false, std.f32.PI * 0.5)?
+        for x in half_turn.view_of() { assert std.f32.is_finite(x) && x >= 0.0 }
+
+        // Sheared and opposite-handedness transforms are rejected cleanly.
+        let g = Geometry3D {}
+        let p = g.add(Mesh3D.panel())
+        let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 38.0 }
+        let s_shear = Scene3D {}
+        s_shear.begin_shutter(cam, cam, Trace3D { spp: 1u32, bounces: 1u32 })
+        let sheared = Transform3D { x: v3(1.0, 0.0, 0.0), y: v3(0.4, 1.0, 0.0), z: v3(0.0, 0.0, 1.0) }
+        s_shear.moving_instance_trs(p, Transform3D {}, sheared, Material3D {})
+        let rej_shear = try { let _ = trace_size(g, s_shear, 4u32, 4u32)?; false } catch { Error { .. } => true }
+
+        let s_flip = Scene3D {}
+        s_flip.begin_shutter(cam, cam, Trace3D { spp: 1u32, bounces: 1u32 })
+        s_flip.moving_instance_trs(p, Transform3D {}, Transform3D {}.scaled(-1.0, 1.0, 1.0), Material3D {})
+        let rej_flip = try { let _ = trace_size(g, s_flip, 4u32, 4u32)?; false } catch { Error { .. } => true }
+        assert rej_shear && rej_flip
+    }
+}
+
+priv fn metal_and_verify_agree(open: Transform3D, close: Option<Transform3D>, expect_ok: bool)
+    needs { Host }
+{
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    let cam = Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 38.0 }
+    let trace = Trace3D { spp: 1u32, bounces: 1u32, denoise_passes: 0u32 }
+    let mat = Material3D { emission: v3(1.0, 1.0, 1.0) }
+    match close {
+        .Some(end) => {
+            s.begin_shutter(cam, cam, trace)
+            s.moving_instance(panel, open, end, mat)
+        }
+        .None => {
+            s.begin(cam, trace)
+            s.instance(panel, open, mat)
+        }
+    }
+    let cpu_ok = try { check_scene3d_transforms(s, g.vertices.view_of(), g.spans.view_of(), 0)?; true } catch { Error { .. } => false }
+    let gpu_ok = try { let _ = trace_size(g, s, 4u32, 4u32)?; true } catch { Error { .. } => false }
+    assert cpu_ok == expect_ok && gpu_ok == expect_ok
+}
+
+test "bloodshot.gpu: CPU Scene3D transform verifier agrees with MetalRT across the 1e-12 threshold" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let id = Transform3D {}
+        let below = id.scaled(1.0e-4, 1.0e-4, 1.0e-4)
+        let above = id.scaled(1.00001e-4, 1.00001e-4, 1.00001e-4)
+        let exact_f32 = id.scaled(1.0e-12, 1.0, 1.0)
+        metal_and_verify_agree(below, .None, false)
+        metal_and_verify_agree(above, .None, true)
+        metal_and_verify_agree(exact_f32, .None, true)
+        metal_and_verify_agree(exact_f32, .Some(id), false)
+        metal_and_verify_agree(id, .Some(below), false)
+        metal_and_verify_agree(id, .Some(above), true)
+        metal_and_verify_agree(id.scaled(-0.37, -0.37, 1.0), .Some(id.scaled(0.63, 0.63, 1.0)), false)
+    }
+}
+
+// The static bank is visible to mirror rays only. An out-of-view emissive
+// mesh disqualifies the panel pre-test and provides a full traversal oracle.
+test "bloodshot.gpu: stationary panel reflections survive a moving glass shutter" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        for count in [2u64, 9u64] {
+            let s = Scene3D {}
+            s.begin(Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0),
+                focus_distance: 4.0, fov_y_deg: 30.0 },
+                Trace3D { spp: 8u32, bounces: 2u32, sample_key: .Some(51u64), firefly_limit: 0.0 })
+            let open = Transform3D {}.scaled(4.0, 4.0, 1.0)
+            let close = Transform3D.at(v3(0.03, 0.0, 0.0)).scaled(4.0, 4.0, 1.0)
+            s.moving_instance(panel, open, close, Material3D { ior: 1.5 })
+            for i in 0..count {
+                let x = (i.to_f32() - (count.to_f32()-1.0)*0.5) * 0.24
+                s.studio_light_onesided(panel, v3(x, 0.0, 2.0), v3(0.21, 0.0, 0.0),
+                    v3(0.0, -0.62, 0.0), v3(5.0, 3.0, 1.0))
+            }
+            let fast = trace_size(g, s, 32u32, 32u32)?
+            s.instance(panel, Transform3D.at(v3(100.0, 0.0, 0.0)), Material3D { emission: v3(1.0, 1.0, 1.0) })
+            let full = trace_size(g, s, 32u32, 32u32)?
+            let lit = 0u64
+            for i in 0..1024 {
+                if full[i*4] > 0.01 { lit += 1 }
+                for j in 0..3 { assert std.f32.abs(fast[i*4+j] - full[i*4+j]) < 1.0e-5 }
+            }
+            assert lit > 0 && lit < 1024
+        }
+    }
+}
+
+// Interleave one, two and nine transform keys in the same buffer. The
+// stationary green panel must appear at the same place when encoded as
+// an explicit pair. Both neighbours must keep their motion blur.
+test "bloodshot.gpu: fixed placements share a shutter with affine and SRT motion" {
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let reference: Vec<f32> = []
+        for pair in [true, false] {
+            let s = Scene3D {}
+            s.begin(Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+                focus_distance: 3.0, fov_y_deg: 45.0 },
+                Trace3D { spp: 32u32, bounces: 1u32, sample_key: .Some(77u64), firefly_limit: 0.0 })
+            s.moving_instance(panel, Transform3D.at(v3(-1.4, -0.4, 0.0)), Transform3D.at(v3(-1.4, 0.4, 0.0)),
+                Material3D { emission: v3(1.0, 0.0, 0.0) })
+            let green = Material3D { emission: v3(0.0, 1.0, 0.0) }
+            let center = Transform3D.at(v3(0.0, 0.1, 0.0))
+            if pair { s.moving_instance(panel, center, center, green) }
+            else { s.instance(panel, center, green) }
+            s.moving_instance_trs(panel, Transform3D.at(v3(1.4, 0.4, 0.0)), Transform3D.at(v3(1.4, -0.4, 0.0)),
+                Material3D { emission: v3(0.0, 0.0, 1.0) })
+            let image = trace_size(g, s, 64u32, 32u32)?
+            if pair { reference = move image }
+            else {
+                let blurred = [0u64, 0u64, 0u64]
+                for i in 0..2048 {
+                    for c in 0..3 {
+                        let x = image[i*4+c]
+                        assert x == reference[i*4+c]
+                        if x > 0.1 && x < 0.9 { blurred[c] += 1 }
+                    }
+                }
+                assert image[(16*64+32)*4+1] == 1.0
+                assert blurred[0] > 32 && blurred[2] > 32
+            }
+        }
+    }
+}
+
+// Keep the bank and material fixed while the placement and mesh motion
+// change independently. The camera tracks their sum: a stale traversal
+// pipeline or an incorrectly decoded descriptor moves the red edge.
+test "bloodshot.gpu: one geometry bank switches between all four shutter modes" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = Mesh3D.panel()
+        let close: Vec<V3> = []
+        let shift = v3(0.5,0.0,0.0)
+        for p in panel.positions { close.push(p.add(shift)) }
+        let fixed: [V3; 0] = []
+        let flex = g.shutter_mesh(move panel,close.view_of(),fixed)?
+        let rigid = g.add(Mesh3D.panel())
+        let start = Transform3D.at(v3(-0.5,0.0,0.0))
+        let camera = Camera3D.photograph(v3(0.0,0.0,3.0),v3(0.0,0.0,0.0),3.0,0.024,0.036,0.0)
+        let red = Material3D { emission: v3(1.0,0.0,0.0) }
+        for mode in [0u32,2u32,3u32,1u32,2u32,0u32] {
+            let deform = (mode & 2u32) != 0u32
+            let placed = (mode & 1u32) != 0u32
+            let mesh = if deform { flex } else { rigid }
+            let travel = (if deform { 0.5f32 } else { 0.0f32 }) + (if placed { 0.5f32 } else { 0.0f32 })
+            let d = v3(travel,0.0,0.0)
+            let end = Camera3D { eye: camera.eye.add(d), target: camera.target.add(d), ..camera }
+            let s = Scene3D {}
+            s.begin_shutter(camera,end,Trace3D { spp: 8u32, bounces: 1u32, environment: v3(0.0,0.0,1.0) })
+            if placed { s.moving_instance(mesh,start,Transform3D {},red) }
+            else { s.instance(mesh,start,red) }
+            let image = trace_size(g,s,48u32,32u32)?
+            for y in 12..20 {
+                for x in 18..30 {
+                    let i = 4*(48*y+x)
+                    assert image[i] == (if x < 24 { 1.0f32 } else { 0.0f32 })
+                    assert image[i]+image[i+2] == 1.0
+                }
+            }
+        }
+    }
+}
+
+priv fn trace_roll_arc_halves(g: Geometry3D, panel: MeshId, close_roll: f32, key: u64) -> (f32, f32)
+    needs { Host } fails { Error } {
+    let open = Camera3D {
+        eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0),
+        focus_distance: 3.0, fov_y_deg: 45.0, roll_deg: 0.0,
+    }
+    let close = Camera3D { roll_deg: close_roll, ..open }
+    let s = Scene3D {}
+    s.begin_shutter(open, close, Trace3D {
+        sample_key: .Some(key), spp: 32u32, bounces: 1u32,
+        denoise_passes: 0u32, firefly_limit: 0.0,
+    })
+    s.instance(panel, Transform3D.at(v3(0.65, 0.0, 0.0)).scaled(0.35, 0.35, 1.0),
+        Material3D { emission: v3(1.0, 0.0, 0.0) })
+    let img = trace_size(g, s, 16u32, 16u32)?
+    let top = 0.0f32
+    let bot = 0.0f32
+    for y in 0..16u64 {
+        for x in 0..16u64 {
+            let r = img[(y * 16 + x) * 4]
+            if y < 8 { top += r } else { bot += r }
+        }
+    }
+    (top, bot)
+}
+
+// Exact +/-180 deg camera roll breaks the half-turn tie away from zero (matching
+// roundf): +180 wraps to -180 (sweeping a +X target through the bottom half) and
+// -180 wraps to +180 (sweeping it through the top half), opposite +/-179 deg.
+test "bloodshot.gpu: exact half-turn camera roll breaks shutter-arc tie away from zero" {
+    if std.os.target_os() != 1u8 {
+        provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+            if ensure_cpu_trace_child("shutter roll tie-break")? { return }
+        }
+    }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let (pt, pb) = trace_roll_arc_halves(g, panel, 180.0f32, 401u64)?
+        let (mt, mb) = trace_roll_arc_halves(g, panel, -180.0f32, 402u64)?
+        let (qt, qb) = trace_roll_arc_halves(g, panel, 179.0f32, 403u64)?
+        let (nt, nb) = trace_roll_arc_halves(g, panel, -179.0f32, 404u64)?
+        assert pb > pt + 1.0f32
+        assert mt > mb + 1.0f32
+        assert qt > qb + 1.0f32
+        assert nb > nt + 1.0f32
+    }
+}
+
+// Under relaxed GPU math, 899.999939 / 360 must stay strict IEEE (2.49999976,
+// wrapping to +179.999939) rather than rounding via reciprocal multiply to 2.5
+// (which would flip the shutter-arc roll to -180 vs CPU and PassReveal3D).
+test "bloodshot.gpu: near-half-turn multi-revolution camera roll matches strict IEEE wrap" {
+    if std.os.target_os() != 1u8 {
+        provide { std.sys.SystemEnv, std.sys.SystemProcess } {
+            if ensure_cpu_trace_child("shutter roll near-half-turn")? { return }
+        }
+    }
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let (pt, pb) = trace_roll_arc_halves(g, panel, 899.999939f32, 405u64)?
+        let (mt, mb) = trace_roll_arc_halves(g, panel, -899.999939f32, 406u64)?
+        assert pt > pb + 1.0f32
+        assert mb > mt + 1.0f32
+    }
+}
