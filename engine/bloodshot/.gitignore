@@ -1,3 +1,5 @@
 # copies made by install.sh from films/
 upstream/src/examples/flagship/hangar_snap.blood
 upstream/src/examples/flagship/ayet_probe.blood
+upstream/src/examples/flagship/bs_*.blood
+upstream/src/examples/flagship/ayet_stagetest.blood
