@@ -1,0 +1,163 @@
+/// Ayet ve Bilim stage: photoreal 3D hero shots on a navy studio set, no text (2D text is composited later by kit3d).
+namespace bloodshot.@NAME@
+
+priv fn v(x: f32, y: f32, z: f32) -> bloodshot.V3 { bloodshot.v3(x, y, z) }
+
+@derive(Copy)
+priv struct Set {
+    floor: bloodshot.MeshId
+    card: bloodshot.MeshId
+    bug: bloodshot.MeshId
+    legs: bloodshot.MeshId
+    wings: bloodshot.MeshId
+    ball: bloodshot.MeshId
+    peaks: bloodshot.MeshId
+    rock: bloodshot.MeshId
+    post: bloodshot.MeshId
+}
+
+@SHOTS@
+
+priv fn squash(c: bloodshot.V3, sx: f32, sy: f32, sz: f32) -> bloodshot.Transform3D {
+    bloodshot.Transform3D { x: v(sx, 0.0, 0.0), y: v(0.0, sy, 0.0), z: v(0.0, 0.0, sz), origin: c }
+}
+
+priv fn bug_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let ball = bloodshot.Mesh3D.sphere(1.0, 4)
+    m.push_mesh(ball, squash(v(0.0, 0.42, 0.0), 0.16, 0.14, 0.15))
+    m.push_mesh(ball, squash(v(-0.2, 0.44, 0.0), 0.075, 0.075, 0.075))
+    m.push_tube(v(-0.26, 0.42, 0.0), v(-0.62, 0.22, 0.0), bloodshot.TubeOptions { r0: 0.012, r1: 0.004, segments: 10 })
+    m.push_tube(v(-0.25, 0.48, 0.03), v(-0.5, 0.66, 0.08), bloodshot.TubeOptions { r0: 0.006, r1: 0.003, segments: 8 })
+    m.push_tube(v(-0.25, 0.48, -0.03), v(-0.5, 0.66, -0.08), bloodshot.TubeOptions { r0: 0.006, r1: 0.003, segments: 8 })
+    m
+}
+
+priv fn legs_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let o = bloodshot.TubeOptions { r0: 0.009, r1: 0.004, segments: 8 }
+    for i in 0..3 {
+        let x = -0.08 + i.to_f32() * 0.08
+        for side in 0..2 {
+            let s = if side == 0 { 1.0 } else { -1.0 }
+            let knee = v(x + (i.to_f32() - 1.0) * 0.18, 0.56, s * 0.32)
+            let foot = v(x + (i.to_f32() - 1.0) * 0.36, 0.0, s * 0.5)
+            m.push_tube(v(x, 0.38, s * 0.05), knee, o)
+            m.push_tube(knee, foot, o)
+        }
+    }
+    m
+}
+
+priv fn wings_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    let ball = bloodshot.Mesh3D.sphere(1.0, 3)
+    m.push_mesh(ball, squash(v(0.22, 0.6, 0.16), 0.32, 0.006, 0.07))
+    m.push_mesh(ball, squash(v(0.22, 0.6, -0.16), 0.32, 0.006, 0.07))
+    m
+}
+
+priv fn peaks_mesh() -> bloodshot.Mesh3D {
+    let m = bloodshot.Mesh3D {}
+    m.push_tube(v(0.0, 0.0, 0.0), v(0.0, 0.95, 0.0), bloodshot.TubeOptions { r0: 0.42, r1: 0.01, segments: 28 })
+    m.push_tube(v(-0.5, 0.0, -0.25), v(-0.48, 0.62, -0.25), bloodshot.TubeOptions { r0: 0.32, r1: 0.01, segments: 24 })
+    m.push_tube(v(0.48, 0.0, -0.15), v(0.46, 0.7, -0.15), bloodshot.TubeOptions { r0: 0.34, r1: 0.01, segments: 24 })
+    m
+}
+
+/// Prop kinds: 0 mosquito · 1 planet · 2 mountains · 3 water drop · 4 rock · 5 glowing orb on a pedestal
+priv fn expose_prop(r: Set, mut s: bloodshot.Scene3D, kind: u32, tint: bloodshot.V3, t: f32) {
+    if kind == 0u32 {
+        s.instance(r.bug, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.22, 0.26, 0.32), roughness: 0.45 })
+        s.instance(r.ball, squash(v(0.36, 0.43, 0.0), 0.3, 0.13, 0.13), bloodshot.Material3D { albedo: tint, roughness: 0.3, clearcoat: 0.5, subsurface: 0.4, emission: tint.mul(0.03) })
+        s.instance(r.legs, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.5, 0.58, 0.68), roughness: 0.5 })
+        s.instance(r.wings, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.75, 0.85, 1.0), roughness: 0.15 })
+    } else if kind == 1u32 {
+        s.instance(r.ball, squash(v(0.0, 0.55, 0.0), 0.45, 0.45, 0.45), bloodshot.Material3D { albedo: tint, roughness: 0.55, clearcoat: 0.3 })
+        s.instance(r.ball, squash(v(0.0, 0.55, 0.0), 0.47, 0.47, 0.47), bloodshot.Material3D { albedo: v(0.6, 0.8, 1.0), roughness: 0.05, transmission: 1.0, ior: 1.02, emission: v(0.02, 0.05, 0.1) })
+    } else if kind == 2u32 {
+        s.instance(r.peaks, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: tint, roughness: 0.85, weathering: 0.6 })
+    } else if kind == 3u32 {
+        s.instance(r.ball, squash(v(0.0, 0.3, 0.0), 0.3, 0.28, 0.3), bloodshot.Material3D { albedo: v(1.0, 1.0, 1.0), roughness: 0.02, transmission: 1.0, ior: 1.33, sigma_a: v(1.0, 1.0, 1.0).sub(tint).mul(0.6) })
+    } else if kind == 4u32 {
+        s.instance(r.rock, squash(v(0.0, 0.28, 0.0), 0.42, 0.28, 0.36), bloodshot.Material3D { albedo: tint, roughness: 0.9, weathering: 0.8 })
+    } else {
+        s.instance(r.post, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.12, 0.14, 0.2), roughness: 0.4, metallic: 0.6 })
+        let pulse = 1.0 + 0.15 * std.f32.sin(t * 3.0)
+        s.instance(r.ball, squash(v(0.0, 0.46, 0.0), 0.2, 0.2, 0.2), bloodshot.Material3D { albedo: tint, roughness: 0.2, emission: tint.mul(2.5 * pulse) })
+    }
+}
+
+/// Camera moves: 0 slow orbit · 1 push-in · 2 low side slide · 3 high tilt-down · 4 crane rise. u = 0..1 over the shot.
+priv fn camera(mv: u32, u: f32, aim_y: f32) -> bloodshot.Camera3D {
+    let aim = v(0.0, aim_y, 0.0)
+    let eye = if mv == 0u32 {
+        let a = 0.7 + 0.8 * u
+        v(3.0 * std.f32.cos(a), aim_y + 0.55, 3.0 * std.f32.sin(a))
+    } else if mv == 1u32 {
+        v(0.9, aim_y + 0.5, 3.6 - 1.1 * u)
+    } else if mv == 2u32 {
+        v(-1.4 + 2.2 * u, aim_y * 0.55, 2.7)
+    } else if mv == 3u32 {
+        v(0.2, aim_y + 2.6 - 0.5 * u, 1.3 + 0.3 * u)
+    } else {
+        v(1.2, 0.15 + 1.3 * u, 2.8)
+    }
+    bloodshot.Camera3D.photograph(eye, aim, aim.sub(eye).length(), 0.024, 0.028, 0.0)
+}
+
+priv fn aim_of(kind: u32) -> f32 {
+    if kind == 1u32 { 0.55 } else if kind == 2u32 { 0.4 } else if kind == 3u32 { 0.3 } else if kind == 4u32 { 0.28 } else if kind == 5u32 { 0.42 } else { 0.4 }
+}
+
+priv fn expose(r: Set, mut s: bloodshot.Scene3D, t: f32, end: f32) {
+    let k = shot_kind(t)
+    let m = shot_move(t)
+    let u0 = ui.clamp01((t - shot_start(t)) / shot_len(t))
+    let u1 = ui.clamp01((end - shot_start(t)) / shot_len(t))
+    let ay = aim_of(k)
+    s.begin_shutter(camera(m, u0, ay), camera(m, u1, ay), bloodshot.Trace3D {
+        spp: 32u32, bounces: 4u32, sample_key: .Some(41u64), denoise_passes: 3u32
+        environment: v(0.02, 0.035, 0.07), exposure: 1.4
+    })
+    s.instance(r.floor, bloodshot.Transform3D {}, bloodshot.Material3D { albedo: v(0.05, 0.07, 0.12), roughness: 0.7 })
+    expose_prop(r, mut s, k, v(shot_r(t), shot_g(t), shot_b(t)), t)
+    let up = v(0.0, 1.0, 0.0)
+    s.area_light(r.card, v(-2.5, 3.0, 2.0), v(0.0, 0.4, 0.0), up, 2.0, 2.0, v(240.0, 215.0, 170.0))
+    s.area_light(r.card, v(2.5, 1.5, -2.5), v(0.0, 0.4, 0.0), up, 1.5, 3.0, v(90.0, 150.0, 240.0))
+}
+
+impl bloodshot.Painter for Set {
+    fn draw(r: Set, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        v.stack("set", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut _v =>
+            let t = bloodshot.secs(sample.t_ns)
+            expose(r, mut stage.scene3d, t, t + stage.shutter_s)
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade { log_contrast: 1.08, vignette: 0.2 })
+        }
+    }
+}
+
+priv fn film() -> bloodshot.Scene<Set> fails { bloodshot.Error } {
+    let g = bloodshot.Geometry3D {}
+    let rig = Set {
+        floor: g.add(bloodshot.Mesh3D.slab_segs(v(30.0, 0.1, 30.0), 0.02, 2)), card: g.add(bloodshot.Mesh3D.panel())
+        bug: g.add(bug_mesh()), legs: g.add(legs_mesh()), wings: g.add(wings_mesh())
+        ball: g.add(bloodshot.Mesh3D.sphere(1.0, 4)), peaks: g.add(peaks_mesh())
+        rock: g.add(bloodshot.Mesh3D.icosphere(1.0, 2u32)), post: g.add(bloodshot.Mesh3D.cylinder(0.16, 0.5, 32, true))
+    }
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Shots")
+    seq.seek(bloodshot.ms(@DUR_MS@))
+    bloodshot.Scene<Set> {
+        title: "@NAME@", duration_ns: bloodshot.ms(@DUR_MS@), rig, geometry: move g, audio: []
+        spec: bloodshot.CanvasSpec { fps: bloodshot.Fps(30u32), deep: true, ..bloodshot.CanvasSpec.hd1080p60().with_size_px(bloodshot.EvenPx(1080u32), bloodshot.EvenPx(1920u32)) }
+        tl: seq.compile_timeline()?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        let scene = try { film()? } catch { e => { std.sys.Stdio.eprintln(e.detail); return 1u8 } }
+        bloodshot.run_cli(scene)
+    }
+}

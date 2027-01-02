@@ -8,6 +8,7 @@ The input is **one film file** (`.blood`), not a project folder. The output is a
 | `upstream/` | Unmodified Bloodshot source, commit `ac83b8d8954307bd9f9a422d1a8dc7c485c01ee5` |
 | `films/hangar_snap.blood` | Hangar 30 film: a drone and a plane build themselves (1 s) |
 | `stage/` | Hangar set with a shot list: `gen.py` turns `shots.json` into a film. Snapshot of 2027-01-02 |
+| `ayet_stage/` | Ayet ve Bilim set: `gen.py` turns a shot list (seconds, prop, move, colour) into a text-free film; 6 props, 5 camera moves |
 | `install.sh` | Installer for Linux |
 
 ## Requirements
@@ -82,3 +83,7 @@ On 4 CPU cores with no GPU, `hangar_snap` at 720x1280 and 8 samples took about 3
 
 Bloodshot is MIT licensed, copyright 2026 Anomaly. Keep `upstream/LICENSE` and `upstream/THIRD-PARTY-NOTICES.md` with the copy:
 they also cover the bundled fonts (SIL OFL) and other third-party parts.
+
+## In the video pipelines
+
+kit3d (`engine/kit3d.tgz`) renders a film to footage frames with `bloodshot_clip.sh` and draws them under the 2D text with `footage.js`. Rules: section 1b of kit3d's `PIPELINE.md`.
